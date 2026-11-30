@@ -215,8 +215,8 @@ enum Msg {
     IsoDeleted { sid: u32, sr: String, vdi: String, name: String, result: Result<(), ApiError> },
     /// Shutting a server down ended.
     HostShutdown { sid: u32, host: String, name: String, reboot: bool, log: usize, result: Result<(), ApiError> },
-    /// A server told to turn on (`key` as in `host_waking`): from this computer, and through the
-    /// pool, each when it could be.
+    /// A server told to turn on (`key` as in `host_waking`): through the pool, and from this
+    /// computer when the pool couldn't, each when it was tried.
     PoweredOn { sid: u32, key: String, name: String, log: usize, here: Option<Result<(), ApiError>>, pool: Option<Result<(), ApiError>> },
     /// In maintenance mode now (the VMs it shut down, how many it moved), or not.
     MaintenanceIn { sid: u32, host: String, name: String, log: usize, result: Result<(Vec<String>, usize), ApiError> },
@@ -1313,9 +1313,11 @@ impl App {
         }
     }
 
-    /// Turns a server on in the background: a Wake-on-LAN signal from this computer (when its
-    /// card's address is known) and through the pool (when the pool answers and it isn't the
-    /// coordinator). Then, under Activities, it's waited for till it answers (`check_waking`).
+    /// Turns a server on in the background, as XenCenter does: the pool's coordinator sends it a
+    /// Wake-on-LAN signal (host.power_on), from inside the servers' network. Only when the pool
+    /// can't (it's the coordinator itself or a lone server, the pool doesn't answer, or it failed)
+    /// does this computer send it (when its card's address is known). Then, under Activities, it's
+    /// waited for till it answers (`check_waking`).
     fn power_on(&mut self, sid: u32, host: Option<String>, ctx: &egui::Context) {
         let Some(s) = self.server(sid) else { return };
         let key = host.clone().unwrap_or_else(|| format!("srv:{}", sid));
@@ -1345,10 +1347,13 @@ impl App {
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
             crate::conn::watch(&prog);
-            let here = target.map(|t| crate::conn::send_wake(&t));
             let pool = match (&host, through_pool) {
                 (Some(r), true) => Some(conn.power_on_host(r)),
                 _ => None,
+            };
+            let here = match &pool {
+                Some(Ok(())) => None,
+                _ => target.map(|t| crate::conn::send_wake(&t)),
             };
             let _ = tx.send(Msg::PoweredOn { sid, key, name, log, here, pool });
             ctx.request_repaint();
@@ -5224,8 +5229,10 @@ impl App {
             let known = h.wake_target().is_some() || (h.is_master && s.wake.is_some());
             let tip = if waking {
                 "Turning on…".to_string()
-            } else if pool || known {
-                format!("Turn on {} (Wake-on-LAN)", h.name)
+            } else if pool {
+                format!("Turn on {}: the pool's coordinator sends it a Wake-on-LAN signal", h.name)
+            } else if known {
+                format!("Turn on {} (Wake-on-LAN from this computer)", h.name)
             } else {
                 "Its network card's address isn't known here: turn it on at the server".to_string()
             };

@@ -51,7 +51,8 @@ to XenCenter, feature by feature: [Simple VM Manager and XenCenter](docs/xencent
   move to another server while it has it). Its row says which server it's on; its menu takes it
   off (unplugged first while the VM runs). A server's Overview lists its USB devices and the VM
   each is passed to. The VM must be HVM, and a pool whose license leaves this out says so.
-- **A server's Overview** — how it's doing (state, time up and role; version and address), its load
+- **A server's Overview** — how it's doing (state, time up and role; version, address and who
+  turns it on: its coordinator by Wake-on-LAN, or only this computer for the coordinator), its load
   over the last ten minutes, live (CPU, memory, its VMs' disks, its network
   cards), and four cards: **Capacity** (its memory as a bar: what the server keeps, what its VMs
   have, what's free; the virtual CPUs given out against the real ones, and their model), **VMs on
@@ -352,10 +353,11 @@ to XenCenter, feature by feature: [Simple VM Manager and XenCenter](docs/xencent
   listed in Alerts. A server that's on but not taking VMs (as one
   left disabled) says so on its Overview, with *Take VMs again*, and in its pool's Details.
 - **Power On** — a server that's off has *Power On* in its *Actions* (and
-  *Power On* by its state). The pool's coordinator sends it a Wake-on-LAN signal (set up for it the
-  first time), and so does this computer when it's on the same network: that also turns on the
-  coordinator itself, or a lone server, whose address the app remembers from the last time it
-  answered (even after the app restarts). Activities shows it till it answers; after ten minutes
+  *Power On* by its state). As in XenCenter, the pool's coordinator sends it a Wake-on-LAN signal
+  (set up for it the first time), from inside the servers' network, wherever this computer is.
+  Only when the pool can't does this computer send it, which reaches it only on the same network:
+  for the coordinator itself, or a lone server, whose address the app remembers from the last time
+  it answered (even after the app restarts), or when the pool failed to. Activities shows it till it answers; after ten minutes
   its Overview says what may be wrong (Wake-on-LAN off in its firmware or for its network card).
   The server's firmware and network card must have Wake-on-LAN on.
 - **Maintenance mode** — *Maintenance Mode…* in a server's *Actions*: it stops taking VMs
