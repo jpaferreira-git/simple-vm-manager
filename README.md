@@ -171,9 +171,10 @@ to XenCenter, feature by feature: [Simple VM Manager and XenCenter](docs/xencent
   accents (Western European letters). Older VM Tools, and the Windows login or lock screen, don't
   take it, and nothing comes back to say so: if nothing is pasted, *Type the clipboard* works there.
   The first Ctrl+V in a console shows a note pointing to these.
-  *Type the clipboard* is also a button beside *Actions*; left of the *Console* button, as icons
-  (their names when the mouse is over them), the power button (*Shut Down* while the VM runs, *Start*
-  while it's off) and, while the console is shown, *Ctrl+Alt+Del*: when the row has the room. *Send Ctrl+Alt+Del* is after them, and *Send other keys* has
+  Left of the *Console* and *Actions* buttons, as icons (their names when the mouse is over them):
+  the power button (*Shut Down* while the VM runs, *Start* while it's off) and, while the console
+  is shown, *Ctrl+Alt+Del* (three keys) and the clipboard (*Paste* on a Windows VM with VM Tools,
+  *Type* elsewhere): when the row has the room. *Send Ctrl+Alt+Del* is after them, and *Send other keys* has
   the other combinations and the Linux text consoles. What you copy in a Windows VM with VM Tools
   comes onto your computer's clipboard. On a server's console
   text selected with the mouse is copied, and the mouse wheel scrolls back through what went by. (A
