@@ -886,6 +886,14 @@ impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, start: Startup) -> App {
         crate::gpu::watch(cc);
         setup_fonts(&cc.egui_ctx);
+        // Accents in text fields on Linux. A focused text field turns the input method on (fcitx5
+        // on Omarchy), and the input method then puts a dead key's accent on the next letter: "´"
+        // then "i" comes back from it as "í". But egui 0.29 drops everything an input method sends
+        // on Linux (egui issue 5008), so those letters were lost. With the input method left off,
+        // winit joins dead keys and Compose sequences itself, and "í" arrives as ordinary text.
+        if cfg!(target_os = "linux") {
+            cc.egui_ctx.on_end_pass("no-input-method", std::sync::Arc::new(|ctx: &egui::Context| ctx.output_mut(|o| o.ime = None)));
+        }
         let shot = start.shot_path.is_some();
         if !shot {
             crate::single::watch(&cc.egui_ctx, config_dir());
