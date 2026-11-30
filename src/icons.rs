@@ -758,6 +758,14 @@ pub fn paint_glyph_on(p: &Painter, rect: Rect, name: &str, col: Color32, bg: Col
             p.rect_filled(Rect::from_min_size(c + vec2(-5.5, -5.0), vec2(2.2, 10.0)), Rounding::same(1.0), col);
             poly(p, c, &[(-1.5, -5.5), (5.5, 0.0), (-1.5, 5.5)], col);
         }
+        "cad" => {
+            // Ctrl+Alt+Del: three keys, one on top of two
+            let k = vec2(5.8, 5.0);
+            let st = Stroke::new(1.3_f32, col);
+            for at in [vec2(0.0, -3.4), vec2(-4.2, 3.4), vec2(4.2, 3.4)] {
+                p.rect_stroke(Rect::from_center_size(c + at, k), Rounding::same(1.2), st);
+            }
+        }
         "keyboard" => {
             // an outline, two rows of keys and a space bar
             let k = Rect::from_center_size(c, vec2(17.0, 11.0));

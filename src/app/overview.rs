@@ -298,50 +298,123 @@ pub(super) fn section_link(ui: &mut Ui, pal: &Pal, title: &str, link: &str) -> b
     clicked
 }
 
-/// The height the next panel is made at least (set by `pair`, used once), and the height its rows
-/// took (for `pair` to read back).
-const PANEL_MIN: &str = "overview-panel-min";
-const PANEL_ROWS: &str = "overview-panel-rows";
+/// Where the next panel ends (set by `card_row`, used once), and where it would end with all of its
+/// rows shown (for `card_row` to read back).
+const PANEL_FIT: &str = "overview-panel-fit";
+const PANEL_ENDS: &str = "overview-panel-ends";
+
+/// Where a panel ends, on the screen: at `least` (its rows padded down to it); with `most`, no
+/// further than that, its rows scrolling inside it (the scroll keeps to `id`).
+#[derive(Clone, Copy)]
+struct Fit {
+    least: f32,
+    most: Option<f32>,
+    id: egui::Id,
+}
+
+// (egui's memory wants one)
+impl Default for Fit {
+    fn default() -> Fit {
+        Fit { least: 0.0, most: None, id: egui::Id::NULL }
+    }
+}
+
+/// The margin inside a panel, over and under its rows.
+const PANEL_EDGE: f32 = 3.0;
 
 /// A panel of rows, rounded, a hair of a border.
 pub(super) fn panel(ui: &mut Ui, pal: &Pal, add: impl FnOnce(&mut Ui)) {
-    let min = ui.data_mut(|d| d.remove_temp::<f32>(egui::Id::new(PANEL_MIN))).unwrap_or(0.0);
-    egui::Frame::none().fill(pal.surface).stroke(Stroke::new(1.0_f32, pal.border.gamma_multiply(0.7))).rounding(Rounding::same(12.0)).inner_margin(egui::Margin::symmetric(0.0, 3.0)).show(ui, |ui| {
+    let fit = ui.data_mut(|d| d.remove_temp::<Fit>(egui::Id::new(PANEL_FIT)));
+    egui::Frame::none().fill(pal.surface).stroke(Stroke::new(1.0_f32, pal.border.gamma_multiply(0.7))).rounding(Rounding::same(12.0)).inner_margin(egui::Margin::symmetric(0.0, PANEL_EDGE)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 0.0;
-        add(ui);
-        let rows = ui.min_rect().height();
-        ui.data_mut(|d| d.insert_temp(egui::Id::new(PANEL_ROWS), rows));
-        if rows < min {
+        let top = ui.cursor().min.y;
+        // where its rows end with all of them shown
+        let ends = match fit.and_then(|f| Some((f.id, f.most?))) {
+            Some((id, most)) => top + scrolled(ui, id, most - PANEL_EDGE - top, add),
+            None => {
+                add(ui);
+                ui.min_rect().max.y
+            }
+        };
+        ui.data_mut(|d| d.insert_temp(egui::Id::new(PANEL_ENDS), ends + PANEL_EDGE));
+        let shown = ui.min_rect().max.y;
+        let least = fit.map_or(0.0, |f| f.least - PANEL_EDGE);
+        if shown < least {
             // (set_min_height would count from below the rows)
-            ui.add_space(min - rows);
+            ui.add_space(least - shown);
         }
     });
 }
 
+/// Rows in `room` at most, scrolling when they're taller: a thin handle at the right says so (wider
+/// under the mouse), kept clear of the panel's border and its rounded corners. How tall the rows
+/// are, all of them.
+fn scrolled(ui: &mut Ui, id: egui::Id, room: f32, add: impl FnOnce(&mut Ui)) -> f32 {
+    let room = room.max(0.0);
+    let top = ui.cursor().min.y;
+    let along = Rect::from_x_y_ranges(ui.max_rect().x_range(), top + 10.0..=(top + room - 10.0).max(top + 10.0));
+    let s = &mut ui.spacing_mut().scroll;
+    (s.floating_width, s.bar_outer_margin) = (3.0, 4.0);
+    (s.dormant_handle_opacity, s.active_handle_opacity) = (0.45, 0.7);
+    egui::ScrollArea::vertical()
+        .id_salt(id)
+        .max_height(room)
+        // (inside a row of cards the room under it is only as tall as what's beside it so far)
+        .min_scrolled_height(room)
+        .auto_shrink([false, true])
+        .scroll_bar_rect(along)
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            add(ui);
+        })
+        .content_size
+        .y
+}
+
 /// Two cards side by side, `half` wide each, their panels as tall as the taller one's rows (as
-/// measured the frame before; a frame later when that changes).
+/// measured the frame before).
 pub(super) fn pair<S>(ui: &mut Ui, key: &str, half: f32, ov: &mut S, out: &mut Vec<Intent>, left: &dyn Fn(&mut Ui, &mut S, &mut Vec<Intent>), right: &dyn Fn(&mut Ui, &mut S, &mut Vec<Intent>)) {
     let id = ui.id().with(("pair", key));
-    let tall: f32 = ui.data(|d| d.get_temp(id)).unwrap_or(0.0);
-    let mut rows = [0.0f32; 2];
+    card_row(ui, id, half, ov, out, &[left, right], None);
+}
+
+/// Cards side by side, `width` wide each, their panels as tall as the tallest one's rows (as
+/// measured the frame before: when that changes, the frame is drawn again); with `most`, the row
+/// no taller than that, titles and all, the rows past it scrolling inside their panel. `id` keeps
+/// what was measured (how tall the row is with all of its rows shown, titles and all), and each
+/// panel's scroll.
+pub(super) fn card_row<S>(ui: &mut Ui, id: egui::Id, width: f32, ov: &mut S, out: &mut Vec<Intent>, cards: &[&dyn Fn(&mut Ui, &mut S, &mut Vec<Intent>)], most: Option<f32>) {
+    let tall: Option<f32> = ui.data(|d| d.get_temp(id));
+    let top = ui.cursor().min.y;
+    let mut want = 0.0f32;
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 20.0;
-        for (i, card) in [left, right].into_iter().enumerate() {
+        for (i, card) in cards.iter().enumerate() {
             ui.vertical(|ui| {
-                ui.set_width(half);
+                ui.set_width(width);
                 ui.spacing_mut().item_spacing.y = 0.0;
-                ui.data_mut(|d| d.insert_temp(egui::Id::new(PANEL_MIN), tall));
+                let least = top + tall.unwrap_or(0.0).min(most.unwrap_or(f32::INFINITY));
+                ui.data_mut(|d| d.insert_temp(egui::Id::new(PANEL_FIT), Fit { least, most: most.map(|m| top + m), id: id.with(i) }));
                 card(ui, ov, out);
-                rows[i] = ui.data_mut(|d| d.remove_temp::<f32>(egui::Id::new(PANEL_ROWS))).unwrap_or(0.0);
+                let ends = ui.data_mut(|d| {
+                    d.remove_temp::<Fit>(egui::Id::new(PANEL_FIT)); // (a card without a panel)
+                    d.remove_temp::<f32>(egui::Id::new(PANEL_ENDS))
+                });
+                want = want.max(ends.unwrap_or(top) - top);
             });
         }
     });
-    let want = rows[0].max(rows[1]);
-    if (want - tall).abs() > 0.5 {
+    if tall.map_or(true, |t| (want - t).abs() > 0.5) {
         ui.data_mut(|d| d.insert_temp(id, want));
-        ui.ctx().request_repaint();
+        ui.ctx().request_discard("a card's rows changed height");
     }
+}
+
+/// How tall a row of cards is (titles and all) with all of its rows shown, as measured the frame
+/// before (none before it's drawn).
+pub(super) fn card_row_height(ui: &Ui, id: egui::Id) -> Option<f32> {
+    ui.data(|d| d.get_temp(id))
 }
 
 /// What's at a row's start.

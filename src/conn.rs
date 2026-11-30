@@ -4701,6 +4701,27 @@ impl DemoConnection {
             });
             demo_details(d.vms.last_mut().unwrap());
         }
+        // SVM_DEMO_MANY_VMS=n: n more VMs, small desktops on both servers, most of them running
+        // (to see a long list in the Overviews' cards)
+        let many = std::env::var("SVM_DEMO_MANY_VMS").ok().and_then(|n| n.parse::<usize>().ok()).unwrap_or(0);
+        for i in 0..many.min(2000) {
+            let (r, host) = (format!("vm-desk-{:03}", i + 1), if i % 2 == 0 { "host-a" } else { "host-b" });
+            let running = i % 5 != 4;
+            d.vms.push(VmInfo {
+                rref: r.clone(),
+                uuid: demo_uuid(),
+                name: format!("Desktop {:03}", i + 1),
+                host: running.then(|| host.to_string()),
+                os: "Windows 11".into(),
+                power: if running { PowerState::Running } else { PowerState::Halted },
+                mem_static_max: 4 * GB,
+                mem_dyn_min: 2 * GB,
+                mem_dyn_max: 4 * GB,
+                vcpus: 2,
+                disks: vec![VmDisk { name: format!("Desktop {:03} disk 0", i + 1), device: "0".into(), vbd: format!("{}-vbd-0", r), vdi: format!("{}-vdi-0", r), sr: "sr-nfs".into(), sr_name: "Shared NFS storage".into(), kind: "Disk".into(), size: 64 * GB, ..Default::default() }],
+                ..Default::default()
+            });
+        }
         // USB devices: a Zigbee stick and a USB stick on demo-host-01, a UPS's cable on
         // demo-host-02 passed to Mail Relay (SVM_DEMO_NO_USB: none, as a pool without)
         if std::env::var("SVM_DEMO_NO_USB").is_err() {

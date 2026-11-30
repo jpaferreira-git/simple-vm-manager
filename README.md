@@ -60,6 +60,9 @@ to XenCenter, feature by feature: [Simple VM Manager and XenCenter](docs/xencent
   network, address and speed, the management card marked, an unplugged one said so); and **USB
   devices**, when it has any. Near a limit (memory almost all taken, CPUs busy, more virtual CPUs
   than real ones, storage nearly full) the card turns amber, then red, saying what that means.
+  The cards fit the window: when there's more than they have room for (hundreds of VMs), the
+  longest ones (the list of VMs first) get shorter and scroll inside, so the page itself doesn't
+  have to; only a window too short for a few lines of each scrolls the page as well.
 - **A server's tools** — in a server's *Actions*:
   - *Restart Toolstack…* starts its management (xapi) again, for when it misbehaves (tasks that
     never end, VMs that won't start or stop); its VMs keep running, and the app connects again
@@ -118,7 +121,7 @@ to XenCenter, feature by feature: [Simple VM Manager and XenCenter](docs/xencent
 - **A pool's Overview** — one line with its version and its license (green; amber when it runs out
   within 30 days or is a trial; red once it has run out), then its servers' load added up, its
   capacity, its servers (each with its CPU and memory), all its VMs (the busiest first) and its
-  storage. When something is wrong (a server off or not answering, storage not mounted, the license
+  storage, its cards fitting the window as a server's do (a long list scrolls inside its card). When something is wrong (a server off or not answering, storage not mounted, the license
   running out, servers on different versions) its Details tab gets an orange dot and says what,
   under *Needs attention*.
 - **Pool updates** — *Updates* on the toolbar, or the Updates item on a pool's Overview: green
@@ -159,8 +162,9 @@ to XenCenter, feature by feature: [Simple VM Manager and XenCenter](docs/xencent
 - **The console's mouse** — a VM with a USB tablet (XenServer's default) follows your pointer
   exactly. One without (its platform `usb` or `usb_tablet` set to false) has only a PS/2 mouse,
   which takes moves, so its pointer would drift from yours: there a click on the screen gives it
-  your mouse (your pointer hides and stays put, as in XenCenter) and **Ctrl+Alt** lets go. *Add USB
-  tablet*, over that screen, gives the VM one from its next start.
+  your mouse (your pointer hides and stays put, as in XenCenter) and **Ctrl+Alt** lets go. The app
+  gives every such VM a USB tablet by itself, once, as it finds it (History says so): from the VM's
+  next restart its mouse is never held.
 - **The console's clipboard** — no key ever pastes your computer's clipboard into a VM: Ctrl+V
   and Ctrl+Shift+V go to the VM as keys, for its own clipboard. Yours goes there only from
   *Actions*, while the console is shown. *Type the clipboard* types it, a key for each character,
@@ -168,7 +172,13 @@ to XenCenter, feature by feature: [Simple VM Manager and XenCenter](docs/xencent
   digits and symbols, as on a US keyboard; about 40 characters a second, as fast as XenServer
   passes keys on to a VM without dropping any). On a Windows VM with XenServer VM Tools, *Paste the
   clipboard* comes first: it hands the text to the VM Tools and presses Ctrl+V, at once and with
-  accents (Western European letters). *Send Ctrl+Alt+Del* is after them, and *Send other keys* has
+  accents (Western European letters). Older VM Tools, and the Windows login or lock screen, don't
+  take it, and nothing comes back to say so: if nothing is pasted, *Type the clipboard* works there.
+  The first Ctrl+V in a console shows a note pointing to these.
+  Left of the *Console* and *Actions* buttons, as icons (their names when the mouse is over them):
+  the power button (*Shut Down* while the VM runs, *Start* while it's off) and, while the console
+  is shown, *Ctrl+Alt+Del* (three keys) and the clipboard (*Paste* on a Windows VM with VM Tools,
+  *Type* elsewhere): when the row has the room. *Send Ctrl+Alt+Del* is after them, and *Send other keys* has
   the other combinations and the Linux text consoles. What you copy in a Windows VM with VM Tools
   comes onto your computer's clipboard. On a server's console
   text selected with the mouse is copied, and the mouse wheel scrolls back through what went by. (A
