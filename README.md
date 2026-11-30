@@ -51,8 +51,9 @@ to XenCenter, feature by feature: [Simple VM Manager and XenCenter](docs/xencent
   move to another server while it has it). Its row says which server it's on; its menu takes it
   off (unplugged first while the VM runs). A server's Overview lists its USB devices and the VM
   each is passed to. The VM must be HVM, and a pool whose license leaves this out says so.
-- **A server's Overview** — how it's doing (state, time up and role; version, address and who
-  turns it on: its coordinator by Wake-on-LAN, or only this computer for the coordinator), its load
+- **A server's Overview** — how it's doing (state, time up and role; version, address and how it
+  can be turned on from afar: Wake-on-LAN via its coordinator, or only from this computer for the
+  coordinator), its load
   over the last ten minutes, live (CPU, memory, its VMs' disks, its network
   cards), and four cards: **Capacity** (its memory as a bar: what the server keeps, what its VMs
   have, what's free; the virtual CPUs given out against the real ones, and their model), **VMs on

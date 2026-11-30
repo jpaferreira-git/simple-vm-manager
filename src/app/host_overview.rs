@@ -686,28 +686,31 @@ fn allot(tall: &[f32], room: f32, least: f32) -> Vec<f32> {
 
 /// The facts at the top in two columns (one under the other in a narrow page).
 /// (Whether a fact's button was clicked.)
-/// How a server is turned on while it's off, for its Overview. As XenCenter does, a pool member's
-/// coordinator (`by`: its name) sends it a Wake-on-LAN signal, or it's turned on the way the pool
-/// was told (`mode`: iLO, DRAC...). A pool can't turn on its own coordinator (`by` None), nor a
-/// lone server itself: this computer sends the signal then, when it `knows` where to.
+/// How a server can be turned on from afar while it's off, for its Overview (only said: Power On,
+/// by its state while it's off, does it). As XenCenter does, a pool member's coordinator (`by`:
+/// its name) sends it a Wake-on-LAN signal, or it's turned on the way the pool was told (`mode`:
+/// iLO, DRAC...). A pool can't turn on its own coordinator (`by` None), nor a lone server itself:
+/// this computer sends the signal then, when it `knows` where to.
 fn wake_fact(mode: &str, by: Option<&str>, pool: bool, knows: bool) -> Fact {
-    const LABEL: &str = "Wake-on-LAN";
+    const LABEL: &str = "Remote power on";
+    let when = "While it's off, Power On (beside its state) turns it on:";
     let firmware = "Its firmware (BIOS or UEFI) and network card must have Wake-on-LAN on, which can't be seen from here.";
     match by {
         Some(c) if mode.is_empty() || mode == "wake-on-lan" => Fact {
-            tip: format!("Power On asks the pool's coordinator, {}, to send this server a Wake-on-LAN signal, as XenCenter does: it goes out inside the servers' own network, wherever this computer is. {}", c, firmware),
-            ..Fact::new(LABEL, format!("Sent by {} (coordinator)", c))
+            tip: format!("{} the pool's coordinator, {}, sends it a Wake-on-LAN signal, as XenCenter does, from inside the servers' own network, wherever this computer is. {}", when, c, firmware),
+            ..Fact::new(LABEL, format!("Wake-on-LAN, via {}", c))
         },
-        Some(_) => Fact { tip: format!("The pool turns it on through {}, as it was set up.", mode), ..Fact::new(LABEL, format!("Not used: {} turns it on", mode)) },
+        Some(_) => Fact { tip: format!("{} the pool turns it on through {}, as it was set up.", when, mode), ..Fact::new(LABEL, mode.to_string()) },
         None if knows => Fact {
             tip: format!(
-                "{} so Power On sends the signal from this computer, which only reaches it on the same network. {}",
-                if pool { "The pool can't turn on its own coordinator (XenCenter can't either)," } else { "A server on its own has no pool to turn it on," },
+                "{} {} so this computer sends it a Wake-on-LAN signal, which only reaches it on the same network. {}",
+                when,
+                if pool { "the pool can't turn on its own coordinator (XenCenter can't either)," } else { "a server on its own has no pool to turn it on," },
                 firmware
             ),
-            ..Fact::new(LABEL, "From this computer only")
+            ..Fact::new(LABEL, "Wake-on-LAN, from this computer only")
         },
-        None => Fact { faint: true, tip: "Its network card's address isn't known here: turn it on at the server.".into(), ..Fact::new(LABEL, "Not from here") },
+        None => Fact { faint: true, tip: "Its network card's address isn't known here: turn it on at the server.".into(), ..Fact::new(LABEL, "Not available") },
     }
 }
 
@@ -1266,17 +1269,17 @@ mod tests {
         // a member: its coordinator sends it, set up or not yet (Power On sets it)
         for mode in ["", "wake-on-lan"] {
             let f = wake_fact(mode, Some("tico"), true, false);
-            assert_eq!(f.value, "Sent by tico (coordinator)");
+            assert_eq!(f.value, "Wake-on-LAN, via tico");
             assert!(f.tip.contains("XenCenter"));
         }
-        assert_eq!(wake_fact("iLO", Some("tico"), true, true).value, "Not used: iLO turns it on");
+        assert_eq!(wake_fact("iLO", Some("tico"), true, true).value, "iLO");
         // the coordinator, or a lone server: only this computer can
         let f = wake_fact("wake-on-lan", None, true, true);
-        assert_eq!(f.value, "From this computer only");
+        assert_eq!(f.value, "Wake-on-LAN, from this computer only");
         assert!(f.tip.contains("own coordinator"));
         assert!(wake_fact("", None, false, true).tip.contains("on its own"));
         let f = wake_fact("", None, true, false);
-        assert_eq!(f.value, "Not from here");
+        assert_eq!(f.value, "Not available");
         assert!(f.faint);
     }
 }
