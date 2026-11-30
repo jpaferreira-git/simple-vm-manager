@@ -159,8 +159,9 @@ to XenCenter, feature by feature: [Simple VM Manager and XenCenter](docs/xencent
 - **The console's mouse** — a VM with a USB tablet (XenServer's default) follows your pointer
   exactly. One without (its platform `usb` or `usb_tablet` set to false) has only a PS/2 mouse,
   which takes moves, so its pointer would drift from yours: there a click on the screen gives it
-  your mouse (your pointer hides and stays put, as in XenCenter) and **Ctrl+Alt** lets go. *Add USB
-  tablet*, over that screen, gives the VM one from its next start.
+  your mouse (your pointer hides and stays put, as in XenCenter) and **Ctrl+Alt** lets go. The app
+  gives every such VM a USB tablet by itself, once, as it finds it (History says so): from the VM's
+  next restart its mouse is never held.
 - **The console's clipboard** — no key ever pastes your computer's clipboard into a VM: Ctrl+V
   and Ctrl+Shift+V go to the VM as keys, for its own clipboard. Yours goes there only from
   *Actions*, while the console is shown. *Type the clipboard* types it, a key for each character,

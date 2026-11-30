@@ -1527,11 +1527,9 @@ pub struct ConsoleView {
     rel_buttons: u8,
     /// Ctrl and Alt were both down last frame.
     ctrl_alt: bool,
-    /// The VM's setting for a USB tablet (the app's; true for a server's console).
+    /// The VM's setting for a USB tablet (the app's; true for a server's console). The app gives
+    /// every HVM VM one, from its next start.
     pub usb_tablet: bool,
-    /// Asked for one: the app makes the change, once.
-    pub want_tablet: bool,
-    tablet_asked: bool,
     /// Keep what goes up a text console's screen, for the wheel: a VM's that isn't Windows (a Linux
     /// VM's text console keeps none of its own). A server's keeps its own.
     text_history: bool,
@@ -1595,8 +1593,6 @@ impl ConsoleView {
             rel_buttons: 0,
             ctrl_alt: false,
             usb_tablet: true,
-            want_tablet: false,
-            tablet_asked: false,
             text_history: !os.starts_with("XenServer ") && !os.to_lowercase().contains("windows"),
             back: 0,
             back_rest: 0.0,
@@ -1831,26 +1827,20 @@ impl ConsoleView {
         }
     }
 
-    /// Over a screen whose VM has a PS/2 mouse: a click there gives it the mouse; and, when the VM
-    /// has no USB tablet, the button that gives it one.
-    fn mouse_hint(&mut self, ui: &mut Ui, pal: &Pal, area: Rect) {
-        let offer = !self.usb_tablet && !self.tablet_asked;
-        let (text, button) = ("Click to use the mouse · Ctrl+Alt lets go", "Add USB tablet");
-        let tip = "This VM's mouse is a PS/2 mouse: it takes moves, not where the pointer is, so its pointer would drift from yours. The screen holds your mouse instead while you use it there. A USB tablet follows your pointer exactly; it comes at the VM's next start.";
-        let width = |t: &str, font: FontId| ui.painter().layout_no_wrap(t.into(), font, Color32::WHITE).size().x;
-        let button_w = if offer { (50.0 + width(button, egui::TextStyle::Button.resolve(ui.style()))).max(80.0) + 10.0 } else { 0.0 };
-        let w = (width(text, FontId::proportional(13.0)) + 28.0 + button_w).min(area.width() - 12.0);
+    /// Over a screen whose VM has a PS/2 mouse: a click there gives it the mouse. The app has
+    /// given it a USB tablet (its setting): from its next start the mouse is free.
+    fn mouse_hint(&mut self, ui: &mut Ui, _pal: &Pal, area: Rect) {
+        let text = if self.usb_tablet {
+            "Click to use the mouse · Ctrl+Alt lets go · free after the VM restarts"
+        } else {
+            "Click to use the mouse · Ctrl+Alt lets go"
+        };
+        let tip = "This VM's mouse is still a PS/2 mouse: it takes moves, not where the pointer is, so its pointer would drift from yours. The screen holds your mouse instead while you use it there. The app gives every VM a USB tablet, which follows your pointer exactly: it comes at the VM's next restart, and then the mouse is never held.";
+        let w = (ui.painter().layout_no_wrap(text.into(), FontId::proportional(13.0), Color32::WHITE).size().x + 28.0).min(area.width() - 12.0);
         let r = Rect::from_center_size(pos2(area.center().x, area.min.y + 34.0), vec2(w, 40.0));
         ui.painter().rect_filled(r, Rounding::same(8.0), Color32::from_black_alpha(215));
-        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(r.shrink2(vec2(12.0, 6.0))).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
-            if offer && dialog_button(ui, pal, "usb", button, Look::Plain, true) {
-                self.want_tablet = true;
-                self.tablet_asked = true;
-                self.show_note("The VM gets its USB tablet when it restarts.");
-            }
-            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.add(egui::Label::new(egui::RichText::new(text).size(13.0).color(Color32::from_gray(235))).truncate()).on_hover_text(tip);
-            });
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(r.shrink2(vec2(12.0, 6.0))).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
+            ui.add(egui::Label::new(egui::RichText::new(text).size(13.0).color(Color32::from_gray(235))).truncate()).on_hover_text(tip);
         });
     }
 

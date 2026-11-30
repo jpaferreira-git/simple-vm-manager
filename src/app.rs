@@ -784,6 +784,10 @@ pub struct App {
     /// Storage it has done that for while it stays unmounted (once each), and what to do next.
     auto_tried: HashSet<(u32, String)>,
     auto_queue: Vec<(u32, String)>,
+    /// HVM VMs found without a USB tablet (a PS/2 mouse, held by the console) and given one, once
+    /// each: what's waiting to be.
+    tablet_tried: HashSet<String>,
+    tablet_queue: Vec<(u32, String)>,
     /// Storage checks under way for the New VM dialog: pool, storage, server.
     sr_checking: HashSet<(u32, String, Option<String>)>,
     /// The ISO file whose description is being typed in, if any.
@@ -931,6 +935,8 @@ impl App {
             share_clipboard: saved.clipboard,
             auto_tried: HashSet::new(),
             auto_queue: vec![],
+            tablet_tried: HashSet::new(),
+            tablet_queue: vec![],
             sr_checking: HashSet::new(),
             iso_edit: None,
             iso_saving: HashMap::new(),
@@ -3393,6 +3399,9 @@ impl App {
                 self.repair_job(sid, sr, true, ctx);
             }
         }
+        for (sid, vm) in std::mem::take(&mut self.tablet_queue) {
+            self.edit_vm(sid, vm, VmChange::UsbTablet, ctx);
+        }
     }
 
     fn on_fetched(&mut self, id: u32, r: Result<PoolData, ApiError>) {
@@ -3414,6 +3423,15 @@ impl App {
                             _ => {
                                 self.auto_tried.remove(&key);
                             }
+                        }
+                    }
+                }
+                // a VM whose mouse is a PS/2 mouse (no USB tablet) gets a USB tablet, from its next
+                // start, once: its pointer then follows yours and the console never holds the mouse
+                if !shot {
+                    for v in d.vms.iter().filter(|v| v.virt_mode == "HVM" && !v.usb_tablet) {
+                        if self.tablet_tried.insert(v.rref.clone()) {
+                            self.tablet_queue.push((id, v.rref.clone()));
                         }
                     }
                 }
@@ -7721,9 +7739,6 @@ impl App {
             c.vm_tools = vm_tools || (self.shot_path.is_some() && self.shot_show == "console-actions-windows");
             c.usb_tablet = usb_tablet;
             c.ui(ui, &pal, allow_keyboard);
-            if std::mem::take(&mut c.want_tablet) {
-                out.push(Intent::EditVm(sid, c.vm.clone(), VmChange::UsbTablet));
-            }
         }
     }
 
