@@ -5197,24 +5197,29 @@ impl App {
         }
     }
 
-    /// The buttons beside a VM's Actions, for what's used most (also in the Actions): Shut Down
-    /// while it runs; Type the clipboard and Ctrl+Alt+Del while its console's shown.
+    /// The buttons beside a VM's Actions, for what's used most (also in the Actions): Type the
+    /// clipboard while its console's shown, by name, before the Console button; after it, as
+    /// icons, Shut Down while it runs (Start while it's off) and Ctrl+Alt+Del while its console's
+    /// shown.
     fn quick_actions(&self, sel: &Node, current: Tab) -> Vec<Quick> {
         let mut q = vec![];
         let Some((_, _, v)) = self.vm_of(sel) else { return q };
-        if current == Tab::Console && self.console.is_some() {
-            q.push(Quick::TypeClipboard);
-            q.push(Quick::CtrlAltDel);
+        let console = current == Tab::Console && self.console.is_some();
+        match v.power {
+            PowerState::Running => q.push(Quick::ShutDown),
+            PowerState::Halted => q.push(Quick::Start),
+            _ => {}
         }
-        if v.power == PowerState::Running {
-            q.push(Quick::ShutDown);
+        if console {
+            q.push(Quick::CtrlAltDel);
+            q.push(Quick::TypeClipboard);
         }
         q
     }
 
     /// How wide those buttons are, with their gaps.
     fn quick_width(&self, ui: &Ui, sel: &Node, current: Tab) -> f32 {
-        self.quick_actions(sel, current).iter().map(|q| flat_button_width(ui, q.label()) + TOOL_GAP).sum()
+        self.quick_actions(sel, current).iter().map(|q| if q.icon_only() { SQUARE.x } else { flat_button_width(ui, q.label()) } + TOOL_GAP).sum()
     }
 
     /// At the right end of the tab row, after a separator: a VM's or a server's Console, lit while
@@ -5270,8 +5275,9 @@ impl App {
         // the buttons beside a VM's Actions
         let quick = self.quick_actions(sel, current);
         let quick_w = self.quick_width(ui, sel, current);
-        let shut_down = ACTIONS.iter().position(|a| a.op == "clean_shutdown");
-        let shut_down_ok = shut_down.map_or(false, |i| self.can_run(&ACTIONS[i], sel));
+        // Shut Down and Start: which, and whether it can run now
+        let power_of = |op: &str| ACTIONS.iter().position(|a| a.op == op).map(|i| (i, self.can_run(&ACTIONS[i], sel)));
+        let (shut_down, start) = (power_of("clean_shutdown"), power_of("start"));
         let mut console = if current == Tab::Console { self.console.as_mut() } else { None };
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(free).layout(egui::Layout::right_to_left(egui::Align::Center)));
         let ui = &mut child;
@@ -5407,30 +5413,12 @@ impl App {
                 "Turn it on, and more"
             };
             let r = actions_menu_tip(ui, &pal, tip, |ui| menu(ui, out, console.as_deref_mut(), tools.take()));
-            if show_quick {
-                // right to left: Shut Down nearest the Actions
-                for q in quick.iter().rev() {
-                    let on = console.as_ref().map_or(false, |c| c.connected());
-                    let (glyph, tint, ok, tip) = match q {
-                        Quick::ShutDown => ("power", pal.red, shut_down_ok, "Shut the VM down, as its own Shut Down does"),
-                        Quick::CtrlAltDel => ("keyboard", pal.accent, on, "Press Ctrl+Alt+Del on the VM (to log in on Windows)"),
-                        Quick::TypeClipboard => ("paste", pal.accent, on, "Types the text on this computer's clipboard, a key for each character"),
-                    };
-                    let r = flat_button(ui, glyph, q.label(), Some(tint), ok, false, &pal).on_hover_text(tip);
-                    if r.clicked() {
-                        match q {
-                            Quick::ShutDown => out.extend(shut_down.map(Intent::Action)),
-                            Quick::CtrlAltDel => {
-                                if let Some(c) = console.as_deref_mut() {
-                                    c.send_ctrl_alt_del();
-                                }
-                            }
-                            Quick::TypeClipboard => {
-                                if let Some(c) = console.as_deref_mut() {
-                                    c.type_clipboard(ui.ctx());
-                                }
-                            }
-                        }
+            if show_quick && quick.contains(&Quick::TypeClipboard) {
+                let on = console.as_ref().map_or(false, |c| c.connected());
+                let tip = "Types the text on this computer's clipboard, a key for each character";
+                if flat_button(ui, "paste", Quick::TypeClipboard.label(), Some(pal.accent), on, false, &pal).on_hover_text(tip).clicked() {
+                    if let Some(c) = console.as_deref_mut() {
+                        c.type_clipboard(ui.ctx());
                     }
                 }
             }
@@ -5449,6 +5437,29 @@ impl App {
                 let on = current == Tab::Console;
                 if console_button(ui, &pal, on).on_hover_text(if on { "Back to where you were" } else { "Its screen, to work in it" }).clicked() {
                     out.push(Intent::Tab(to));
+                }
+            }
+        }
+        if show_quick {
+            // left of the Console, icons alone (their names when the mouse is over them), right to
+            // left: Ctrl+Alt+Del, then the power button
+            for q in quick.iter().filter(|q| q.icon_only()).rev() {
+                let on = console.as_ref().map_or(false, |c| c.connected());
+                let (glyph, tint, ok) = match q {
+                    Quick::ShutDown => ("power", pal.red, shut_down.map_or(false, |a| a.1)),
+                    Quick::Start => ("power", pal.green, start.map_or(false, |a| a.1)),
+                    _ => ("keyboard", pal.accent, on),
+                };
+                if flat_button(ui, glyph, q.label(), Some(tint), ok, true, &pal).clicked() {
+                    match q {
+                        Quick::ShutDown => out.extend(shut_down.map(|a| Intent::Action(a.0))),
+                        Quick::Start => out.extend(start.map(|a| Intent::Action(a.0))),
+                        _ => {
+                            if let Some(c) = console.as_deref_mut() {
+                                c.send_ctrl_alt_del();
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -10721,17 +10732,24 @@ fn console_button(ui: &mut Ui, pal: &Pal, on: bool) -> egui::Response {
 #[derive(Clone, Copy, PartialEq)]
 enum Quick {
     ShutDown,
+    Start,
     CtrlAltDel,
     TypeClipboard,
 }
 
 impl Quick {
+    /// Its name: by the button, or (an icon alone) when the mouse is over it.
     fn label(self) -> &'static str {
         match self {
             Quick::ShutDown => "Shut Down",
-            Quick::CtrlAltDel => "Ctrl+Alt+Del",
+            Quick::Start => "Start",
+            Quick::CtrlAltDel => "Send Ctrl+Alt+Del",
             Quick::TypeClipboard => "Type the clipboard",
         }
+    }
+
+    fn icon_only(self) -> bool {
+        self != Quick::TypeClipboard
     }
 }
 
