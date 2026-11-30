@@ -5230,9 +5230,10 @@ impl App {
             let tip = if waking {
                 "Turning on…".to_string()
             } else if pool {
-                format!("Turn on {}: the pool's coordinator sends it a Wake-on-LAN signal", h.name)
+                let by = s.data.as_ref().and_then(|d| d.hosts.iter().find(|x| x.is_master)).map_or("the pool's coordinator".to_string(), |c| format!("{}, the pool's coordinator", c.name));
+                format!("Tries to turn {} on with Wake-on-LAN, sent by {} (as XenCenter does)", h.name, by)
             } else if known {
-                format!("Turn on {} (Wake-on-LAN from this computer)", h.name)
+                format!("Tries to turn {} on with Wake-on-LAN, sent from this computer: it only reaches the server on the same network", h.name)
             } else {
                 "Its network card's address isn't known here: turn it on at the server".to_string()
             };
@@ -5242,7 +5243,7 @@ impl App {
         let s = self.server(sid).filter(|s| s.data.is_none() && s.state != ConnState::Connected)?;
         let (name, _) = s.wake.as_ref()?;
         let waking = self.host_waking.contains_key(&format!("srv:{}", sid));
-        Some((sid, None, if waking { "Turning on…".into() } else { format!("Turn on {} (Wake-on-LAN from this computer)", name) }, !waking))
+        Some((sid, None, if waking { "Turning on…".into() } else { format!("Tries to turn {} on with Wake-on-LAN, sent from this computer: it only reaches the server on the same network", name) }, !waking))
     }
 
     /// How wide the buttons at the right end of the tab row are, as icons (0: none): a VM's power

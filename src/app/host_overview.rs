@@ -72,13 +72,15 @@ struct Fact {
     /// A click on it does something (it lights up under the mouse); and what's said under the mouse.
     link: bool,
     tip: String,
-    /// A small button after its value (its label), and whether it can be clicked now.
+    /// A small button after its value (its label), and whether it can be clicked now; and what's
+    /// said over it under the mouse.
     button: Option<(&'static str, bool)>,
+    button_tip: String,
 }
 
 impl Fact {
     fn new(label: &'static str, value: impl Into<String>) -> Fact {
-        Fact { label, value: value.into(), dot: None, copy: false, faint: false, link: false, tip: String::new(), button: None }
+        Fact { label, value: value.into(), dot: None, copy: false, faint: false, link: false, tip: String::new(), button: None, button_tip: String::new() }
     }
 }
 
@@ -234,10 +236,13 @@ impl App {
         let maint_op = this.host_maint.get(&h.rref).copied();
         let disabled = h.is_up() && !h.enabled && !h.in_maintenance() && maint_op.is_none() && !this.host_busy.contains(&h.rref) && !this.host_rebooting.contains_key(&h.rref);
         let waking = this.host_waking.contains_key(&h.rref);
+        let mut button_tip = String::new();
         let (button, action) = if waking {
             // (its state says so)
             (None, None)
-        } else if let Some((sid, r, _, ok)) = this.power_on_of(sel) {
+        } else if let Some((sid, r, tip, ok)) = this.power_on_of(sel) {
+            // (under the mouse: it tries Wake-on-LAN, and who sends it)
+            button_tip = tip;
             (Some(("Power On", ok)), Some(Intent::PowerOn(sid, r)))
         } else if (h.in_maintenance() && h.is_up()) || maint_op == Some(false) {
             (Some(if maint_op.is_some() { ("Leaving…", false) } else { ("Exit maintenance", true) }), Some(Intent::AskMaintenance(s.id, h.rref.clone())))
@@ -248,19 +253,13 @@ impl App {
         };
         // (taken once, inside the page's closure)
         let action = std::cell::Cell::new(action);
-        let mut left = vec![Fact { dot: Some(dot), button, ..Fact::new("State", state) }];
+        let mut left = vec![Fact { dot: Some(dot), button, button_tip, ..Fact::new("State", state) }];
         if let (true, Some(t)) = (h.is_up(), h.boot_time) {
             left.push(Fact::new("Up for", fmt_duration(now - t)));
         }
         left.push(Fact::new("Role", if !d.is_pool() { "Standalone server" } else if h.is_master { "Pool coordinator" } else { "Pool member" }));
         // (its CPUs and memory are in Capacity, its VMs over their list)
-        let by = (!h.is_master).then(|| d.hosts.iter().find(|x| x.is_master).map_or("the coordinator", |c| c.name.as_str()));
-        let knows = h.wake_target().is_some() || (h.is_master && s.wake.is_some());
-        let right = vec![
-            Fact::new("Version", or(&h.version, "Unknown").to_string()),
-            Fact { copy: true, ..Fact::new("Address", h.address.clone()) },
-            wake_fact(&h.power_on_mode, by, d.is_pool(), knows),
-        ];
+        let right = vec![Fact::new("Version", or(&h.version, "Unknown").to_string()), Fact { copy: true, ..Fact::new("Address", h.address.clone()) }];
         let vms_title = format!("VMs on this server  ·  {} of {} running", running, here.len());
 
         // its load, and what's taken
@@ -686,34 +685,6 @@ fn allot(tall: &[f32], room: f32, least: f32) -> Vec<f32> {
 
 /// The facts at the top in two columns (one under the other in a narrow page).
 /// (Whether a fact's button was clicked.)
-/// How a server can be turned on from afar while it's off, for its Overview (only said: Power On,
-/// by its state while it's off, does it). As XenCenter does, a pool member's coordinator (`by`:
-/// its name) sends it a Wake-on-LAN signal, or it's turned on the way the pool was told (`mode`:
-/// iLO, DRAC...). A pool can't turn on its own coordinator (`by` None), nor a lone server itself:
-/// this computer sends the signal then, when it `knows` where to.
-fn wake_fact(mode: &str, by: Option<&str>, pool: bool, knows: bool) -> Fact {
-    const LABEL: &str = "Remote power on";
-    let when = "While it's off, Power On (beside its state) turns it on:";
-    let firmware = "Its firmware (BIOS or UEFI) and network card must have Wake-on-LAN on, which can't be seen from here.";
-    match by {
-        Some(c) if mode.is_empty() || mode == "wake-on-lan" => Fact {
-            tip: format!("{} the pool's coordinator, {}, sends it a Wake-on-LAN signal, as XenCenter does, from inside the servers' own network, wherever this computer is. {}", when, c, firmware),
-            ..Fact::new(LABEL, format!("Wake-on-LAN, via {}", c))
-        },
-        Some(_) => Fact { tip: format!("{} the pool turns it on through {}, as it was set up.", when, mode), ..Fact::new(LABEL, mode.to_string()) },
-        None if knows => Fact {
-            tip: format!(
-                "{} {} so this computer sends it a Wake-on-LAN signal, which only reaches it on the same network. {}",
-                when,
-                if pool { "the pool can't turn on its own coordinator (XenCenter can't either)," } else { "a server on its own has no pool to turn it on," },
-                firmware
-            ),
-            ..Fact::new(LABEL, "Wake-on-LAN, from this computer only")
-        },
-        None => Fact { faint: true, tip: "Its network card's address isn't known here: turn it on at the server.".into(), ..Fact::new(LABEL, "Not available") },
-    }
-}
-
 fn facts(ui: &mut Ui, pal: &Pal, w: f32, left: &[Fact], right: &[Fact]) -> bool {
     let mut clicked = false;
     let mut column = |ui: &mut Ui, cw: f32, list: &[Fact]| {
@@ -809,6 +780,7 @@ fn fact(ui: &mut Ui, pal: &Pal, w: f32, label_w: f32, f: &Fact) -> (egui::Respon
         let b = Rect::from_min_size(pos2(gr.max.x + 14.0, r.center().y - 12.0), vec2(bw, 24.0));
         let hit = ui.interact(b, ui.id().with(("fact-button", f.label)), if enabled { Sense::click() } else { Sense::hover() });
         let hit = if enabled { hit.on_hover_cursor(egui::CursorIcon::PointingHand) } else { hit };
+        let hit = if f.button_tip.is_empty() { hit } else { hit.on_hover_text(&f.button_tip) };
         p.rect(b, Rounding::same(12.0), if enabled && hit.hovered() { pal.hover } else { Color32::TRANSPARENT }, Stroke::new(1.0_f32, if enabled { pal.accent.gamma_multiply(0.7) } else { pal.border }));
         p.text(b.center(), Align2::CENTER_CENTER, label, FontId::proportional(12.5), if enabled { pal.accent } else { pal.ink_faint });
         pressed = enabled && hit.clicked();
@@ -1263,23 +1235,4 @@ mod tests {
         assert_eq!(short_cpu(""), "");
     }
 
-    #[test]
-    fn wake_on_lan_said_by_who_sends_it() {
-        use super::wake_fact;
-        // a member: its coordinator sends it, set up or not yet (Power On sets it)
-        for mode in ["", "wake-on-lan"] {
-            let f = wake_fact(mode, Some("tico"), true, false);
-            assert_eq!(f.value, "Wake-on-LAN, via tico");
-            assert!(f.tip.contains("XenCenter"));
-        }
-        assert_eq!(wake_fact("iLO", Some("tico"), true, true).value, "iLO");
-        // the coordinator, or a lone server: only this computer can
-        let f = wake_fact("wake-on-lan", None, true, true);
-        assert_eq!(f.value, "Wake-on-LAN, from this computer only");
-        assert!(f.tip.contains("own coordinator"));
-        assert!(wake_fact("", None, false, true).tip.contains("on its own"));
-        let f = wake_fact("", None, true, false);
-        assert_eq!(f.value, "Not available");
-        assert!(f.faint);
-    }
 }
