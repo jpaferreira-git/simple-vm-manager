@@ -5178,9 +5178,9 @@ impl App {
 
     /// How wide the buttons at the right end of the tab row are, as icons (0: none): a VM's power
     /// actions and Delete, a connection's Disconnect, and a console's keyboard.
-    fn tab_actions_width(&self, sel: &Node) -> f32 {
+    fn tab_actions_width(&self, ui: &Ui, sel: &Node, current: Tab) -> f32 {
         // buttons, each `TOOL_BTN` and a gap
-        let mut w = 0.0;
+        let mut w = self.quick_width(ui, sel, current);
         if self.vm_of(sel).is_some() || self.host_of(sel).is_some() || self.power_on_of(sel).is_some() {
             w += ACTIONS_BTN + TOOL_GAP; // its Actions: power, snapshots, move… (the keys too)
         }
@@ -5195,6 +5195,26 @@ impl App {
         } else {
             0.0
         }
+    }
+
+    /// The buttons beside a VM's Actions, for what's used most (also in the Actions): Shut Down
+    /// while it runs; Type the clipboard and Ctrl+Alt+Del while its console's shown.
+    fn quick_actions(&self, sel: &Node, current: Tab) -> Vec<Quick> {
+        let mut q = vec![];
+        let Some((_, _, v)) = self.vm_of(sel) else { return q };
+        if current == Tab::Console && self.console.is_some() {
+            q.push(Quick::TypeClipboard);
+            q.push(Quick::CtrlAltDel);
+        }
+        if v.power == PowerState::Running {
+            q.push(Quick::ShutDown);
+        }
+        q
+    }
+
+    /// How wide those buttons are, with their gaps.
+    fn quick_width(&self, ui: &Ui, sel: &Node, current: Tab) -> f32 {
+        self.quick_actions(sel, current).iter().map(|q| flat_button_width(ui, q.label()) + TOOL_GAP).sum()
     }
 
     /// At the right end of the tab row, after a separator: a VM's or a server's Console, lit while
@@ -5247,6 +5267,11 @@ impl App {
         let mut tools = host.as_ref().map(|(sid, href, on, _)| self.host_entries(*sid, href, *on));
         let shot = self.shot_path.is_some() && matches!(self.shot_show.as_str(), "vm-actions" | "host-actions" | "console-actions" | "console-actions-windows");
         let shot_tools = if shot { host.as_ref().map(|(sid, href, on, _)| self.host_entries(*sid, href, *on)) } else { None };
+        // the buttons beside a VM's Actions
+        let quick = self.quick_actions(sel, current);
+        let quick_w = self.quick_width(ui, sel, current);
+        let shut_down = ACTIONS.iter().position(|a| a.op == "clean_shutdown");
+        let shut_down_ok = shut_down.map_or(false, |i| self.can_run(&ACTIONS[i], sel));
         let mut console = if current == Tab::Console { self.console.as_mut() } else { None };
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(free).layout(egui::Layout::right_to_left(egui::Align::Center)));
         let ui = &mut child;
@@ -5282,7 +5307,9 @@ impl App {
         }
         // a VM's or a server's Actions: everything it can do, by name (Console in them too when
         // the row hasn't the room for its own button)
-        let inside = free.width() < need;
+        // (the buttons beside it go first when there isn't the room for all)
+        let show_quick = free.width() >= need;
+        let inside = free.width() < need - quick_w;
         let (vsid, vref) = vm.clone().unwrap_or_default();
         let menu = |ui: &mut Ui, out: &mut Vec<Intent>, console: Option<&mut ConsoleView>, tools: Option<Vec<tools::Entry>>| {
             ui.spacing_mut().item_spacing.y = 1.0;
@@ -5380,6 +5407,33 @@ impl App {
                 "Turn it on, and more"
             };
             let r = actions_menu_tip(ui, &pal, tip, |ui| menu(ui, out, console.as_deref_mut(), tools.take()));
+            if show_quick {
+                // right to left: Shut Down nearest the Actions
+                for q in quick.iter().rev() {
+                    let on = console.as_ref().map_or(false, |c| c.connected());
+                    let (glyph, tint, ok, tip) = match q {
+                        Quick::ShutDown => ("power", pal.red, shut_down_ok, "Shut the VM down, as its own Shut Down does"),
+                        Quick::CtrlAltDel => ("keyboard", pal.accent, on, "Press Ctrl+Alt+Del on the VM (to log in on Windows)"),
+                        Quick::TypeClipboard => ("paste", pal.accent, on, "Types the text on this computer's clipboard, a key for each character"),
+                    };
+                    let r = flat_button(ui, glyph, q.label(), Some(tint), ok, false, &pal).on_hover_text(tip);
+                    if r.clicked() {
+                        match q {
+                            Quick::ShutDown => out.extend(shut_down.map(Intent::Action)),
+                            Quick::CtrlAltDel => {
+                                if let Some(c) = console.as_deref_mut() {
+                                    c.send_ctrl_alt_del();
+                                }
+                            }
+                            Quick::TypeClipboard => {
+                                if let Some(c) = console.as_deref_mut() {
+                                    c.type_clipboard(ui.ctx());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if shot {
                 // the check's screenshot shows it open
                 egui::Area::new(egui::Id::new("actions-shot")).order(egui::Order::Foreground).fixed_pos(pos2(r.max.x - 256.0, r.max.y + 4.0)).show(ui.ctx(), |ui| {
@@ -9731,7 +9785,7 @@ impl eframe::App for App {
                     c.release_mouse();
                 }
             }
-            let actions = self.tab_actions_width(&sel);
+            let actions = self.tab_actions_width(ui, &sel, current);
             // (a VM's or a server's console is a button at the row's end, not a tab among the others;
             // All servers' pages that the toolbar opens are its buttons only)
             // (All servers: Home alone; a page the toolbar opens, none, but the Snapshots page's
@@ -10663,8 +10717,26 @@ fn console_button(ui: &mut Ui, pal: &Pal, on: bool) -> egui::Response {
     resp
 }
 
+/// A button beside a VM's Actions (`quick_actions`).
+#[derive(Clone, Copy, PartialEq)]
+enum Quick {
+    ShutDown,
+    CtrlAltDel,
+    TypeClipboard,
+}
+
+impl Quick {
+    fn label(self) -> &'static str {
+        match self {
+            Quick::ShutDown => "Shut Down",
+            Quick::CtrlAltDel => "Ctrl+Alt+Del",
+            Quick::TypeClipboard => "Type the clipboard",
+        }
+    }
+}
+
 /// How wide the Actions button is.
-const ACTIONS_BTN: f32 = 100.0;
+const ACTIONS_BTN: f32 = 116.0;
 
 /// The Actions button at the tab row's end: "Actions" and an arrow on a soft grey pill; a click
 /// opens what `add` puts in its menu. Where it is.
@@ -10687,7 +10759,12 @@ pub(super) fn actions_menu_tip(ui: &mut Ui, pal: &Pal, tip: &str, add: impl FnOn
     let p = ui.painter();
     let font = FontId::new(13.0, FontFamily::Name("bold".into()));
     let text = p.layout_no_wrap("Actions".into(), font, pal.ink);
-    let x = pill.center().x - (text.size().x + 16.0) / 2.0;
+    // a lightning bolt, "Actions", the arrow
+    let x = pill.center().x - (text.size().x + 16.0 + 18.0) / 2.0;
+    let b = pos2(x + 6.0, pill.center().y);
+    let bolt = vec![b + vec2(1.5, -6.5), b + vec2(-3.5, 1.0), b + vec2(-0.2, 1.0), b + vec2(-1.5, 6.5), b + vec2(3.5, -1.0), b + vec2(0.2, -1.0)];
+    p.add(egui::Shape::convex_polygon(bolt, pal.accent, Stroke::NONE));
+    let x = x + 18.0;
     p.galley(pos2(x, pill.center().y - text.size().y / 2.0), text.clone(), pal.ink);
     let c = pos2(x + text.size().x + 10.0, pill.center().y);
     p.add(egui::Shape::line(vec![pos2(c.x - 3.5, c.y - 1.5), pos2(c.x, c.y + 2.0), pos2(c.x + 3.5, c.y - 1.5)], Stroke::new(1.4_f32, pal.ink_soft)));
