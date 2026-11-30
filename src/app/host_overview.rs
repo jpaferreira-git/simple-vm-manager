@@ -3,11 +3,15 @@
 //! what each one uses, and its storage and network cards. The pool's adds its servers up, and lists
 //! them, its VMs and its storage. The rest is in the Details tab.
 
-use super::overview::{fit, fmt_rate, pair, panel, row, say, section, section_link, tile_rows, Fig, Lead, Tail, Tile};
+use super::overview::{card_row, card_row_height, fit, fmt_rate, panel, row, say, section, section_link, tile_rows, Fig, Lead, Tail, Tile};
 use super::*;
 
-/// How many lines a list shows before "Show all".
-const FEW: usize = 8;
+/// The least a row of the grid's cards is cut down to when the page is short (titles and all): a
+/// card shorter than that is never cut (Capacity), a list keeps about four of its lines in view.
+const ROW_LEAST: f32 = 210.0;
+
+/// The room under the grid's cards (the page's margin, and what's under them), keyed by the page.
+const BELOW: &str = "overview-below";
 
 /// A card of the grid: a section's title and its panel.
 type Card<'c> = &'c dyn Fn(&mut Ui, &mut (), &mut Vec<Intent>);
@@ -297,117 +301,116 @@ impl App {
         let sid = s.id;
         let cpus = h.cpu_count;
         let up = h.is_up();
-        egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
-            page(ui, |ui, w| {
-                if !strip.is_empty() {
-                    super::alerts::alert_strip(ui, &pal, &strip, out);
-                    ui.add_space(16.0);
+        fitted_page(ui, &sel.key, |ui, w, space| {
+            if !strip.is_empty() {
+                super::alerts::alert_strip(ui, &pal, &strip, out);
+                ui.add_space(16.0);
+            }
+            // a restart taking longer than a server usually does: what it may be, what to do
+            if let Some(m) = this.slow_restart(h) {
+                let title = format!("{} is taking longer than usual to restart.", h.name);
+                let text = format!(
+                    "It was told to restart {} minutes ago and hasn't answered since; a server usually takes 3 to 8 minutes. It may be stuck while starting (its firmware, a disk check, a message waiting for a key) or up but not on the network: look at its screen, or ping {}. The pool goes on without it.",
+                    m,
+                    if h.address.is_empty() { "it".to_string() } else { h.address.clone() }
+                );
+                crate::newvm::alert(ui, &pal, false, &title, &text, None);
+                ui.add_space(16.0);
+            }
+            // told to turn on a while ago, no answer yet: what it may be
+            if let Some(m) = this.slow_power_on(h) {
+                let title = format!("{} hasn't turned on yet.", h.name);
+                let text = format!(
+                    "It was sent a Wake-on-LAN signal {} minutes ago; a server usually answers within 3 to 8. Wake-on-LAN may be off in its firmware (BIOS or UEFI) or for its network card, or it may have no power or no cable. The signal only reaches it on its own network.",
+                    m
+                );
+                crate::newvm::alert(ui, &pal, false, &title, &text, None);
+                ui.add_space(16.0);
+            }
+            if facts(ui, &pal, w, &left, &right) {
+                if let Some(a) = action.take() {
+                    out.push(a);
                 }
-                // a restart taking longer than a server usually does: what it may be, what to do
-                if let Some(m) = this.slow_restart(h) {
-                    let title = format!("{} is taking longer than usual to restart.", h.name);
-                    let text = format!(
-                        "It was told to restart {} minutes ago and hasn't answered since; a server usually takes 3 to 8 minutes. It may be stuck while starting (its firmware, a disk check, a message waiting for a key) or up but not on the network: look at its screen, or ping {}. The pool goes on without it.",
-                        m,
-                        if h.address.is_empty() { "it".to_string() } else { h.address.clone() }
-                    );
-                    crate::newvm::alert(ui, &pal, false, &title, &text, None);
-                    ui.add_space(16.0);
-                }
-                // told to turn on a while ago, no answer yet: what it may be
-                if let Some(m) = this.slow_power_on(h) {
-                    let title = format!("{} hasn't turned on yet.", h.name);
-                    let text = format!(
-                        "It was sent a Wake-on-LAN signal {} minutes ago; a server usually answers within 3 to 8. Wake-on-LAN may be off in its firmware (BIOS or UEFI) or for its network card, or it may have no power or no cable. The signal only reaches it on its own network.",
-                        m
-                    );
-                    crate::newvm::alert(ui, &pal, false, &title, &text, None);
-                    ui.add_space(16.0);
-                }
-                if facts(ui, &pal, w, &left, &right) {
-                    if let Some(a) = action.take() {
-                        out.push(a);
-                    }
-                }
-                ui.add_space(24.0);
-                if section_link(ui, &pal, "Load  ·  the last ten minutes", "Performance") {
-                    out.push(Intent::Tab(Tab::Performance));
-                }
-                load_tiles(ui, &pal, w, cpus, load);
-                ui.add_space(24.0);
-                let cap: Card = &|ui, _, _| {
-                    section(ui, &pal, "Capacity");
-                    if up {
-                        capacity(ui, &pal, &room, "Server");
-                    } else {
-                        // (an off server's figures say nothing, and its free memory may read none)
-                        panel(ui, &pal, |ui| {
-                            row(ui, &pal, Some(Lead::Mark("memory")), "Memory", fmt_bytes(h.mem_total).as_str(), Tail::Nothing, false, false);
-                            row(ui, &pal, Some(Lead::Mark("cpu")), "CPUs", &h.cpu_count.to_string(), Tail::Nothing, false, true);
-                        });
-                    }
-                };
-                let list: Card = &|ui, _, out| {
-                    section(ui, &pal, "VMs on this server");
-                    load_rows(ui, &pal, "host-vms", &vms, "No VMs on this server", out);
-                };
-                let sto: Card = &|ui, _, out| {
-                    section(ui, &pal, "Storage");
+            }
+            ui.add_space(24.0);
+            if section_link(ui, &pal, "Load  ·  the last ten minutes", "Performance") {
+                out.push(Intent::Tab(Tab::Performance));
+            }
+            load_tiles(ui, &pal, w, cpus, load);
+            ui.add_space(24.0);
+            let cap: Card = &|ui, _, _| {
+                section(ui, &pal, "Capacity");
+                if up {
+                    capacity(ui, &pal, &room, "Server");
+                } else {
+                    // (an off server's figures say nothing, and its free memory may read none)
                     panel(ui, &pal, |ui| {
-                        if stores.is_empty() {
-                            row(ui, &pal, None, "No storage", "", Tail::Nothing, false, true);
+                        row(ui, &pal, Some(Lead::Mark("memory")), "Memory", fmt_bytes(h.mem_total).as_str(), Tail::Nothing, false, false);
+                        row(ui, &pal, Some(Lead::Mark("cpu")), "CPUs", &h.cpu_count.to_string(), Tail::Nothing, false, true);
+                    });
+                }
+            };
+            let list: Card = &|ui, _, out| {
+                section(ui, &pal, "VMs on this server");
+                load_rows(ui, &pal, &vms, "No VMs on this server", out);
+            };
+            let sto: Card = &|ui, _, out| {
+                section(ui, &pal, "Storage");
+                panel(ui, &pal, |ui| {
+                    if stores.is_empty() {
+                        row(ui, &pal, None, "No storage", "", Tail::Nothing, false, true);
+                    }
+                    for (i, (x, mounted)) in stores.iter().enumerate() {
+                        let trouble = match mounted {
+                            Some(false) if up => Some("Not mounted here"),
+                            _ => None,
+                        };
+                        if store_row(ui, &pal, d, x, "", trouble, i + 1 == stores.len()).clicked() {
+                            out.push(Intent::Select(format!("sr:{}:{}", sid, x.rref)));
                         }
-                        for (i, (x, mounted)) in stores.iter().enumerate() {
-                            let trouble = match mounted {
-                                Some(false) if up => Some("Not mounted here"),
-                                _ => None,
+                    }
+                });
+            };
+            let net: Card = &|ui, _, out| {
+                section(ui, &pal, "Network");
+                panel(ui, &pal, |ui| {
+                    if h.nics.is_empty() {
+                        row(ui, &pal, None, "No network cards found", "", Tail::Nothing, false, true);
+                    }
+                    for (i, n) in h.nics.iter().enumerate() {
+                        let traffic = nic_load.and_then(|l| l.iter().find(|l| l.0 == n.device));
+                        let busy = this.ip_busy.contains(&n.pif);
+                        if nic_row(ui, &pal, n, traffic.filter(|_| up), up, busy, i + 1 == h.nics.len()) {
+                            out.push(Intent::ChangeIp(sid, h.rref.clone(), n.pif.clone()));
+                        }
+                    }
+                });
+            };
+            let end = grid(ui, &sel.key, w, out, [cap, list, sto, net], space);
+            // its USB devices, and the VMs they're passed to (a click goes to that VM)
+            if !usbs.is_empty() {
+                ui.add_space(24.0);
+                ui.vertical(|ui| {
+                    ui.set_width(if w >= 720.0 { (w - 20.0) / 2.0 } else { w });
+                    section(ui, &pal, "USB devices");
+                    panel(ui, &pal, |ui| {
+                        for (i, (u, vm)) in usbs.iter().enumerate() {
+                            let value = match vm {
+                                Some(x) => format!("{}  ·  {}", x.1, if u.attached { "in use" } else { "at its start" }),
+                                None => "Free".to_string(),
                             };
-                            if store_row(ui, &pal, d, x, "", trouble, i + 1 == stores.len()).clicked() {
-                                out.push(Intent::Select(format!("sr:{}:{}", sid, x.rref)));
-                            }
-                        }
-                    });
-                };
-                let net: Card = &|ui, _, out| {
-                    section(ui, &pal, "Network");
-                    panel(ui, &pal, |ui| {
-                        if h.nics.is_empty() {
-                            row(ui, &pal, None, "No network cards found", "", Tail::Nothing, false, true);
-                        }
-                        for (i, n) in h.nics.iter().enumerate() {
-                            let traffic = nic_load.and_then(|l| l.iter().find(|l| l.0 == n.device));
-                            let busy = this.ip_busy.contains(&n.pif);
-                            if nic_row(ui, &pal, n, traffic.filter(|_| up), up, busy, i + 1 == h.nics.len()) {
-                                out.push(Intent::ChangeIp(sid, h.rref.clone(), n.pif.clone()));
-                            }
-                        }
-                    });
-                };
-                grid(ui, w, out, [cap, list, sto, net], ["capacity-vms", "storage-network"]);
-                // its USB devices, and the VMs they're passed to (a click goes to that VM)
-                if !usbs.is_empty() {
-                    ui.add_space(24.0);
-                    ui.vertical(|ui| {
-                        ui.set_width(if w >= 720.0 { (w - 20.0) / 2.0 } else { w });
-                        section(ui, &pal, "USB devices");
-                        panel(ui, &pal, |ui| {
-                            for (i, (u, vm)) in usbs.iter().enumerate() {
-                                let value = match vm {
-                                    Some(x) => format!("{}  ·  {}", x.1, if u.attached { "in use" } else { "at its start" }),
-                                    None => "Free".to_string(),
-                                };
-                                let tip = format!("{}  ·  port {}{}{}", u.name(), or(&u.path, "unknown"), if u.ids.is_empty() { String::new() } else { format!("  ·  {}", u.ids) }, if u.serial.is_empty() { String::new() } else { format!("  ·  serial {}", u.serial) });
-                                let (resp, _) = row(ui, &pal, Some(Lead::Mark("usb")), &u.short(), &value, if vm.is_some() { Tail::Chevron } else { Tail::Nothing }, vm.is_some(), i + 1 == usbs.len());
-                                if resp.on_hover_text(tip).clicked() {
-                                    if let Some((r, _)) = vm {
-                                        out.push(Intent::Select(format!("vm:{}:{}", sid, r)));
-                                    }
+                            let tip = format!("{}  ·  port {}{}{}", u.name(), or(&u.path, "unknown"), if u.ids.is_empty() { String::new() } else { format!("  ·  {}", u.ids) }, if u.serial.is_empty() { String::new() } else { format!("  ·  serial {}", u.serial) });
+                            let (resp, _) = row(ui, &pal, Some(Lead::Mark("usb")), &u.short(), &value, if vm.is_some() { Tail::Chevron } else { Tail::Nothing }, vm.is_some(), i + 1 == usbs.len());
+                            if resp.on_hover_text(tip).clicked() {
+                                if let Some((r, _)) = vm {
+                                    out.push(Intent::Select(format!("vm:{}:{}", sid, r)));
                                 }
                             }
-                        });
+                        }
                     });
-                }
-            });
+                });
+            }
+            end
         });
     }
 
@@ -502,56 +505,54 @@ impl App {
         stores.sort_by_key(|x| (x.host.is_some(), x.host.as_deref().and_then(|h| d.host(h)).map(|h| h.name.to_lowercase()), x.name.to_lowercase()));
 
         let sid = s.id;
-        egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
-            page(ui, |ui, w| {
-                if strip(ui, &pal, w, &line).map_or(false, |i| line[i].link) {
-                    out.push(Intent::PoolUpdates(Some(sid)));
+        fitted_page(ui, &sel.key, |ui, w, space| {
+            if strip(ui, &pal, w, &line).map_or(false, |i| line[i].link) {
+                out.push(Intent::PoolUpdates(Some(sid)));
+            }
+            if helper_card {
+                ui.add_space(16.0);
+                match super::helper_page::helper_card(ui, &pal) {
+                    Some(true) => out.push(Intent::Tab(Tab::Helper)),
+                    Some(false) => hide_card = true,
+                    None => {}
                 }
-                if helper_card {
-                    ui.add_space(16.0);
-                    match super::helper_page::helper_card(ui, &pal) {
-                        Some(true) => out.push(Intent::Tab(Tab::Helper)),
-                        Some(false) => hide_card = true,
-                        None => {}
+            }
+            ui.add_space(22.0);
+            section(ui, &pal, "Load  ·  the last ten minutes");
+            load_tiles(ui, &pal, w, cpus, load);
+            ui.add_space(24.0);
+            let cap: Card = &|ui, _, _| {
+                section(ui, &pal, "Capacity");
+                capacity(ui, &pal, &room, "Servers");
+            };
+            let srv: Card = &|ui, _, out| {
+                section(ui, &pal, "Servers");
+                load_rows(ui, &pal, &servers, "No servers", out);
+            };
+            let list: Card = &|ui, _, out| {
+                section(ui, &pal, &format!("VMs  ·  {} of {} running", running, d.vms.len()));
+                load_rows(ui, &pal, &vms, "No VMs in this pool", out);
+            };
+            let sto: Card = &|ui, _, out| {
+                section(ui, &pal, "Storage");
+                panel(ui, &pal, |ui| {
+                    if stores.is_empty() {
+                        row(ui, &pal, None, "No storage", "", Tail::Nothing, false, true);
                     }
-                }
-                ui.add_space(22.0);
-                section(ui, &pal, "Load  ·  the last ten minutes");
-                load_tiles(ui, &pal, w, cpus, load);
-                ui.add_space(24.0);
-                let cap: Card = &|ui, _, _| {
-                    section(ui, &pal, "Capacity");
-                    capacity(ui, &pal, &room, "Servers");
-                };
-                let srv: Card = &|ui, _, out| {
-                    section(ui, &pal, "Servers");
-                    load_rows(ui, &pal, "pool-hosts", &servers, "No servers", out);
-                };
-                let list: Card = &|ui, _, out| {
-                    section(ui, &pal, &format!("VMs  ·  {} of {} running", running, d.vms.len()));
-                    load_rows(ui, &pal, "pool-vms", &vms, "No VMs in this pool", out);
-                };
-                let sto: Card = &|ui, _, out| {
-                    section(ui, &pal, "Storage");
-                    panel(ui, &pal, |ui| {
-                        if stores.is_empty() {
-                            row(ui, &pal, None, "No storage", "", Tail::Nothing, false, true);
+                    for (i, x) in stores.iter().enumerate() {
+                        let aside = x.host.as_deref().and_then(|h| d.host(h)).map_or("", |h| h.name.as_str());
+                        let trouble = match d.sr_trouble(x) {
+                            Some(t) if t.nowhere => Some("Not mounted"),
+                            Some(_) => Some("Not mounted everywhere"),
+                            None => None,
+                        };
+                        if store_row(ui, &pal, d, x, aside, trouble, i + 1 == stores.len()).clicked() {
+                            out.push(Intent::Select(format!("sr:{}:{}", sid, x.rref)));
                         }
-                        for (i, x) in stores.iter().enumerate() {
-                            let aside = x.host.as_deref().and_then(|h| d.host(h)).map_or("", |h| h.name.as_str());
-                            let trouble = match d.sr_trouble(x) {
-                                Some(t) if t.nowhere => Some("Not mounted"),
-                                Some(_) => Some("Not mounted everywhere"),
-                                None => None,
-                            };
-                            if store_row(ui, &pal, d, x, aside, trouble, i + 1 == stores.len()).clicked() {
-                                out.push(Intent::Select(format!("sr:{}:{}", sid, x.rref)));
-                            }
-                        }
-                    });
-                };
-                grid(ui, w, out, [cap, srv, list, sto], ["capacity-servers", "vms-storage"]);
-            });
+                    }
+                });
+            };
+            grid(ui, &sel.key, w, out, [cap, srv, list, sto], space)
         });
         if hide_card {
             self.helper_hidden.insert(card_key);
@@ -580,22 +581,97 @@ fn page(ui: &mut Ui, add: impl FnOnce(&mut Ui, f32)) {
     });
 }
 
-/// Four cards two by two, each row's two as tall as each other (`keys` names the rows); one
-/// under the other in a narrow page.
-fn grid(ui: &mut Ui, w: f32, out: &mut Vec<Intent>, cards: [Card; 4], keys: [&str; 2]) {
-    if w >= 720.0 {
-        let half = (w - 20.0) / 2.0;
-        pair(ui, keys[0], half, &mut (), out, cards[0], cards[1]);
-        ui.add_space(24.0);
-        pair(ui, keys[1], half, &mut (), out, cards[2], cards[3]);
-    } else {
-        for (i, card) in cards.into_iter().enumerate() {
-            if i > 0 {
-                ui.add_space(24.0);
+/// How much room the grid's cards have: the page's height on the screen, less what's over them
+/// and what's under them.
+#[derive(Clone, Copy)]
+struct Space {
+    /// The page's height on the screen, and where it starts (it moves as the page scrolls).
+    view: f32,
+    top: f32,
+    /// What's under the grid, as measured the frame before.
+    below: f32,
+}
+
+impl Space {
+    /// For a grid starting at `y`.
+    fn at(&self, y: f32) -> f32 {
+        self.view - (y - self.top) - self.below
+    }
+}
+
+/// A server's or a pool's Overview: a `page` whose grid of cards (`add` gets the room for it, and
+/// says where it ended) fits in the window, so that the page itself only scrolls when the window
+/// is too short for that. `key` is the page's (what's under the grid is measured for each).
+fn fitted_page(ui: &mut Ui, key: &str, add: impl FnOnce(&mut Ui, f32, Space) -> f32) {
+    let view = ui.available_height();
+    let below_id = egui::Id::new((BELOW, key));
+    let below: f32 = ui.data(|d| d.get_temp(below_id)).unwrap_or(28.0);
+    egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
+        let top = ui.cursor().min.y;
+        let mut grid_end = None;
+        page(ui, |ui, w| grid_end = Some(add(ui, w, Space { view, top, below })));
+        if let Some(end) = grid_end {
+            let measured = ui.min_rect().max.y - end;
+            if (measured - below).abs() > 0.5 {
+                ui.data_mut(|d| d.insert_temp(below_id, measured));
+                ui.ctx().request_discard("what's under the Overview's cards changed height");
             }
-            card(ui, &mut (), out);
+        }
+    });
+}
+
+/// Four cards two by two, each row's two as tall as each other; one under the other in a narrow
+/// page. The rows share the room there is in `space` (none cut to less than `ROW_LEAST`): when
+/// they're taller, the tallest are cut down first, their rows scrolling inside their cards instead
+/// of the page. Where the grid ends.
+fn grid(ui: &mut Ui, key: &str, w: f32, out: &mut Vec<Intent>, cards: [Card; 4], space: Space) -> f32 {
+    let gap = 24.0;
+    let wide = w >= 720.0;
+    let (rows, width): (Vec<&[Card]>, f32) = if wide { (cards.chunks(2).collect(), (w - 20.0) / 2.0) } else { (cards.chunks(1).collect(), w) };
+    let ids: Vec<egui::Id> = (0..rows.len()).map(|i| egui::Id::new(("overview-grid", key, wide, i))).collect();
+    // each row as tall as it is with all of its rows shown (the frame before), cut down to fit
+    let tall: Option<Vec<f32>> = ids.iter().map(|id| card_row_height(ui, *id)).collect();
+    let most: Vec<Option<f32>> = match tall {
+        Some(tall) => {
+            let fits = allot(&tall, space.at(ui.cursor().min.y) - gap * (rows.len() - 1) as f32, ROW_LEAST);
+            tall.iter().zip(fits).map(|(t, f)| (f < *t - 0.5).then_some(f)).collect()
+        }
+        // (the first time: measured, then drawn again at once)
+        None => vec![None; rows.len()],
+    };
+    for (i, row) in rows.into_iter().enumerate() {
+        if i > 0 {
+            ui.add_space(gap);
+        }
+        card_row(ui, ids[i], width, &mut (), out, row, most[i]);
+    }
+    ui.cursor().min.y
+}
+
+/// Heights for rows `tall` each, to fit in `room` together. When they all fit, as tall as they are;
+/// otherwise the tallest cut down to the same height, so the rest of them fit, but none cut to less
+/// than `least` (and a row shorter than that not at all): the rows then take more than `room`.
+fn allot(tall: &[f32], room: f32, least: f32) -> Vec<f32> {
+    let floor: Vec<f32> = tall.iter().map(|t| t.min(least)).collect();
+    if tall.iter().sum::<f32>() <= room {
+        return tall.to_vec();
+    }
+    if floor.iter().sum::<f32>() >= room {
+        return floor;
+    }
+    // the height the tallest are cut to: the most at which they all still fit
+    let at = |cut: f32| -> f32 { tall.iter().zip(&floor).map(|(t, f)| cut.clamp(*f, *t)).sum() };
+    let (mut lo, mut hi) = (0.0f32, tall.iter().copied().fold(0.0, f32::max));
+    for _ in 0..40 {
+        let mid = (lo + hi) / 2.0;
+        if at(mid) > room {
+            hi = mid;
+        } else {
+            lo = mid;
         }
     }
+    let cut = lo.floor();
+    tall.iter().zip(&floor).map(|(t, f)| cut.clamp(*f, *t)).collect()
 }
 
 /// The facts at the top in two columns (one under the other in a narrow page).
@@ -862,38 +938,37 @@ fn bar(p: &egui::Painter, pal: &Pal, r: Rect, parts: &[(f64, Color32)]) {
     }
 }
 
-/// VMs or servers, each with what it uses now; past a few, the rest behind "Show all".
-fn load_rows(ui: &mut Ui, pal: &Pal, id: &str, lines: &[LoadLine], empty: &str, out: &mut Vec<Intent>) {
+/// VMs or servers, each with what it uses now: all of them (when they're more than its card has
+/// room for, they scroll inside it).
+fn load_rows(ui: &mut Ui, pal: &Pal, lines: &[LoadLine], empty: &str, out: &mut Vec<Intent>) {
     panel(ui, pal, |ui| {
         if lines.is_empty() {
             row(ui, pal, None, empty, "", Tail::Nothing, false, true);
             return;
         }
-        let all_id = egui::Id::new(("show-all", id));
-        let all: bool = ui.data(|d| d.get_temp(all_id)).unwrap_or(false);
-        let more = lines.len() > FEW;
-        let shown = if all || !more { lines.len() } else { FEW - 1 };
         // the memory column as wide as its widest
         let mem_w = lines.iter().map(|l| ui.painter().layout_no_wrap(l.mem.clone(), FontId::proportional(13.0), pal.ink).size().x).fold(0.0, f32::max);
-        for (i, l) in lines[..shown].iter().enumerate() {
-            if load_row(ui, pal, l, mem_w, i + 1 == shown && !more).clicked() {
-                out.push(Intent::Select(l.key.clone()));
+        for (i, l) in lines.iter().enumerate() {
+            // (one scrolled out of its card only takes its place: hundreds of VMs cost little)
+            if !ui.is_rect_visible(Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), LOAD_ROW))) {
+                ui.add_space(LOAD_ROW);
+                continue;
             }
-        }
-        if more {
-            let text = if all { "Show fewer".to_string() } else { format!("Show all {}", lines.len()) };
-            if row(ui, pal, Some(Lead::Mark("more")), &text, "", Tail::Nothing, true, true).0.clicked() {
-                ui.data_mut(|d| d.insert_temp(all_id, !all));
+            if load_row(ui, pal, l, mem_w, i + 1 == lines.len()).clicked() {
+                out.push(Intent::Select(l.key.clone()));
             }
         }
     });
 }
 
+/// How tall a line of a list of VMs or servers is.
+const LOAD_ROW: f32 = 46.0;
+
 /// A VM or a server: its icon and name (and what's beside it), and on the right its CPU over the
 /// last ten minutes and now (or its state when it isn't running), and its memory.
 fn load_row(ui: &mut Ui, pal: &Pal, l: &LoadLine, mem_w: f32, last: bool) -> egui::Response {
     let w = ui.available_width();
-    let (r, resp) = ui.allocate_exact_size(vec2(w, 46.0), Sense::click());
+    let (r, resp) = ui.allocate_exact_size(vec2(w, LOAD_ROW), Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     let p = ui.painter().clone();
     let hot = resp.hovered();
@@ -1099,4 +1174,23 @@ fn nic_row(ui: &mut Ui, pal: &Pal, n: &HostNic, traffic: Option<&(String, Vec<f6
     let col = if !up { pal.ink_faint.gamma_multiply(0.45) } else if resp.hovered() { pal.accent } else { pal.ink_soft };
     paint_glyph(&p, Rect::from_center_size(pen.center(), vec2(16.0, 16.0)), "edit", col);
     up && resp.clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::allot;
+
+    #[test]
+    fn cards_share_the_room_tallest_cut_first() {
+        // all of them fit: as tall as they are
+        assert_eq!(allot(&[196.0, 150.0], 400.0, 210.0), vec![196.0, 150.0]);
+        // a long list of VMs beside Capacity, storage and network under them: only the list is cut
+        assert_eq!(allot(&[540.0, 150.0], 500.0, 210.0), vec![350.0, 150.0]);
+        // two long rows: cut to the same height
+        assert_eq!(allot(&[900.0, 700.0], 600.0, 210.0), vec![300.0, 300.0]);
+        // one long, one a bit taller than the least: the long one gives more
+        assert_eq!(allot(&[900.0, 260.0], 500.0, 210.0), vec![250.0, 250.0]);
+        // too little room: none cut below the least (or what it is, when that's less); the page scrolls
+        assert_eq!(allot(&[900.0, 180.0, 700.0], 300.0, 210.0), vec![210.0, 180.0, 210.0]);
+    }
 }

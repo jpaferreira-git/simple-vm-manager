@@ -60,6 +60,9 @@ to XenCenter, feature by feature: [Simple VM Manager and XenCenter](docs/xencent
   network, address and speed, the management card marked, an unplugged one said so); and **USB
   devices**, when it has any. Near a limit (memory almost all taken, CPUs busy, more virtual CPUs
   than real ones, storage nearly full) the card turns amber, then red, saying what that means.
+  The cards fit the window: when there's more than they have room for (hundreds of VMs), the
+  longest ones (the list of VMs first) get shorter and scroll inside, so the page itself doesn't
+  have to; only a window too short for a few lines of each scrolls the page as well.
 - **A server's tools** — in a server's *Actions*:
   - *Restart Toolstack…* starts its management (xapi) again, for when it misbehaves (tasks that
     never end, VMs that won't start or stop); its VMs keep running, and the app connects again
@@ -118,7 +121,7 @@ to XenCenter, feature by feature: [Simple VM Manager and XenCenter](docs/xencent
 - **A pool's Overview** — one line with its version and its license (green; amber when it runs out
   within 30 days or is a trial; red once it has run out), then its servers' load added up, its
   capacity, its servers (each with its CPU and memory), all its VMs (the busiest first) and its
-  storage. When something is wrong (a server off or not answering, storage not mounted, the license
+  storage, its cards fitting the window as a server's do (a long list scrolls inside its card). When something is wrong (a server off or not answering, storage not mounted, the license
   running out, servers on different versions) its Details tab gets an orange dot and says what,
   under *Needs attention*.
 - **Pool updates** — *Updates* on the toolbar, or the Updates item on a pool's Overview: green
