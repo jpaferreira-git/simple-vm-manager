@@ -5345,11 +5345,11 @@ impl App {
                         c.paste_clipboard(ui.ctx());
                     }
                     if on {
-                        r.response.on_hover_text("Gives the text on this computer's clipboard to the VM's XenServer VM Tools and presses Ctrl+V: at once, accents and all");
+                        r.response.on_hover_text("Gives the text on this computer's clipboard to the VM's XenServer VM Tools and presses Ctrl+V: at once, accents and all. Older VM Tools and the login screen don't take it: Type the clipboard does");
                     }
                 }
                 let (glyph, tip) = if c.vm_tools {
-                    ("keyboard", "Types the text on this computer's clipboard, a key for each character: for the login screen, where VM Tools can't paste")
+                    ("keyboard", "Types the text on this computer's clipboard, a key for each character: when Paste the clipboard does nothing (older VM Tools, the login screen)")
                 } else {
                     ("paste", "Types the text on this computer's clipboard, a key for each character: for a Linux console, an installer, a login screen…")
                 };

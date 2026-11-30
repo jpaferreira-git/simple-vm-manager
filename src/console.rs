@@ -10,10 +10,11 @@
 //! The clipboard: text a console puts on its clipboard (RFB ServerCutText: a server's text console
 //! when text is selected with the mouse, a Windows VM with XenServer VM Tools when something is
 //! copied there) comes onto this computer's. This computer's never goes to the VM by a key: Ctrl+V
-//! and Ctrl+Shift+V reach the VM as keys. It goes only when asked, from the Actions menu: "Type the
-//! clipboard" types it, a key for each character; on a Windows VM with VM Tools, "Paste the
-//! clipboard" gives it to them (ClientCutText, which XenServer's QEMU hands its VM Tools) and
-//! presses Ctrl+V.
+//! and Ctrl+Shift+V reach the VM as keys (the first time, a note says where to paste ours). It goes
+//! only when asked, from the Actions menu: "Type the clipboard" types it, a key for each character;
+//! on a Windows VM with VM Tools, "Paste the clipboard" gives it to them (ClientCutText, which
+//! XenServer's QEMU hands its VM Tools) and presses Ctrl+V. Older VM Tools, and the login screen,
+//! don't take it, and nothing tells: a note says to type it then.
 
 use crate::app::{dialog_button, Look};
 use crate::conn::{Connection, ConsoleStream};
@@ -1508,6 +1509,8 @@ pub struct ConsoleView {
     paste: Option<(Paste, u8)>,
     /// This frame's Paste event was that one.
     paste_taken: bool,
+    /// Ctrl+V went to the VM as keys and the note on how to paste this computer's was shown.
+    paste_hint_shown: bool,
     /// Text to type, once no key is held any more.
     to_type: Option<String>,
     /// The console's clipboard as last copied here, and when the connection came (the VM may tell
@@ -1582,6 +1585,7 @@ impl ConsoleView {
             vm_tools: false,
             paste: None,
             paste_taken: false,
+            paste_hint_shown: false,
             to_type: None,
             shared_clip: None,
             connected_at: None,
@@ -1805,7 +1809,12 @@ impl ConsoleView {
                 Some(t) => {
                     self.paste_taken = true;
                     match mode {
-                        Paste::Give if self.demo.is_none() => self.give(&t),
+                        Paste::Give if self.demo.is_none() => {
+                            // the VM Tools may not take it (older ones, a locked or login screen),
+                            // and nothing tells when they don't: say what to do then
+                            self.show_note("Nothing pasted? Older VM Tools and the login screen can't take it: use Type the clipboard.");
+                            self.give(&t);
+                        }
                         _ => self.type_text_later(t),
                     }
                 }
@@ -2170,8 +2179,17 @@ impl ConsoleView {
                     // (the clipboard Type the clipboard asked for: it's typed, not a key)
                     Event::Paste(_) if self.paste_taken => {}
                     // Ctrl+V and Ctrl+Shift+V never paste this computer's clipboard: the VM gets
-                    // the keys, for its own clipboard (Type the clipboard, in Actions, types ours)
-                    Event::Paste(_) => self.tap('v' as u32, if scancodes { 0x2f } else { 0 }),
+                    // the keys, for its own clipboard; the first time, a note says where ours is
+                    Event::Paste(_) => {
+                        self.tap('v' as u32, if scancodes { 0x2f } else { 0 });
+                        if !std::mem::replace(&mut self.paste_hint_shown, true) {
+                            self.show_note(if self.vm_tools {
+                                "Ctrl+V pastes the VM's own clipboard. Yours: Actions › Paste or Type the clipboard."
+                            } else {
+                                "Ctrl+V pastes the VM's own clipboard. Yours: Actions › Type the clipboard."
+                            });
+                        }
+                    }
                     _ => {}
                 }
             }

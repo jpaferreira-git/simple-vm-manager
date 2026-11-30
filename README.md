@@ -168,7 +168,9 @@ to XenCenter, feature by feature: [Simple VM Manager and XenCenter](docs/xencent
   digits and symbols, as on a US keyboard; about 40 characters a second, as fast as XenServer
   passes keys on to a VM without dropping any). On a Windows VM with XenServer VM Tools, *Paste the
   clipboard* comes first: it hands the text to the VM Tools and presses Ctrl+V, at once and with
-  accents (Western European letters). *Send Ctrl+Alt+Del* is after them, and *Send other keys* has
+  accents (Western European letters). Older VM Tools, and the Windows login or lock screen, don't
+  take it, and nothing comes back to say so: if nothing is pasted, *Type the clipboard* works there.
+  The first Ctrl+V in a console shows a note pointing to these. *Send Ctrl+Alt+Del* is after them, and *Send other keys* has
   the other combinations and the Linux text consoles. What you copy in a Windows VM with VM Tools
   comes onto your computer's clipboard. On a server's console
   text selected with the mouse is copied, and the mouse wheel scrolls back through what went by. (A
