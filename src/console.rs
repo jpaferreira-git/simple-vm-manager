@@ -10,10 +10,11 @@
 //! The clipboard: text a console puts on its clipboard (RFB ServerCutText: a server's text console
 //! when text is selected with the mouse, a Windows VM with XenServer VM Tools when something is
 //! copied there) comes onto this computer's. This computer's never goes to the VM by a key: Ctrl+V
-//! and Ctrl+Shift+V reach the VM as keys. It goes only when asked, from the Actions menu: "Type the
-//! clipboard" types it, a key for each character; on a Windows VM with VM Tools, "Paste the
-//! clipboard" gives it to them (ClientCutText, which XenServer's QEMU hands its VM Tools) and
-//! presses Ctrl+V.
+//! and Ctrl+Shift+V reach the VM as keys (the first time, a note says where to paste ours). It goes
+//! only when asked, from the Actions menu: "Type the clipboard" types it, a key for each character;
+//! on a Windows VM with VM Tools, "Paste the clipboard" gives it to them (ClientCutText, which
+//! XenServer's QEMU hands its VM Tools) and presses Ctrl+V. Older VM Tools, and the login screen,
+//! don't take it, and nothing tells: a note says to type it then.
 
 use crate::app::{dialog_button, Look};
 use crate::conn::{Connection, ConsoleStream};
@@ -1508,6 +1509,8 @@ pub struct ConsoleView {
     paste: Option<(Paste, u8)>,
     /// This frame's Paste event was that one.
     paste_taken: bool,
+    /// Ctrl+V went to the VM as keys and the note on how to paste this computer's was shown.
+    paste_hint_shown: bool,
     /// Text to type, once no key is held any more.
     to_type: Option<String>,
     /// The console's clipboard as last copied here, and when the connection came (the VM may tell
@@ -1524,11 +1527,9 @@ pub struct ConsoleView {
     rel_buttons: u8,
     /// Ctrl and Alt were both down last frame.
     ctrl_alt: bool,
-    /// The VM's setting for a USB tablet (the app's; true for a server's console).
+    /// The VM's setting for a USB tablet (the app's; true for a server's console). The app gives
+    /// every HVM VM one, from its next start.
     pub usb_tablet: bool,
-    /// Asked for one: the app makes the change, once.
-    pub want_tablet: bool,
-    tablet_asked: bool,
     /// Keep what goes up a text console's screen, for the wheel: a VM's that isn't Windows (a Linux
     /// VM's text console keeps none of its own). A server's keeps its own.
     text_history: bool,
@@ -1582,6 +1583,7 @@ impl ConsoleView {
             vm_tools: false,
             paste: None,
             paste_taken: false,
+            paste_hint_shown: false,
             to_type: None,
             shared_clip: None,
             connected_at: None,
@@ -1591,8 +1593,6 @@ impl ConsoleView {
             rel_buttons: 0,
             ctrl_alt: false,
             usb_tablet: true,
-            want_tablet: false,
-            tablet_asked: false,
             text_history: !os.starts_with("XenServer ") && !os.to_lowercase().contains("windows"),
             back: 0,
             back_rest: 0.0,
@@ -1805,7 +1805,12 @@ impl ConsoleView {
                 Some(t) => {
                     self.paste_taken = true;
                     match mode {
-                        Paste::Give if self.demo.is_none() => self.give(&t),
+                        Paste::Give if self.demo.is_none() => {
+                            // the VM Tools may not take it (older ones, a locked or login screen),
+                            // and nothing tells when they don't: say what to do then
+                            self.show_note("Nothing pasted? Older VM Tools and the login screen can't take it: use Type the clipboard.");
+                            self.give(&t);
+                        }
                         _ => self.type_text_later(t),
                     }
                 }
@@ -1822,26 +1827,20 @@ impl ConsoleView {
         }
     }
 
-    /// Over a screen whose VM has a PS/2 mouse: a click there gives it the mouse; and, when the VM
-    /// has no USB tablet, the button that gives it one.
-    fn mouse_hint(&mut self, ui: &mut Ui, pal: &Pal, area: Rect) {
-        let offer = !self.usb_tablet && !self.tablet_asked;
-        let (text, button) = ("Click to use the mouse · Ctrl+Alt lets go", "Add USB tablet");
-        let tip = "This VM's mouse is a PS/2 mouse: it takes moves, not where the pointer is, so its pointer would drift from yours. The screen holds your mouse instead while you use it there. A USB tablet follows your pointer exactly; it comes at the VM's next start.";
-        let width = |t: &str, font: FontId| ui.painter().layout_no_wrap(t.into(), font, Color32::WHITE).size().x;
-        let button_w = if offer { (50.0 + width(button, egui::TextStyle::Button.resolve(ui.style()))).max(80.0) + 10.0 } else { 0.0 };
-        let w = (width(text, FontId::proportional(13.0)) + 28.0 + button_w).min(area.width() - 12.0);
+    /// Over a screen whose VM has a PS/2 mouse: a click there gives it the mouse. The app has
+    /// given it a USB tablet (its setting): from its next start the mouse is free.
+    fn mouse_hint(&mut self, ui: &mut Ui, _pal: &Pal, area: Rect) {
+        let text = if self.usb_tablet {
+            "Click to use the mouse · Ctrl+Alt lets go · free after the VM restarts"
+        } else {
+            "Click to use the mouse · Ctrl+Alt lets go"
+        };
+        let tip = "This VM's mouse is still a PS/2 mouse: it takes moves, not where the pointer is, so its pointer would drift from yours. The screen holds your mouse instead while you use it there. The app gives every VM a USB tablet, which follows your pointer exactly: it comes at the VM's next restart, and then the mouse is never held.";
+        let w = (ui.painter().layout_no_wrap(text.into(), FontId::proportional(13.0), Color32::WHITE).size().x + 28.0).min(area.width() - 12.0);
         let r = Rect::from_center_size(pos2(area.center().x, area.min.y + 34.0), vec2(w, 40.0));
         ui.painter().rect_filled(r, Rounding::same(8.0), Color32::from_black_alpha(215));
-        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(r.shrink2(vec2(12.0, 6.0))).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
-            if offer && dialog_button(ui, pal, "usb", button, Look::Plain, true) {
-                self.want_tablet = true;
-                self.tablet_asked = true;
-                self.show_note("The VM gets its USB tablet when it restarts.");
-            }
-            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.add(egui::Label::new(egui::RichText::new(text).size(13.0).color(Color32::from_gray(235))).truncate()).on_hover_text(tip);
-            });
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(r.shrink2(vec2(12.0, 6.0))).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
+            ui.add(egui::Label::new(egui::RichText::new(text).size(13.0).color(Color32::from_gray(235))).truncate()).on_hover_text(tip);
         });
     }
 
@@ -2170,8 +2169,17 @@ impl ConsoleView {
                     // (the clipboard Type the clipboard asked for: it's typed, not a key)
                     Event::Paste(_) if self.paste_taken => {}
                     // Ctrl+V and Ctrl+Shift+V never paste this computer's clipboard: the VM gets
-                    // the keys, for its own clipboard (Type the clipboard, in Actions, types ours)
-                    Event::Paste(_) => self.tap('v' as u32, if scancodes { 0x2f } else { 0 }),
+                    // the keys, for its own clipboard; the first time, a note says where ours is
+                    Event::Paste(_) => {
+                        self.tap('v' as u32, if scancodes { 0x2f } else { 0 });
+                        if !std::mem::replace(&mut self.paste_hint_shown, true) {
+                            self.show_note(if self.vm_tools {
+                                "Ctrl+V pastes the VM's own clipboard. Yours: Actions › Paste or Type the clipboard."
+                            } else {
+                                "Ctrl+V pastes the VM's own clipboard. Yours: Actions › Type the clipboard."
+                            });
+                        }
+                    }
                     _ => {}
                 }
             }

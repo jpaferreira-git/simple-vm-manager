@@ -784,6 +784,10 @@ pub struct App {
     /// Storage it has done that for while it stays unmounted (once each), and what to do next.
     auto_tried: HashSet<(u32, String)>,
     auto_queue: Vec<(u32, String)>,
+    /// HVM VMs found without a USB tablet (a PS/2 mouse, held by the console) and given one, once
+    /// each: what's waiting to be.
+    tablet_tried: HashSet<String>,
+    tablet_queue: Vec<(u32, String)>,
     /// Storage checks under way for the New VM dialog: pool, storage, server.
     sr_checking: HashSet<(u32, String, Option<String>)>,
     /// The ISO file whose description is being typed in, if any.
@@ -931,6 +935,8 @@ impl App {
             share_clipboard: saved.clipboard,
             auto_tried: HashSet::new(),
             auto_queue: vec![],
+            tablet_tried: HashSet::new(),
+            tablet_queue: vec![],
             sr_checking: HashSet::new(),
             iso_edit: None,
             iso_saving: HashMap::new(),
@@ -3393,6 +3399,9 @@ impl App {
                 self.repair_job(sid, sr, true, ctx);
             }
         }
+        for (sid, vm) in std::mem::take(&mut self.tablet_queue) {
+            self.edit_vm(sid, vm, VmChange::UsbTablet, ctx);
+        }
     }
 
     fn on_fetched(&mut self, id: u32, r: Result<PoolData, ApiError>) {
@@ -3414,6 +3423,15 @@ impl App {
                             _ => {
                                 self.auto_tried.remove(&key);
                             }
+                        }
+                    }
+                }
+                // a VM whose mouse is a PS/2 mouse (no USB tablet) gets a USB tablet, from its next
+                // start, once: its pointer then follows yours and the console never holds the mouse
+                if !shot {
+                    for v in d.vms.iter().filter(|v| v.virt_mode == "HVM" && !v.usb_tablet) {
+                        if self.tablet_tried.insert(v.rref.clone()) {
+                            self.tablet_queue.push((id, v.rref.clone()));
                         }
                     }
                 }
@@ -5178,9 +5196,9 @@ impl App {
 
     /// How wide the buttons at the right end of the tab row are, as icons (0: none): a VM's power
     /// actions and Delete, a connection's Disconnect, and a console's keyboard.
-    fn tab_actions_width(&self, sel: &Node) -> f32 {
+    fn tab_actions_width(&self, sel: &Node, current: Tab) -> f32 {
         // buttons, each `TOOL_BTN` and a gap
-        let mut w = 0.0;
+        let mut w = self.quick_width(sel, current);
         if self.vm_of(sel).is_some() || self.host_of(sel).is_some() || self.power_on_of(sel).is_some() {
             w += ACTIONS_BTN + TOOL_GAP; // its Actions: power, snapshots, move… (the keys too)
         }
@@ -5195,6 +5213,33 @@ impl App {
         } else {
             0.0
         }
+    }
+
+    /// The icons left of a VM's Console and Actions, for what's used most (also in the Actions),
+    /// left to right: Shut Down while it runs (Start while it's off); while its console's shown,
+    /// Ctrl+Alt+Del and this computer's clipboard (pasted on a Windows VM with VM Tools, typed
+    /// elsewhere). Their names show when the mouse is over them.
+    fn quick_actions(&self, sel: &Node, current: Tab) -> Vec<Quick> {
+        let mut q = vec![];
+        let Some((_, _, v)) = self.vm_of(sel) else { return q };
+        match v.power {
+            PowerState::Running => q.push(Quick::ShutDown),
+            PowerState::Halted => q.push(Quick::Start),
+            _ => {}
+        }
+        if current == Tab::Console && self.console.is_some() {
+            q.push(Quick::CtrlAltDel);
+            // (the demo's Windows VMs aren't running: its screenshot gives Web Server VM Tools)
+            let shot = self.shot_path.is_some() && self.shot_show == "console-actions-windows";
+            let vm_tools = (v.tools_installed && v.os.to_lowercase().contains("windows")) || shot;
+            q.push(if vm_tools { Quick::Paste } else { Quick::Type });
+        }
+        q
+    }
+
+    /// How wide those buttons are, with their gaps.
+    fn quick_width(&self, sel: &Node, current: Tab) -> f32 {
+        self.quick_actions(sel, current).len() as f32 * (SQUARE.x + TOOL_GAP)
     }
 
     /// At the right end of the tab row, after a separator: a VM's or a server's Console, lit while
@@ -5247,6 +5292,12 @@ impl App {
         let mut tools = host.as_ref().map(|(sid, href, on, _)| self.host_entries(*sid, href, *on));
         let shot = self.shot_path.is_some() && matches!(self.shot_show.as_str(), "vm-actions" | "host-actions" | "console-actions" | "console-actions-windows");
         let shot_tools = if shot { host.as_ref().map(|(sid, href, on, _)| self.host_entries(*sid, href, *on)) } else { None };
+        // the buttons beside a VM's Actions
+        let quick = self.quick_actions(sel, current);
+        let quick_w = self.quick_width(sel, current);
+        // Shut Down and Start: which, and whether it can run now
+        let power_of = |op: &str| ACTIONS.iter().position(|a| a.op == op).map(|i| (i, self.can_run(&ACTIONS[i], sel)));
+        let (shut_down, start) = (power_of("clean_shutdown"), power_of("start"));
         let mut console = if current == Tab::Console { self.console.as_mut() } else { None };
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(free).layout(egui::Layout::right_to_left(egui::Align::Center)));
         let ui = &mut child;
@@ -5282,7 +5333,9 @@ impl App {
         }
         // a VM's or a server's Actions: everything it can do, by name (Console in them too when
         // the row hasn't the room for its own button)
-        let inside = free.width() < need;
+        // (the buttons beside it go first when there isn't the room for all)
+        let show_quick = free.width() >= need;
+        let inside = free.width() < need - quick_w;
         let (vsid, vref) = vm.clone().unwrap_or_default();
         let menu = |ui: &mut Ui, out: &mut Vec<Intent>, console: Option<&mut ConsoleView>, tools: Option<Vec<tools::Entry>>| {
             ui.spacing_mut().item_spacing.y = 1.0;
@@ -5345,11 +5398,11 @@ impl App {
                         c.paste_clipboard(ui.ctx());
                     }
                     if on {
-                        r.response.on_hover_text("Gives the text on this computer's clipboard to the VM's XenServer VM Tools and presses Ctrl+V: at once, accents and all");
+                        r.response.on_hover_text("Gives the text on this computer's clipboard to the VM's XenServer VM Tools and presses Ctrl+V: at once, accents and all. Older VM Tools and the login screen don't take it: Type the clipboard does");
                     }
                 }
                 let (glyph, tip) = if c.vm_tools {
-                    ("keyboard", "Types the text on this computer's clipboard, a key for each character: for the login screen, where VM Tools can't paste")
+                    ("keyboard", "Types the text on this computer's clipboard, a key for each character: when Paste the clipboard does nothing (older VM Tools, the login screen)")
                 } else {
                     ("paste", "Types the text on this computer's clipboard, a key for each character: for a Linux console, an installer, a login screen…")
                 };
@@ -5395,6 +5448,35 @@ impl App {
                 let on = current == Tab::Console;
                 if console_button(ui, &pal, on).on_hover_text(if on { "Back to where you were" } else { "Its screen, to work in it" }).clicked() {
                     out.push(Intent::Tab(to));
+                }
+            }
+        }
+        if show_quick {
+            // left of the Console and Actions, icons alone (their names when the mouse is over
+            // them), drawn right to left
+            for q in quick.iter().rev() {
+                let on = console.as_ref().map_or(false, |c| c.connected());
+                let (glyph, tint, ok) = match q {
+                    Quick::ShutDown => ("power", pal.red, shut_down.map_or(false, |a| a.1)),
+                    Quick::Start => ("power", pal.green, start.map_or(false, |a| a.1)),
+                    Quick::CtrlAltDel => ("cad", pal.accent, on),
+                    Quick::Paste => ("paste", pal.accent, on),
+                    Quick::Type => ("keyboard", pal.accent, on),
+                };
+                if flat_button(ui, glyph, q.label(), Some(tint), ok, true, &pal).clicked() {
+                    match q {
+                        Quick::ShutDown => out.extend(shut_down.map(|a| Intent::Action(a.0))),
+                        Quick::Start => out.extend(start.map(|a| Intent::Action(a.0))),
+                        _ => {
+                            if let Some(c) = console.as_deref_mut() {
+                                match q {
+                                    Quick::CtrlAltDel => c.send_ctrl_alt_del(),
+                                    Quick::Paste => c.paste_clipboard(ui.ctx()),
+                                    _ => c.type_clipboard(ui.ctx()),
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -7657,9 +7739,6 @@ impl App {
             c.vm_tools = vm_tools || (self.shot_path.is_some() && self.shot_show == "console-actions-windows");
             c.usb_tablet = usb_tablet;
             c.ui(ui, &pal, allow_keyboard);
-            if std::mem::take(&mut c.want_tablet) {
-                out.push(Intent::EditVm(sid, c.vm.clone(), VmChange::UsbTablet));
-            }
         }
     }
 
@@ -9731,7 +9810,7 @@ impl eframe::App for App {
                     c.release_mouse();
                 }
             }
-            let actions = self.tab_actions_width(&sel);
+            let actions = self.tab_actions_width(&sel, current);
             // (a VM's or a server's console is a button at the row's end, not a tab among the others;
             // All servers' pages that the toolbar opens are its buttons only)
             // (All servers: Home alone; a page the toolbar opens, none, but the Snapshots page's
@@ -10663,8 +10742,33 @@ fn console_button(ui: &mut Ui, pal: &Pal, on: bool) -> egui::Response {
     resp
 }
 
+/// A button beside a VM's Actions (`quick_actions`).
+#[derive(Clone, Copy, PartialEq)]
+enum Quick {
+    ShutDown,
+    Start,
+    CtrlAltDel,
+    /// This computer's clipboard to a Windows VM's VM Tools, then Ctrl+V.
+    Paste,
+    /// This computer's clipboard typed, a key for each character.
+    Type,
+}
+
+impl Quick {
+    /// Its name, shown when the mouse is over it.
+    fn label(self) -> &'static str {
+        match self {
+            Quick::ShutDown => "Shut Down",
+            Quick::Start => "Start",
+            Quick::CtrlAltDel => "Send Ctrl+Alt+Del",
+            Quick::Paste => "Paste the clipboard (VM Tools)",
+            Quick::Type => "Type the clipboard",
+        }
+    }
+}
+
 /// How wide the Actions button is.
-const ACTIONS_BTN: f32 = 100.0;
+const ACTIONS_BTN: f32 = 116.0;
 
 /// The Actions button at the tab row's end: "Actions" and an arrow on a soft grey pill; a click
 /// opens what `add` puts in its menu. Where it is.
@@ -10687,7 +10791,12 @@ pub(super) fn actions_menu_tip(ui: &mut Ui, pal: &Pal, tip: &str, add: impl FnOn
     let p = ui.painter();
     let font = FontId::new(13.0, FontFamily::Name("bold".into()));
     let text = p.layout_no_wrap("Actions".into(), font, pal.ink);
-    let x = pill.center().x - (text.size().x + 16.0) / 2.0;
+    // a lightning bolt, "Actions", the arrow
+    let x = pill.center().x - (text.size().x + 16.0 + 18.0) / 2.0;
+    let b = pos2(x + 6.0, pill.center().y);
+    let bolt = vec![b + vec2(1.5, -6.5), b + vec2(-3.5, 1.0), b + vec2(-0.2, 1.0), b + vec2(-1.5, 6.5), b + vec2(3.5, -1.0), b + vec2(0.2, -1.0)];
+    p.add(egui::Shape::convex_polygon(bolt, pal.accent, Stroke::NONE));
+    let x = x + 18.0;
     p.galley(pos2(x, pill.center().y - text.size().y / 2.0), text.clone(), pal.ink);
     let c = pos2(x + text.size().x + 10.0, pill.center().y);
     p.add(egui::Shape::line(vec![pos2(c.x - 3.5, c.y - 1.5), pos2(c.x, c.y + 2.0), pos2(c.x + 3.5, c.y - 1.5)], Stroke::new(1.4_f32, pal.ink_soft)));
