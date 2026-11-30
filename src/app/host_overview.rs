@@ -72,13 +72,15 @@ struct Fact {
     /// A click on it does something (it lights up under the mouse); and what's said under the mouse.
     link: bool,
     tip: String,
-    /// A small button after its value (its label), and whether it can be clicked now.
+    /// A small button after its value (its label), and whether it can be clicked now; and what's
+    /// said over it under the mouse.
     button: Option<(&'static str, bool)>,
+    button_tip: String,
 }
 
 impl Fact {
     fn new(label: &'static str, value: impl Into<String>) -> Fact {
-        Fact { label, value: value.into(), dot: None, copy: false, faint: false, link: false, tip: String::new(), button: None }
+        Fact { label, value: value.into(), dot: None, copy: false, faint: false, link: false, tip: String::new(), button: None, button_tip: String::new() }
     }
 }
 
@@ -99,6 +101,8 @@ struct Room {
     vms_mem: i64,
     cpus: i64,
     vcpus: i64,
+    /// The CPUs' model, as the server names it (a pool's when its servers all have the same).
+    model: String,
 }
 
 /// A line in a list of VMs or servers: what it uses now; a click shows it.
@@ -232,10 +236,13 @@ impl App {
         let maint_op = this.host_maint.get(&h.rref).copied();
         let disabled = h.is_up() && !h.enabled && !h.in_maintenance() && maint_op.is_none() && !this.host_busy.contains(&h.rref) && !this.host_rebooting.contains_key(&h.rref);
         let waking = this.host_waking.contains_key(&h.rref);
+        let mut button_tip = String::new();
         let (button, action) = if waking {
             // (its state says so)
             (None, None)
-        } else if let Some((sid, r, _, ok)) = this.power_on_of(sel) {
+        } else if let Some((sid, r, tip, ok)) = this.power_on_of(sel) {
+            // (under the mouse: it tries Wake-on-LAN, and who sends it)
+            button_tip = tip;
             (Some(("Power On", ok)), Some(Intent::PowerOn(sid, r)))
         } else if (h.in_maintenance() && h.is_up()) || maint_op == Some(false) {
             (Some(if maint_op.is_some() { ("Leaving…", false) } else { ("Exit maintenance", true) }), Some(Intent::AskMaintenance(s.id, h.rref.clone())))
@@ -246,18 +253,14 @@ impl App {
         };
         // (taken once, inside the page's closure)
         let action = std::cell::Cell::new(action);
-        let mut left = vec![Fact { dot: Some(dot), button, ..Fact::new("State", state) }];
+        let mut left = vec![Fact { dot: Some(dot), button, button_tip, ..Fact::new("State", state) }];
         if let (true, Some(t)) = (h.is_up(), h.boot_time) {
             left.push(Fact::new("Up for", fmt_duration(now - t)));
         }
-        left.push(Fact { copy: true, ..Fact::new("Address", h.address.clone()) });
         left.push(Fact::new("Role", if !d.is_pool() { "Standalone server" } else if h.is_master { "Pool coordinator" } else { "Pool member" }));
-        let right = vec![
-            Fact::new("Version", or(&h.version, "Unknown").to_string()),
-            Fact::new("CPUs", if h.cpu_model.is_empty() { h.cpu_count.to_string() } else { format!("{}  ·  {}", h.cpu_count, h.cpu_model) }),
-            Fact::new("Memory", fmt_bytes(h.mem_total)),
-            Fact::new("VMs", format!("{} of {} running", running, here.len())),
-        ];
+        // (its CPUs and memory are in Capacity, its VMs over their list)
+        let right = vec![Fact::new("Version", or(&h.version, "Unknown").to_string()), Fact { copy: true, ..Fact::new("Address", h.address.clone()) }];
+        let vms_title = format!("VMs on this server  ·  {} of {} running", running, here.len());
 
         // its load, and what's taken
         let read = this.read_load(h);
@@ -275,6 +278,7 @@ impl App {
             vms_mem: d.vms.iter().filter(on_it).map(|v| if v.mem_actual > 0 { v.mem_actual } else { v.mem_dyn_max }).sum(),
             cpus: h.cpu_count,
             vcpus: d.vms.iter().filter(on_it).map(|v| v.vcpus).sum(),
+            model: h.cpu_model.clone(),
         };
         let vms = this.vm_lines(s, d, here, false);
 
@@ -346,12 +350,13 @@ impl App {
                     // (an off server's figures say nothing, and its free memory may read none)
                     panel(ui, &pal, |ui| {
                         row(ui, &pal, Some(Lead::Mark("memory")), "Memory", fmt_bytes(h.mem_total).as_str(), Tail::Nothing, false, false);
-                        row(ui, &pal, Some(Lead::Mark("cpu")), "CPUs", &h.cpu_count.to_string(), Tail::Nothing, false, true);
+                        let cpus = if h.cpu_model.is_empty() { h.cpu_count.to_string() } else { format!("{}  ·  {}", h.cpu_count, short_cpu(&h.cpu_model)) };
+                        row(ui, &pal, Some(Lead::Mark("cpu")), "CPUs", &cpus, Tail::Nothing, false, true);
                     });
                 }
             };
             let list: Card = &|ui, _, out| {
-                section(ui, &pal, "VMs on this server");
+                section(ui, &pal, &vms_title);
                 load_rows(ui, &pal, &vms, "No VMs on this server", out);
             };
             let sto: Card = &|ui, _, out| {
@@ -478,6 +483,10 @@ impl App {
             vms_mem: d.vms.iter().filter(on).map(|v| if v.mem_actual > 0 { v.mem_actual } else { v.mem_dyn_max }).sum(),
             cpus,
             vcpus: d.vms.iter().filter(on).map(|v| v.vcpus).sum(),
+            model: match up.first() {
+                Some(h) if up.iter().all(|o| o.cpu_model == h.cpu_model) => h.cpu_model.clone(),
+                _ => String::new(),
+            },
         };
 
         // its servers, the coordinator first
@@ -771,6 +780,7 @@ fn fact(ui: &mut Ui, pal: &Pal, w: f32, label_w: f32, f: &Fact) -> (egui::Respon
         let b = Rect::from_min_size(pos2(gr.max.x + 14.0, r.center().y - 12.0), vec2(bw, 24.0));
         let hit = ui.interact(b, ui.id().with(("fact-button", f.label)), if enabled { Sense::click() } else { Sense::hover() });
         let hit = if enabled { hit.on_hover_cursor(egui::CursorIcon::PointingHand) } else { hit };
+        let hit = if f.button_tip.is_empty() { hit } else { hit.on_hover_text(&f.button_tip) };
         p.rect(b, Rounding::same(12.0), if enabled && hit.hovered() { pal.hover } else { Color32::TRANSPARENT }, Stroke::new(1.0_f32, if enabled { pal.accent.gamma_multiply(0.7) } else { pal.border }));
         p.text(b.center(), Align2::CENTER_CENTER, label, FontId::proportional(12.5), if enabled { pal.accent } else { pal.ink_faint });
         pressed = enabled && hit.clicked();
@@ -844,6 +854,7 @@ fn capacity(ui: &mut Ui, pal: &Pal, r: &Room, own: &str) {
             pal,
             "memory",
             "Memory",
+            "",
             &format!("{} of {}", fmt_bytes(r.total - r.free), fmt_bytes(r.total)),
             &[(kept as f64 / total, pal.grey), (vms as f64 / total, tone.unwrap_or(pal.green))],
             &[(pal.grey, format!("{} {}", own, fmt_bytes(kept))), (tone.unwrap_or(pal.green), format!("VMs {}", fmt_bytes(vms))), (pal.stripe, format!("Free {}", fmt_bytes(r.free)))],
@@ -859,21 +870,25 @@ fn capacity(ui: &mut Ui, pal: &Pal, r: &Room, own: &str) {
             pal,
             "cpu",
             "CPUs",
+            &short_cpu(&r.model),
             &format!("{} virtual on {}", r.vcpus, r.cpus),
             &[(each.min(1.0), tone.unwrap_or(pal.accent))],
             &[(tone.unwrap_or(pal.accent), format!("VMs {}", r.vcpus)), (pal.stripe, format!("Free {}", (r.cpus - r.vcpus).max(0)))],
             warn,
-            "The CPUs the running VMs have, against the server's real ones. More virtual than real is common; when they're all busy, they wait their turn.",
+            &format!(
+                "{}The CPUs the running VMs have, against the server's real ones. More virtual than real is common; when they're all busy, they wait their turn.",
+                if r.model.is_empty() { String::new() } else { format!("{}\n\n", r.model) }
+            ),
             true,
         );
     });
 }
 
-/// A row with a bar: its icon, label and value (in the warning's colour near a limit), the bar in
-/// parts (each a share of the whole, in its colour), and under it a key, or near a limit what that
-/// means (more under the mouse).
+/// A row with a bar: its icon, label (and beside it, softer, what it is) and value (in the
+/// warning's colour near a limit), the bar in parts (each a share of the whole, in its colour), and
+/// under it a key, or near a limit what that means (more under the mouse).
 #[allow(clippy::too_many_arguments)]
-fn meter(ui: &mut Ui, pal: &Pal, glyph: &'static str, label: &str, value: &str, parts: &[(f64, Color32)], key: &[(Color32, String)], warn: Option<(Color32, String)>, tip: &str, last: bool) {
+fn meter(ui: &mut Ui, pal: &Pal, glyph: &'static str, label: &str, aside: &str, value: &str, parts: &[(f64, Color32)], key: &[(Color32, String)], warn: Option<(Color32, String)>, tip: &str, last: bool) {
     let w = ui.available_width();
     let (r, resp) = ui.allocate_exact_size(vec2(w, 84.0), Sense::hover());
     let p = ui.painter().clone();
@@ -885,7 +900,13 @@ fn meter(ui: &mut Ui, pal: &Pal, glyph: &'static str, label: &str, value: &str, 
     let lab = p.text(pos2(tx, top), Align2::LEFT_CENTER, label, FontId::proportional(14.0), pal.ink);
     let col = warn.as_ref().map_or(pal.ink_soft, |w| w.0);
     let (g, _) = fit(&p, value, FontId::proportional(13.5), col, right - lab.max.x - 16.0);
-    p.galley(pos2(right - g.size().x, top - g.size().y / 2.0), g, col);
+    let value_x = right - g.size().x;
+    p.galley(pos2(value_x, top - g.size().y / 2.0), g, col);
+    // what it is, between the two, cut short to fit (all of it under the mouse)
+    if !aside.is_empty() && value_x - lab.max.x > 60.0 {
+        let (g, _) = fit(&p, aside, FontId::proportional(13.0), pal.ink_faint, value_x - lab.max.x - 26.0);
+        p.galley(pos2(lab.max.x + 10.0, top - g.size().y / 2.0), g, pal.ink_faint);
+    }
     bar(&p, pal, Rect::from_min_max(pos2(tx, r.min.y + 42.0), pos2(right, r.min.y + 50.0)), parts);
     let ky = r.min.y + 66.0;
     match &warn {
@@ -919,6 +940,16 @@ fn meter(ui: &mut Ui, pal: &Pal, glyph: &'static str, label: &str, value: &str, 
     if !last {
         p.line_segment([pos2(tx, r.max.y - 0.5), pos2(r.max.x, r.max.y - 0.5)], Stroke::new(1.0_f32, pal.border.gamma_multiply(0.6)));
     }
+}
+
+/// A CPU's model without its trademarks and filler ("Intel(R) Core(TM) i5-9500T CPU @ 2.20GHz":
+/// "Intel Core i5-9500T @ 2.20GHz").
+fn short_cpu(model: &str) -> String {
+    let mut m = model.to_string();
+    for t in ["(R)", "(r)", "(TM)", "(tm)", "(C)"] {
+        m = m.replace(t, " ");
+    }
+    m.split_whitespace().filter(|w| !matches!(*w, "CPU" | "Processor")).collect::<Vec<_>>().join(" ")
 }
 
 /// A bar in parts, each a share of the whole in its colour, over a track; rounded at its ends.
@@ -1193,4 +1224,15 @@ mod tests {
         // too little room: none cut below the least (or what it is, when that's less); the page scrolls
         assert_eq!(allot(&[900.0, 180.0, 700.0], 300.0, 210.0), vec![210.0, 180.0, 210.0]);
     }
+
+    #[test]
+    fn cpu_models_said_shortly() {
+        use super::short_cpu;
+        assert_eq!(short_cpu("Intel(R) Core(TM) i5-9500T CPU @ 2.20GHz"), "Intel Core i5-9500T @ 2.20GHz");
+        assert_eq!(short_cpu("11th Gen Intel(R) Core(TM) i5-11500 @ 2.70GHz"), "11th Gen Intel Core i5-11500 @ 2.70GHz");
+        assert_eq!(short_cpu("AMD EPYC 7302 16-Core Processor"), "AMD EPYC 7302 16-Core");
+        assert_eq!(short_cpu("AMD Ryzen 9 7940HS w/ Radeon 780M Graphics"), "AMD Ryzen 9 7940HS w/ Radeon 780M Graphics");
+        assert_eq!(short_cpu(""), "");
+    }
+
 }

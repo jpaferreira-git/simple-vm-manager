@@ -4561,17 +4561,17 @@ impl DemoConnection {
             nics: vec![
                 HostNic {
                     device: "eth0".into(), network: "Pool-wide network 0".into(), ip: addr.into(), management: true, carrier: true, speed: 1000,
-                    mac: format!("aa:16:3e:00:{}:01", &r[r.len() - 1..]), netmask: "255.255.0.0".into(), pif: format!("{}-pif-eth0", r),
+                    mac: format!("aa:16:3e:00:0{}:01", &r[r.len() - 1..]), netmask: "255.255.0.0".into(), pif: format!("{}-pif-eth0", r),
                     mode: "Static".into(), gateway: "10.20.0.1".into(), dns: "10.20.0.1, 1.1.1.1".into(),
                 },
                 HostNic {
                     device: "eth1".into(), network: "Storage network".into(), ip: addr.replace("10.20.", "10.30."), management: false, carrier: true, speed: 10000,
-                    mac: format!("aa:16:3e:00:{}:02", &r[r.len() - 1..]), netmask: "255.255.0.0".into(), pif: format!("{}-pif-eth1", r),
+                    mac: format!("aa:16:3e:00:0{}:02", &r[r.len() - 1..]), netmask: "255.255.0.0".into(), pif: format!("{}-pif-eth1", r),
                     mode: "Static".into(), gateway: String::new(), dns: String::new(),
                 },
                 HostNic {
                     device: "eth2".into(), network: "Pool-wide network 2".into(), ip: String::new(), management: false, carrier: false, speed: 0,
-                    mac: format!("aa:16:3e:00:{}:03", &r[r.len() - 1..]), netmask: String::new(), pif: format!("{}-pif-eth2", r),
+                    mac: format!("aa:16:3e:00:0{}:03", &r[r.len() - 1..]), netmask: String::new(), pif: format!("{}-pif-eth2", r),
                     mode: "None".into(), gateway: String::new(), dns: String::new(),
                 },
             ],
