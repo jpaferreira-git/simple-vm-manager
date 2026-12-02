@@ -719,6 +719,9 @@ pub struct App {
     log: Vec<LogEntry>,
     /// Jobs under way that log only when they end, by key: their "In progress" line.
     jobs: HashMap<String, usize>,
+    /// Something the user started is listed under Activities from this line of the log on:
+    /// Activities opens by itself to show it under way, once no dialog is in the way.
+    show_activities: Option<usize>,
     /// What was being made when contact was lost, kept in a file till it's sorted out.
     unfinished: Vec<Unfinished>,
     /// What's being typed on the shown VM's Overview.
@@ -908,6 +911,7 @@ impl App {
             next_id: 1,
             log: vec![],
             jobs: HashMap::new(),
+            show_activities: None,
             unfinished: load_unfinished(),
             ov: OverviewEdit::default(),
             perf: HashMap::new(),
@@ -2403,6 +2407,28 @@ impl App {
         }
     }
 
+    /// What the user just did logged its lines from `from` on: one that runs a while (listed under
+    /// Activities) has Activities open by itself, so it's seen going (not with --screenshot: the
+    /// check shows what it asks for).
+    fn activities_for(&mut self, from: usize) {
+        if self.shot_path.is_some() || self.show_activities.is_some() {
+            return;
+        }
+        self.show_activities = (from..self.log.len()).find(|&i| self.log[i].activity && self.log[i].status == "In progress");
+    }
+
+    /// Whether Activities opens by itself now: something the user started (or that came of it)
+    /// is under way, and no dialog's in the way. A dialog that shows the job itself (New VM, a
+    /// pool's Updates) says it goes on under Activities once it's closed: then it opens.
+    fn activities_due(&mut self) -> bool {
+        let Some(from) = self.show_activities else { return false };
+        if !matches!(self.dialog, Dialog::None) || self.conv.dialog.is_some() {
+            return false;
+        }
+        self.show_activities = None;
+        self.log.iter().skip(from).any(|e| e.activity && e.status == "In progress")
+    }
+
     /// The computer woke up: every server is looked at again right away (its connection may have
     /// gone while asleep), and one that doesn't answer yet (the network comes back a moment after)
     /// is tried again soon, not only after the long delay.
@@ -2735,8 +2761,11 @@ impl App {
                 }
                 Msg::Picked { sid, sr, path } => {
                     if let Some(p) = path {
+                        // (the file the user chose: its upload is theirs, as if just clicked)
                         let ctx = ctx.clone();
+                        let from = self.log.len();
                         self.start_upload(sid, sr, Source::File(p), None, &ctx);
+                        self.activities_for(from);
                     }
                 }
                 Msg::VmCreated { sid, name, start, result } => {
@@ -4446,7 +4475,8 @@ impl App {
 
     // ------------------------------------------------------------------ drawing
 
-    fn toolbar(&self, ui: &mut Ui, sel: &Node, out: &mut Vec<Intent>) {
+    /// `open_activities`: Activities opens by itself (see `activities_due`).
+    fn toolbar(&self, ui: &mut Ui, sel: &Node, open_activities: bool, out: &mut Vec<Intent>) {
         let pal = self.pal;
         // (A VM's power actions are next to its tabs: see tab_actions; the theme is in Settings.)
         // When the window is too narrow for every label, the app's name in the corner goes first;
@@ -4474,7 +4504,7 @@ impl App {
             if icon_button(ui, "settings", &pal, true, false).on_hover_text("Settings").clicked() {
                 out.push(Intent::Settings);
             }
-            self.activities_button(ui, out);
+            self.activities_button(ui, open_activities, out);
             // Settings and Activities, then the buttons that make things
             ui.add_space(2.0);
             vsep(ui, &pal);
@@ -4706,8 +4736,9 @@ impl App {
 
     /// Activities, by the gear: what's under way (a ring turning, with how many), each with its
     /// server, how long it's been, how far it is when the server says, and a warning while the
-    /// server doesn't answer; then the last few that ended, and a way to the whole log.
-    fn activities_button(&self, ui: &mut Ui, out: &mut Vec<Intent>) {
+    /// server doesn't answer; then the last few that ended, and a way to the whole log. `open`:
+    /// it opens by itself, as a click on it would (something the user started is under way).
+    fn activities_button(&self, ui: &mut Ui, open: bool, out: &mut Vec<Intent>) {
         let pal = self.pal;
         let running: Vec<usize> = (0..self.log.len()).filter(|&i| self.log[i].status == "In progress" && self.log[i].activity).collect();
         let ended: Vec<usize> = (0..self.log.len()).rev().filter(|&i| self.log[i].status != "In progress" && self.log[i].activity).take(5).collect();
@@ -4847,8 +4878,19 @@ impl App {
         let body = |ui: &mut Ui, out: &mut Vec<Intent>| {
             egui::Frame::none().inner_margin(egui::Margin::symmetric(6.0, 4.0)).show(ui, |ui| inner(ui, out));
         };
+        let bar = ui.id(); // (where egui keeps which of this row's menus is open)
         let m = egui::menu::menu_custom_button(ui, egui::Button::new("").frame(false).min_size(vec2(32.0, 30.0)), |ui| body(ui, out));
         let r = m.response.rect;
+        if open && m.inner.is_none() {
+            // opened where a click opens it (as egui's menu does: its frame's edge under the
+            // button's), shown from the next frame on; a click elsewhere or Esc closes it as usual
+            let style = ui.ctx().style();
+            let at = pos2(r.left() - egui::Frame::menu(&style).total_margin().left, r.bottom() + style.spacing.menu_spacing);
+            let mut state = egui::menu::BarState::load(ui.ctx(), bar);
+            **state = Some(egui::menu::MenuRoot::new(at, m.response.id));
+            state.store(ui.ctx(), bar);
+            ui.ctx().request_repaint();
+        }
         if m.response.hovered() || m.inner.is_some() {
             ui.painter().set(slot, egui::epaint::RectShape::filled(r, Rounding::same(6.0), pal.hover));
         }
@@ -9382,6 +9424,10 @@ impl eframe::App for App {
         self.poll_pool_updates(ctx);
         self.poll_messages(ctx);
         self.note_app_alerts();
+        // what's logged from here on in this frame comes of what the user does (a click, a key,
+        // a dialog's button), not of the app's own work (that's above): see `activities_for`
+        let user_from = self.log.len();
+        let open_activities = self.activities_due();
         let tree = self.build_tree();
         if let Some((key, tab)) = self.pending_select.clone() {
             if tree.find(&key).is_some() {
@@ -9862,7 +9908,7 @@ impl eframe::App for App {
         }
 
         let tools_frame = egui::Frame::none().fill(pal.toolbar).inner_margin(egui::Margin::symmetric(6.0, 4.0)).stroke(Stroke::new(1.0_f32, pal.border));
-        egui::TopBottomPanel::top("tools").frame(tools_frame).show(ctx, |ui| self.toolbar(ui, &sel, &mut out));
+        egui::TopBottomPanel::top("tools").frame(tools_frame).show(ctx, |ui| self.toolbar(ui, &sel, open_activities, &mut out));
 
         // The sidebar folds to a narrow strip of icons, with a short animation.
         let rail = egui::SidePanel::left("rail").resizable(false).exact_width(RAIL_WIDTH).frame(egui::Frame::none().fill(pal.rail).stroke(Stroke::new(1.0_f32, pal.border)));
@@ -10051,6 +10097,7 @@ impl eframe::App for App {
         self.dialogs(ctx);
         self.convert_dialogs(ctx);
         self.apply(out, &sel, ctx);
+        self.activities_for(user_from);
         // files dragged over the window: say where they'd go
         if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
             let convertible = ctx.input(|i| i.raw.hovered_files.iter().any(|f| f.path.as_deref().map_or(false, crate::convert::files::is_convertible)));

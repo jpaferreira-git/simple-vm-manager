@@ -395,8 +395,12 @@ to XenCenter, feature by feature: [Simple VM Manager and XenCenter](docs/xencent
   while it's open ("Local storage on tico is 34% full", found by this app).
 - **Activities** — next to the gear: what's under way (a ring turning, with how many), each with its
   server, how long it's been and how far it is (for disks moved or copied, and uploads, how much
-  of how much and how fast: "11.7 GB of 20 GB · 110 MB/s"), and the last few that ended. A server
-  that stops answering or comes back is noted there too, and Refresh (F5) says how it went,
+  of how much and how fast: "11.7 GB of 20 GB · 110 MB/s"), and the last few that ended. It opens
+  by itself when you start something that goes there (a VM started, a snapshot taken or deleted, an
+  export…), so you see it going; a click elsewhere or Esc closes it. When a dialog shows the job
+  itself (New VM, a pool's Updates), it opens once that dialog is closed, if the job's still going.
+  What the app does by itself (reconnecting at startup, mounting an ISO library again…) leaves it
+  shut. A server that stops answering or comes back is noted there too, and Refresh (F5) says how it went,
   servers that don't answer included. Long lines take two. A click on one (or on a row of History)
   shows it in full: the server, when, how it went, and every call made to the server with its
   answer or its error, as the server gave it (passwords hidden), ready to copy.
