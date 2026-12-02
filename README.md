@@ -397,7 +397,9 @@ to XenCenter, feature by feature: [Simple VM Manager and XenCenter](docs/xencent
   server, how long it's been and how far it is (for disks moved or copied, and uploads, how much
   of how much and how fast: "11.7 GB of 20 GB · 110 MB/s"), and the last few that ended. It opens
   by itself when you start something that goes there (a VM started, a snapshot taken or deleted, an
-  export…), so you see it going; a click elsewhere or Esc closes it. When a dialog shows the job
+  export…), so you see it going, and shuts by itself 4 seconds after it's all ended (not while the
+  mouse is on it; if one failed, it stays till you close it). A click elsewhere or Esc closes it
+  sooner; opened with its button, it stays till you close it. When a dialog shows the job
   itself (New VM, a pool's Updates), it opens once that dialog is closed, if the job's still going.
   What the app does by itself (reconnecting at startup, mounting an ISO library again…) leaves it
   shut. A server that stops answering or comes back is noted there too, and Refresh (F5) says how it went,

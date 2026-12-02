@@ -335,6 +335,18 @@ struct LogEntry {
     if_closed: Option<String>,
 }
 
+/// Activities opened by itself for what the user started (the log's lines from `from` on): once
+/// none of them is under way (`ended`: since when), it shuts by itself after `AUTO_SHUT`, unless
+/// one failed (that stays to be seen) or the mouse is on it. Opened by hand, it stays.
+#[derive(Clone, Copy)]
+struct AutoShut {
+    from: usize,
+    ended: Option<Instant>,
+}
+
+/// How long Activities, opened by itself, stays once what it was opened for has ended.
+const AUTO_SHUT: Duration = Duration::from_secs(4);
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Kind {
     Root,
@@ -2417,16 +2429,17 @@ impl App {
         self.show_activities = (from..self.log.len()).find(|&i| self.log[i].activity && self.log[i].status == "In progress");
     }
 
-    /// Whether Activities opens by itself now: something the user started (or that came of it)
-    /// is under way, and no dialog's in the way. A dialog that shows the job itself (New VM, a
-    /// pool's Updates) says it goes on under Activities once it's closed: then it opens.
-    fn activities_due(&mut self) -> bool {
-        let Some(from) = self.show_activities else { return false };
+    /// Whether Activities opens by itself now (from which line of the log on it's for):
+    /// something the user started (or that came of it) is under way, and no dialog's in the way.
+    /// A dialog that shows the job itself (New VM, a pool's Updates) says it goes on under
+    /// Activities once it's closed: then it opens.
+    fn activities_due(&mut self) -> Option<usize> {
+        let from = self.show_activities?;
         if !matches!(self.dialog, Dialog::None) || self.conv.dialog.is_some() {
-            return false;
+            return None;
         }
         self.show_activities = None;
-        self.log.iter().skip(from).any(|e| e.activity && e.status == "In progress")
+        self.log.iter().skip(from).any(|e| e.activity && e.status == "In progress").then_some(from)
     }
 
     /// The computer woke up: every server is looked at again right away (its connection may have
@@ -4475,8 +4488,9 @@ impl App {
 
     // ------------------------------------------------------------------ drawing
 
-    /// `open_activities`: Activities opens by itself (see `activities_due`).
-    fn toolbar(&self, ui: &mut Ui, sel: &Node, open_activities: bool, out: &mut Vec<Intent>) {
+    /// `open_activities`: Activities opens by itself, for the log's lines from there on (see
+    /// `activities_due`).
+    fn toolbar(&self, ui: &mut Ui, sel: &Node, open_activities: Option<usize>, out: &mut Vec<Intent>) {
         let pal = self.pal;
         // (A VM's power actions are next to its tabs: see tab_actions; the theme is in Settings.)
         // When the window is too narrow for every label, the app's name in the corner goes first;
@@ -4737,8 +4751,9 @@ impl App {
     /// Activities, by the gear: what's under way (a ring turning, with how many), each with its
     /// server, how long it's been, how far it is when the server says, and a warning while the
     /// server doesn't answer; then the last few that ended, and a way to the whole log. `open`:
-    /// it opens by itself, as a click on it would (something the user started is under way).
-    fn activities_button(&self, ui: &mut Ui, open: bool, out: &mut Vec<Intent>) {
+    /// it opens by itself, as a click on it would (something the user started is under way, logged
+    /// from that line on), and shuts by itself once that's ended (see `AutoShut`).
+    fn activities_button(&self, ui: &mut Ui, open: Option<usize>, out: &mut Vec<Intent>) {
         let pal = self.pal;
         let running: Vec<usize> = (0..self.log.len()).filter(|&i| self.log[i].status == "In progress" && self.log[i].activity).collect();
         let ended: Vec<usize> = (0..self.log.len()).rev().filter(|&i| self.log[i].status != "In progress" && self.log[i].activity).take(5).collect();
@@ -4879,19 +4894,59 @@ impl App {
             egui::Frame::none().inner_margin(egui::Margin::symmetric(6.0, 4.0)).show(ui, |ui| inner(ui, out));
         };
         let bar = ui.id(); // (where egui keeps which of this row's menus is open)
-        let m = egui::menu::menu_custom_button(ui, egui::Button::new("").frame(false).min_size(vec2(32.0, 30.0)), |ui| body(ui, out));
+        // where it's shown, when it is (egui's menu gives back its contents' answer only as it
+        // shuts): for the mouse on it
+        let mut shown: Option<Rect> = None;
+        let m = egui::menu::menu_custom_button(ui, egui::Button::new("").frame(false).min_size(vec2(32.0, 30.0)), |ui| {
+            body(ui, out);
+            shown = Some(ui.min_rect());
+        });
         let r = m.response.rect;
-        if open && m.inner.is_none() {
+        let ctx = ui.ctx().clone();
+        let auto = egui::Id::new("activities-auto-shut");
+        match (shown, ctx.data(|d| d.get_temp::<AutoShut>(auto))) {
+            // shut (a click elsewhere, Esc, its button): nothing left to shut by itself
+            (None, Some(_)) => ctx.data_mut(|d| d.remove::<AutoShut>(auto)),
+            (Some(shown), Some(mut a)) => {
+                let mine = || self.log.iter().skip(a.from).filter(|e| e.activity);
+                let now = Instant::now();
+                if mine().any(|e| e.status == "In progress") {
+                    a.ended = None;
+                    ctx.data_mut(|d| d.insert_temp(auto, a));
+                } else if mine().any(|e| e.status == "Failed") {
+                    // one failed: it stays, to be seen, till it's closed
+                    ctx.data_mut(|d| d.remove::<AutoShut>(auto));
+                } else {
+                    // (the mouse on it holds it open; the wait starts again once it's off)
+                    let over = ctx.pointer_hover_pos().is_some_and(|p| shown.expand(10.0).contains(p));
+                    let ended = if over { now } else { a.ended.unwrap_or(now) };
+                    if now.duration_since(ended) >= AUTO_SHUT {
+                        let mut state = egui::menu::BarState::load(&ctx, bar);
+                        **state = None;
+                        state.store(&ctx, bar);
+                        ctx.data_mut(|d| d.remove::<AutoShut>(auto));
+                        ctx.request_repaint();
+                    } else {
+                        a.ended = Some(ended);
+                        ctx.data_mut(|d| d.insert_temp(auto, a));
+                        ctx.request_repaint_after(AUTO_SHUT - now.duration_since(ended));
+                    }
+                }
+            }
+            _ => {}
+        }
+        if let Some(from) = open.filter(|_| shown.is_none()) {
             // opened where a click opens it (as egui's menu does: its frame's edge under the
             // button's), shown from the next frame on; a click elsewhere or Esc closes it as usual
-            let style = ui.ctx().style();
+            let style = ctx.style();
             let at = pos2(r.left() - egui::Frame::menu(&style).total_margin().left, r.bottom() + style.spacing.menu_spacing);
-            let mut state = egui::menu::BarState::load(ui.ctx(), bar);
+            let mut state = egui::menu::BarState::load(&ctx, bar);
             **state = Some(egui::menu::MenuRoot::new(at, m.response.id));
-            state.store(ui.ctx(), bar);
-            ui.ctx().request_repaint();
+            state.store(&ctx, bar);
+            ctx.data_mut(|d| d.insert_temp(auto, AutoShut { from, ended: None }));
+            ctx.request_repaint();
         }
-        if m.response.hovered() || m.inner.is_some() {
+        if m.response.hovered() || shown.is_some() {
             ui.painter().set(slot, egui::epaint::RectShape::filled(r, Rounding::same(6.0), pal.hover));
         }
         if self.shot_path.is_some() && matches!(self.shot_show.as_str(), "activities" | "activities-moving" | "exporting" | "importing") {
