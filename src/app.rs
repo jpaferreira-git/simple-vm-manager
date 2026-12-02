@@ -13,7 +13,7 @@ use crate::newvm::{NewVmAction, NewVmDialog};
 use crate::movevm::{MoveAction, MoveDialog};
 use crate::pool_update::{PlanSr, PlanVm, PoolUpdateAction, PoolUpdateDialog, PoolView, UpdateRun};
 use crate::upload::{UploadAction, UploadDialog};
-use crate::xva::{ExportAction, ExportDialog, Exported};
+use crate::xva::{ExportAction, ExportDialog, ExportManyAction, ExportManyDialog, Exported};
 use crate::vmss::{EditAction, ListAction, PickAction, PickDialog, SchedNews, SchedPool, ScheduleDialog};
 use details::FieldRecords;
 use snapshots::SnapView;
@@ -23,7 +23,7 @@ use crate::icons::*;
 use crate::model::*;
 use crate::theme::{self, Pal, ThemeMode};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontFamily, FontId, Key, Modifiers, Rect, Rounding, Sense, Stroke, Ui};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc};
@@ -238,6 +238,8 @@ enum Msg {
     XvaPicked(Option<PathBuf>),
     /// The Save dialog for an export closed (None: cancelled).
     ExportPicked(Option<PathBuf>),
+    /// The folder chooser for several snapshots' exports closed (None: cancelled).
+    ExportFolderPicked(Option<PathBuf>),
     /// An export (job `log`, about `owner`) ended: the bytes saved.
     Exported { sid: u32, owner: String, log: usize, text: String, path: PathBuf, result: Result<u64, ApiError> },
     /// An import (job `log`) ended: the VM or template made, and how starting it went (if asked).
@@ -300,6 +302,14 @@ struct IsoEdit {
     text: String,
     /// Put the cursor in the box on the next frame.
     focus: bool,
+}
+
+/// Exports saved one after the other (Export to a File… for several snapshots): the one under
+/// way (by its line in the log), those still to go, and how many in all.
+struct ExportBatch {
+    log: usize,
+    next: VecDeque<(ExportDialog, PathBuf)>,
+    total: usize,
 }
 
 /// A VM or template being made when its server went quiet (or the app closed): once that
@@ -482,6 +492,8 @@ enum Dialog {
     Upload(Box<UploadDialog>),
     /// Export: where a VM, template or snapshot is saved.
     Export(Box<ExportDialog>),
+    /// Export to a File… for several snapshots of a VM: a folder, a file each.
+    ExportMany(Box<ExportManyDialog>),
     /// A pool's updates: what's waiting, fetching, installing.
     PoolUpdate(Box<PoolUpdateDialog>),
     /// Moving a VM to another server or storage.
@@ -514,6 +526,9 @@ enum Dialog {
     /// Reverting to snapshot `snap`: what happens, in words, and whether a snapshot of now is taken first.
     ConfirmRevert { sid: u32, snap: String, vm_name: String, snap_name: String, text: String, first: bool },
     ConfirmDeleteSnapshot { sid: u32, snap: String, vm_name: String, snap_name: String, memory: bool },
+    /// Deleting several snapshots of a VM: each one's reference and name, and how many of them
+    /// hold its memory.
+    ConfirmDeleteSnapshots { sid: u32, snaps: Vec<(String, String)>, vm_name: String, memory: usize },
     /// Make Template: from `source` (VM `vm`, off, or one of its snapshots), `from` saying which in
     /// words; `power_cut`: a snapshot of its disks taken while it was running. `pick`: the VMs to
     /// choose from (New Template, on the Templates page), empty when it's for one VM.
@@ -661,6 +676,8 @@ enum Intent {
     CopyVm(u32, String),
     /// Export to a File… for a VM, a template or a snapshot.
     ExportVm(u32, String),
+    /// Export to a File… for several snapshots of a VM: server, snapshots.
+    ExportSnapshots(u32, Vec<String>),
     /// Open the New VM dialog on this template of the user's: server, template.
     NewVmFromTemplate(u32, String),
     /// New VM from one of a VM's snapshots: pool, snapshot.
@@ -670,6 +687,8 @@ enum Intent {
     /// Ask before reverting a VM to a snapshot, or deleting one: server, snapshot.
     AskRevert(u32, String),
     AskDeleteSnapshot(u32, String),
+    /// Ask before deleting several snapshots of a VM: server, snapshots.
+    AskDeleteSnapshots(u32, Vec<String>),
     /// Save a snapshot's description: server, snapshot, text.
     SaveSnapshotDescription(u32, String, String),
     /// Ask before shutting a server down: pool, server.
@@ -814,8 +833,9 @@ pub struct App {
     snap_edit: Option<IsoEdit>,
     /// Snapshot descriptions being saved, by snapshot, shown until the server answers.
     snap_saving: HashMap<String, String>,
-    /// The snapshot ticked in a VM's Snapshots tab (one at a time), for the buttons over its list.
-    snap_pick: Option<String>,
+    /// The snapshots ticked in a VM's Snapshots tab, for the buttons over its list: one for them
+    /// all, several for Export and Delete.
+    snap_picks: Vec<String>,
     /// The Snapshots page: which VMs it shows, words in their names, the VMs ticked.
     snap_view: SnapView,
     /// Snapshot schedule work under way: a schedule's reference (turned on or off, deleted), or
@@ -869,6 +889,8 @@ pub struct App {
     /// Exports and imports under way, by their line in the log: the bytes moved, since when, and
     /// whether it's an export (else an import).
     streams: HashMap<usize, (Arc<Transfer>, Instant, bool)>,
+    /// Exports saved one after the other (several snapshots' at once): see `ExportBatch`.
+    export_batches: Vec<ExportBatch>,
     /// Passwords saved in the keychain, by (server, user).
     saved: HashMap<(String, String), String>,
     shot_path: Option<String>,
@@ -973,7 +995,7 @@ impl App {
             iso_edit: None,
             iso_saving: HashMap::new(),
             snap_edit: None,
-            snap_pick: None,
+            snap_picks: vec![],
             snap_saving: HashMap::new(),
             snap_view: SnapView::default(),
             sched_busy: HashSet::new(),
@@ -1002,6 +1024,7 @@ impl App {
             closing: false,
             uploads: HashMap::new(),
             streams: HashMap::new(),
+            export_batches: vec![],
             shot_path: start.shot_path,
             shot_show: start.shot_show,
             frames: 0,
@@ -1474,6 +1497,18 @@ impl App {
         });
     }
 
+    /// Says what a snapshot job came to, in a message; several deleted at once, what each says
+    /// adds up in the one message.
+    fn snapshot_message(&mut self, title: &str, text: String) {
+        match &mut self.dialog {
+            Dialog::Message { title: was, text: said } if was == title && title == "Delete Snapshot" => {
+                said.push_str("\n\n");
+                said.push_str(&text);
+            }
+            _ => self.dialog = Dialog::Message { title: title.into(), text },
+        }
+    }
+
     /// A log entry ends: how it went, and (when given) what it says now.
     fn end_log(&mut self, log: usize, status: &str, text: Option<String>) {
         if let Some(e) = self.log.get_mut(log) {
@@ -1820,24 +1855,36 @@ impl App {
         });
     }
 
-    /// Deletes a snapshot in the background, its row saying so meanwhile.
-    fn delete_snapshot(&mut self, sid: u32, snap: String, ctx: &egui::Context) {
+    /// Deletes snapshots in the background, one after the other (as XenCenter does), each with
+    /// its line in the log and its row saying so meanwhile.
+    fn delete_snapshots(&mut self, sid: u32, snaps: Vec<String>, ctx: &egui::Context) {
         let Some(s) = self.server(sid) else { return };
-        let Some((v, x)) = s.data.as_ref().and_then(|d| d.vms.iter().find_map(|v| v.snapshot(&snap).map(|x| (v, x)))) else { return };
-        let (vm, vm_name) = (v.rref.clone(), v.name.clone());
-        let text = format!("Deleting snapshot '{}' of VM '{}'", x.name, vm_name);
         let (conn, tx, ctx, server) = (s.conn.clone(), self.tx.clone(), ctx.clone(), s.name());
-        let log = self.add_log(sid, &server, Some(&vm), &vm_name, &text, "In progress");
-        let prog = self.progress(log);
-        self.snap_deleting.insert(snap.clone());
-        if self.snap_edit.as_ref().map_or(false, |e| e.vdi == snap) {
-            self.snap_edit = None;
+        let mut jobs = vec![];
+        for snap in snaps {
+            if self.snap_deleting.contains(&snap) {
+                continue;
+            }
+            let Some((vm, vm_name, name)) = self.server(sid).and_then(|s| s.data.as_ref()).and_then(|d| d.vms.iter().find_map(|v| v.snapshot(&snap).map(|x| (v.rref.clone(), v.name.clone(), x.name.clone())))) else { continue };
+            let text = format!("Deleting snapshot '{}' of VM '{}'", name, vm_name);
+            let log = self.add_log(sid, &server, Some(&vm), &vm_name, &text, "In progress");
+            let prog = self.progress(log);
+            self.snap_deleting.insert(snap.clone());
+            if self.snap_edit.as_ref().map_or(false, |e| e.vdi == snap) {
+                self.snap_edit = None;
+            }
+            jobs.push((snap, vm, log, text, prog));
+        }
+        if jobs.is_empty() {
+            return;
         }
         std::thread::spawn(move || {
-            crate::conn::watch(&prog);
-            let result = conn.delete_snapshot(&snap);
-            let _ = tx.send(Msg::SnapDone { sid, vm, snap: Some(snap), log, title: "Delete Snapshot", text, result });
-            ctx.request_repaint();
+            for (snap, vm, log, text, prog) in jobs {
+                crate::conn::watch(&prog);
+                let result = conn.delete_snapshot(&snap);
+                let _ = tx.send(Msg::SnapDone { sid, vm, snap: Some(snap), log, title: "Delete Snapshot", text, result });
+                ctx.request_repaint();
+            }
         });
     }
 
@@ -1901,6 +1948,15 @@ impl App {
         self.dialog = Dialog::Export(Box::new(dlg));
     }
 
+    /// The Export dialog for several snapshots of a VM (in the order given): a folder, a file each.
+    fn ask_export_snapshots(&mut self, sid: u32, snaps: Vec<String>) {
+        let Some(d) = self.server(sid).and_then(|s| s.data.as_ref()) else { return };
+        let Some(v) = snaps.first().and_then(|r| d.vms.iter().find(|v| v.snapshot(r).is_some())) else { return };
+        let picked: Vec<(String, String)> = snaps.iter().filter_map(|r| v.snapshot(r).map(|x| (x.rref.clone(), x.name.clone()))).collect();
+        let disks = v.disks.iter().filter(|k| k.kind == "Disk").map(|k| k.size).sum::<i64>();
+        self.dialog = Dialog::ExportMany(Box::new(ExportManyDialog::new(sid, v.rref.clone(), v.name.clone(), picked, disks)));
+    }
+
     /// New VM, from a file, in pool `sid` (else the first connected), `path` already chosen.
     fn open_import(&mut self, sid: Option<u32>, path: Option<PathBuf>) {
         let pools: Vec<u32> = self.servers.iter().filter(|s| s.data.is_some()).map(|s| s.id).collect();
@@ -1925,6 +1981,17 @@ impl App {
         });
     }
 
+    /// The system's folder chooser for several snapshots' exports (on a worker thread too).
+    fn pick_export_folder(&mut self, dir: PathBuf, ctx: &egui::Context) {
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let dialog = rfd::AsyncFileDialog::new().set_title("Export to a folder").set_directory(dir);
+            let path = pollster::block_on(dialog.pick_folder()).map(|f| f.path().to_path_buf());
+            let _ = tx.send(Msg::ExportFolderPicked(path));
+            ctx.request_repaint();
+        });
+    }
+
     /// The system's file chooser for a .xva to import.
     fn pick_xva(&mut self, ctx: &egui::Context) {
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
@@ -1942,9 +2009,9 @@ impl App {
 
     /// Saves what the Export dialog says in the background, under Activities (with how much is
     /// saved, how fast, and Stop in its details). A VM or template that's off is marked busy
-    /// meanwhile: the server won't start or change it while it's read.
-    fn start_export(&mut self, d: &ExportDialog, path: PathBuf, ctx: &egui::Context) {
-        let Some(s) = self.server(d.sid) else { return };
+    /// meanwhile: the server won't start or change it while it's read. Its line in the log.
+    fn start_export(&mut self, d: &ExportDialog, path: PathBuf, ctx: &egui::Context) -> Option<usize> {
+        let s = self.server(d.sid)?;
         let (sid, obj, owner) = (d.sid, d.obj.clone(), d.owner.clone());
         let file = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         let text = match d.kind {
@@ -1971,6 +2038,36 @@ impl App {
             let _ = tx.send(Msg::Exported { sid, owner, log, text, path, result });
             ctx.request_repaint();
         });
+        Some(log)
+    }
+
+    /// Starts the next of a batch's exports (one at a time: each reads its disks off the server,
+    /// and they'd only slow each other down), "(2 of 3)" on its line; the batch is kept till its
+    /// last one has started. A snapshot deleted meanwhile is passed over, with a line saying so.
+    fn next_export(&mut self, mut b: ExportBatch, ctx: &egui::Context) {
+        while let Some((d, path)) = b.next.pop_front() {
+            let Some(s) = self.server(d.sid) else { continue };
+            if !s.data.as_ref().map_or(false, |sd| sd.vms.iter().any(|v| v.snapshot(&d.obj).is_some())) {
+                let server = s.name();
+                self.add_log(d.sid, &server, Some(&d.owner), &d.of, &format!("Didn't export the snapshot '{}' of '{}': it's no longer there", d.name, d.of), "Failed");
+                continue;
+            }
+            let Some(log) = self.start_export(&d, path, ctx) else { continue };
+            let left = b.next.len();
+            if let Some(e) = self.log.get_mut(log) {
+                e.text = format!("{} ({} of {})", e.text, b.total - left, b.total);
+                if left > 0 {
+                    if let Some(c) = e.if_closed.as_mut() {
+                        c.push_str(&format!(" {} {} exported.", capitalize(&after_it(left)), if left == 1 { "isn't" } else { "aren't" }));
+                    }
+                }
+            }
+            if left > 0 {
+                b.log = log;
+                self.export_batches.push(b);
+            }
+            return;
+        }
     }
 
     /// Brings a .xva into a pool in the background, under Activities (how much of the file is
@@ -2674,26 +2771,41 @@ impl App {
                         d.chose(p);
                     }
                 }
+                Msg::ExportFolderPicked(path) => {
+                    if let (Some(p), Dialog::ExportMany(d)) = (path, &mut self.dialog) {
+                        d.chose(p);
+                    }
+                }
                 Msg::Exported { sid, owner, log, text, path, result } => {
                     self.streams.remove(&log);
                     if let Some(s) = self.server_mut(sid) {
                         s.busy.remove(&owner);
                     }
+                    // one of several saved one after the other: the next goes once it's saved; once
+                    // it's stopped or has failed, those left don't (said on its line)
+                    let batch = self.export_batches.iter().position(|b| b.log == log).map(|i| self.export_batches.remove(i));
+                    let left = batch.as_ref().map_or(0, |b| b.next.len());
                     match result {
                         Ok(bytes) => {
                             let took = fmt_took(self.log.get(log).map(|e| e.started.elapsed()).unwrap_or_default());
                             let folder = path.parent().map(short_home).unwrap_or_default();
                             self.end_log(log, "Done", Some(format!("{} in {} ({}, in {})", text.replacen("Exporting", "Exported", 1), folder, fmt_bytes(bytes as i64), took)));
+                            if let Some(b) = batch {
+                                self.next_export(b, ctx);
+                            }
                         }
                         Err(e) if e.code == CANCELLED => {
                             let stopped = text.replacen("Exporting", "Stopped exporting", 1);
-                            self.end_log(log, "Cancelled", Some(format!("{}: nothing was kept", stopped)));
+                            let rest = if left > 0 { format!("; {} weren't exported either", after_it(left)) } else { String::new() };
+                            self.end_log(log, "Cancelled", Some(format!("{}: nothing was kept{}", stopped, rest)));
                         }
                         Err(e) => {
                             let why = export_problem(&e);
-                            self.end_log(log, "Failed", Some(format!("{}: {}", text.replacen("Exporting", "Couldn't export", 1), why)));
+                            let rest = if left > 0 { format!(" ({} weren't exported)", after_it(left)) } else { String::new() };
+                            self.end_log(log, "Failed", Some(format!("{}: {}{}", text.replacen("Exporting", "Couldn't export", 1), why, rest)));
                             if self.shot_path.is_none() {
-                                self.dialog = Dialog::Message { title: "Export".into(), text: format!("{} failed.\n\n{}", text, why) };
+                                let rest = if left > 0 { format!("\n\n{} {} exported.", capitalize(&after_it(left)), if left == 1 { "wasn't" } else { "weren't" }) } else { String::new() };
+                                self.dialog = Dialog::Message { title: "Export".into(), text: format!("{} failed.\n\n{}{}", text, why, rest) };
                             }
                         }
                     }
@@ -3069,7 +3181,10 @@ impl App {
                 }
                 Msg::SnapDone { sid, vm, snap, log, title, text, result } => {
                     if let Some(s) = self.server_mut(sid) {
-                        s.busy.remove(&vm);
+                        // (deleting one doesn't make its VM busy: what does, a revert say, goes on)
+                        if title != "Delete Snapshot" {
+                            s.busy.remove(&vm);
+                        }
                         s.next_refresh = Instant::now(); // re-read right away
                     }
                     if let Some(x) = &snap {
@@ -3092,7 +3207,7 @@ impl App {
                             }
                             if !left.is_empty() && !shot {
                                 let text = format!("The snapshot is gone, but some of its disks couldn't be deleted:\n\n{}", left.join("\n"));
-                                self.dialog = Dialog::Message { title: title.into(), text };
+                                self.snapshot_message(title, text);
                             }
                         }
                         Err(e) => {
@@ -3112,7 +3227,7 @@ impl App {
                                 } else {
                                     format!("{} failed.\n\n{}", text, why)
                                 };
-                                self.dialog = Dialog::Message { title: title.into(), text };
+                                self.snapshot_message(title, text);
                             }
                         }
                     }
@@ -4074,6 +4189,14 @@ impl App {
                         self.dialog = Dialog::ConfirmDeleteSnapshot { sid, snap, vm_name: v.name.clone(), snap_name: x.name.clone(), memory: x.memory };
                     }
                 }
+                Intent::AskDeleteSnapshots(sid, snaps) => {
+                    let Some(d) = self.server(sid).and_then(|s| s.data.as_ref()) else { continue };
+                    let Some(v) = snaps.first().and_then(|r| d.vms.iter().find(|v| v.snapshot(r).is_some())) else { continue };
+                    let them: Vec<&SnapshotInfo> = snaps.iter().filter_map(|r| v.snapshot(r)).collect();
+                    let memory = them.iter().filter(|x| x.memory).count();
+                    let snaps = them.iter().map(|x| (x.rref.clone(), x.name.clone())).collect();
+                    self.dialog = Dialog::ConfirmDeleteSnapshots { sid, snaps, vm_name: v.name.clone(), memory };
+                }
                 Intent::SaveSnapshotDescription(sid, snap, text) => self.save_snapshot_description(sid, snap, text, ctx),
                 Intent::MakeTemplate(sid, source) => {
                     let Some(d) = self.server(sid).and_then(|s| s.data.as_ref()) else { continue };
@@ -4126,6 +4249,7 @@ impl App {
                     self.dialog = Dialog::CopyVm { sid, vm, vm_name: v.name.clone(), name, stores, store, focus: true };
                 }
                 Intent::ExportVm(sid, obj) => self.ask_export(sid, obj),
+                Intent::ExportSnapshots(sid, snaps) => self.ask_export_snapshots(sid, snaps),
                 Intent::ShowLog(index) => self.dialog = Dialog::LogDetail { index, copied: None },
                 Intent::EditVm(sid, vm, change) => self.edit_vm(sid, vm, change, ctx),
                 Intent::AskEditVm(sid, vm, change, title, text) => self.dialog = Dialog::ConfirmEditVm { sid, vm, change, title, text },
@@ -4852,7 +4976,7 @@ impl App {
         if m.response.hovered() || m.inner.is_some() {
             ui.painter().set(slot, egui::epaint::RectShape::filled(r, Rounding::same(6.0), pal.hover));
         }
-        if self.shot_path.is_some() && matches!(self.shot_show.as_str(), "activities" | "activities-moving" | "exporting" | "importing") {
+        if self.shot_path.is_some() && matches!(self.shot_show.as_str(), "activities" | "activities-moving" | "exporting" | "importing" | "snapshots-exporting" | "snapshots-deleted") {
             // the check's screenshot shows it open
             egui::Area::new(egui::Id::new("activities-shot")).order(egui::Order::Foreground).fixed_pos(r.left_bottom() + vec2(0.0, 4.0)).show(ui.ctx(), |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| body(ui, &mut vec![]));
@@ -6516,10 +6640,21 @@ impl App {
                 }
             }
             p.line_segment([pos2(area.min.x, area.min.y + head_h - 0.5), pos2(area.max.x, area.min.y + head_h - 0.5)], Stroke::new(1.0_f32, pal.border));
+            // a tick box over a column of them (see `table_head_tick`): ticks every row, or none
+            let head_tick: Option<Ticked> = ui.data(|d| d.get_temp(egui::Id::new(("table-head-tick", id)))).flatten();
+            if let (Some(state), Some(&x0), Some(true)) = (head_tick, xs.first(), headers.first().map(|h| h.is_empty())) {
+                let b = Rect::from_center_size(pos2(x0 + pad + 9.0, area.min.y + head_h / 2.0), vec2(16.0, 16.0));
+                let tip = if state == Ticked::All { "Untick them all" } else { "Tick them all" };
+                let resp = ui.interact(b.expand(4.0), ui.id().with((id, "head-tick")), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip);
+                paint_tick_box(&p, b, state, resp.hovered(), &pal);
+                if resp.clicked() {
+                    ui.data_mut(|d| d.insert_temp(egui::Id::new(("table-head-ticked", id)), true));
+                }
+            }
             if rows.is_empty() {
                 p.text(pos2(area.min.x + pad, area.min.y + head_h + row_h / 2.0), Align2::LEFT_CENTER, "Nothing to show", font.clone(), pal.ink_soft);
             }
-            let picked: Option<usize> = ui.data(|d| d.get_temp(egui::Id::new(("table-picked", id)))).flatten();
+            let picked: Vec<usize> = ui.data(|d| d.get_temp(egui::Id::new(("table-picked", id)))).unwrap_or_default();
             // (each row is known by where it is in `rows`, wherever it's shown)
             for (di, &ri) in order.iter().enumerate() {
                 let r = &rows[ri];
@@ -6527,7 +6662,7 @@ impl App {
                 let resp = ui.interact(rr, ui.id().with((id, ri)), if clickable { Sense::click() } else { Sense::hover() });
                 // (the pointer may be on a button in the row, which then counts as hovered instead)
                 let hot = resp.hovered() || ui.rect_contains_pointer(rr);
-                if picked == Some(ri) {
+                if picked.contains(&ri) {
                     let tint = if pal.dark { 0.18 } else { 0.10 } + if hot { 0.06 } else { 0.0 };
                     p.rect_filled(rr.shrink2(vec2(2.0, 2.0)), Rounding::same(6.0), pal.accent.gamma_multiply(tint));
                 } else if hot {
@@ -7187,9 +7322,10 @@ impl App {
 
     /// The Snapshots tab: a VM's snapshots, the newest first, each with a tick box, when it was
     /// taken, what it holds and a description that's edited in place. Over the list, labelled
-    /// buttons act on the one ticked (one at a time): Revert, New VM, Make Template, Export,
-    /// Delete. The one the VM's current state comes from says "Now". Taking one is the camera by
-    /// the power buttons (and here, while there are none).
+    /// buttons act on the ones ticked: with one, Revert, New VM, Make Template, Export, Delete;
+    /// with several, Export and Delete (each of them, one after the other). The one the VM's
+    /// current state comes from says "Now". Taking one is the camera by the power buttons (and
+    /// here, while there are none).
     fn snapshots_tab(&mut self, ui: &mut Ui, sel: &Node, out: &mut Vec<Intent>) {
         let pal = self.pal;
         let Some((s, _, v)) = self.vm_of(sel) else { return };
@@ -7228,8 +7364,14 @@ impl App {
             });
             return;
         }
-        // the one ticked (one at a time), and the buttons over the list that act on it
-        let picked = self.snap_pick.as_deref().and_then(|r| snaps.iter().find(|x| x.rref == r)).filter(|x| !self.snap_deleting.contains(&x.rref)).cloned();
+        // the ones ticked, as listed (those of another VM, gone or being deleted aren't), and the
+        // buttons over the list that act on them: on one, all of them; on several, Export and Delete
+        let deleting = &self.snap_deleting;
+        self.snap_picks.retain(|r| snaps.iter().any(|x| x.rref == *r) && !deleting.contains(r));
+        let picked: Vec<SnapshotInfo> = snaps.iter().filter(|x| self.snap_picks.contains(&x.rref)).cloned().collect();
+        let one = (picked.len() == 1).then(|| picked[0].clone());
+        let refs: Vec<String> = picked.iter().map(|x| x.rref.clone()).collect();
+        let n = picked.len();
         // (their labels in full, shorter in a narrower window, and on two lines in a narrow one:
         // always with their words)
         // (New Snapshot first, for the VM, needing no tick; a hairline, then the ones that act
@@ -7245,11 +7387,12 @@ impl App {
             ui.set_min_height(28.0);
             ui.spacing_mut().item_spacing.x = 6.0;
             let busy = doing.is_some();
-            let ok = picked.is_some() && !busy;
-            let disks = ok && picked.as_ref().map_or(false, |x| !x.memory);
-            // why one is off: nothing ticked, the VM busy, or (New VM, Make Template) its memory
+            let ok = one.is_some() && !busy;
+            let disks = ok && one.as_ref().map_or(false, |x| !x.memory);
+            // why one is off: nothing ticked, several (for those that take one), the VM busy, or
+            // (New VM, Make Template) its memory
             let tip = |t: &str| -> String {
-                if picked.is_none() {
+                if n == 0 {
                     "Tick a snapshot in the list first".into()
                 } else if busy {
                     format!("Wait until the VM is done: {}", doing.as_deref().unwrap_or_default())
@@ -7257,8 +7400,11 @@ impl App {
                     t.into()
                 }
             };
+            let just_one = |t: &str| -> String {
+                if n > 1 { format!("This takes one snapshot: tick just one ({} are ticked)", n) } else { tip(t) }
+            };
             let memory = |what: &str, t: &str| -> String {
-                if ok && !disks { format!("{} come from snapshots of the disks only (this one holds its memory too)", what) } else { tip(t) }
+                if ok && !disks { format!("{} come from snapshots of the disks only (this one holds its memory too)", what) } else { just_one(t) }
             };
             // (a hairline between groups; on a line of its own, no hairline)
             let hairline = |ui: &mut Ui| {
@@ -7280,33 +7426,44 @@ impl App {
                 out.push(Intent::TakeSnapshot(sid, vref.clone()));
             }
             hairline(ui);
-            if flat_button(ui, "revert", labels[1], Some(pal.orange), ok, false, &pal).on_hover_text(tip("Put the VM back as it was when this snapshot was taken (it asks first)")).clicked() {
-                out.extend(picked.as_ref().map(|x| Intent::AskRevert(sid, x.rref.clone())));
+            if flat_button(ui, "revert", labels[1], Some(pal.orange), ok, false, &pal).on_hover_text(just_one("Put the VM back as it was when this snapshot was taken (it asks first)")).clicked() {
+                out.extend(one.as_ref().map(|x| Intent::AskRevert(sid, x.rref.clone())));
             }
             if flat_button(ui, "newvm", labels[2], Some(pal.accent), disks, false, &pal).on_hover_text(memory("New VMs", "A new VM from this snapshot: its disks as they were then")).clicked() {
-                out.extend(picked.as_ref().map(|x| Intent::NewVmFromSnapshot(sid, x.rref.clone())));
+                out.extend(one.as_ref().map(|x| Intent::NewVmFromSnapshot(sid, x.rref.clone())));
             }
             if flat_button(ui, "template", labels[3], Some(pal.accent), disks, false, &pal).on_hover_text(memory("Templates", "A template from this snapshot")).clicked() {
-                out.extend(picked.as_ref().map(|x| Intent::MakeTemplate(sid, x.rref.clone())));
+                out.extend(one.as_ref().map(|x| Intent::MakeTemplate(sid, x.rref.clone())));
             }
-            if flat_button(ui, "download", labels[4], Some(pal.accent), ok, false, &pal).on_hover_text(tip("Save this snapshot in a .xva file on this computer")).clicked() {
-                out.extend(picked.as_ref().map(|x| Intent::ExportVm(sid, x.rref.clone())));
+            let export_tip = if n > 1 { format!("Save these {} snapshots on this computer, each in a .xva file of its own", n) } else { "Save this snapshot in a .xva file on this computer".into() };
+            if flat_button(ui, "download", labels[4], Some(pal.accent), n > 0 && !busy, false, &pal).on_hover_text(tip(&export_tip)).clicked() {
+                out.push(if n == 1 { Intent::ExportVm(sid, refs[0].clone()) } else { Intent::ExportSnapshots(sid, refs.clone()) });
             }
-            // (a hairline, then the one that takes it away)
+            // (a hairline, then the one that takes them away)
             hairline(ui);
-            if flat_button(ui, "trash", labels[5], Some(pal.red), picked.is_some(), false, &pal).on_hover_text(if picked.is_some() { "Delete this snapshot, with its copies of the disks (it asks first)".into() } else { tip("") }).clicked() {
-                out.extend(picked.as_ref().map(|x| Intent::AskDeleteSnapshot(sid, x.rref.clone())));
+            let delete_tip = match n {
+                0 => tip(""),
+                1 => "Delete this snapshot, with its copies of the disks (it asks first)".into(),
+                _ => format!("Delete these {} snapshots, with their copies of the disks (it asks first)", n),
+            };
+            if flat_button(ui, "trash", labels[5], Some(pal.red), n > 0, false, &pal).on_hover_text(delete_tip).clicked() {
+                out.push(if n == 1 { Intent::AskDeleteSnapshot(sid, refs[0].clone()) } else { Intent::AskDeleteSnapshots(sid, refs.clone()) });
             }
         });
-        // how many, and what to do (or, with one ticked, what Revert does)
+        // how many, and what to do (with one ticked, what Revert does; with several, which buttons
+        // act on them)
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            let count = format!("{} snapshot{}", snaps.len(), if snaps.len() == 1 { "" } else { "s" });
+            let mut count = format!("{} snapshot{}", snaps.len(), if snaps.len() == 1 { "" } else { "s" });
+            if n > 0 {
+                count.push_str(&format!("  ·  {} ticked", n));
+            }
             ui.label(egui::RichText::new(count).size(12.0).color(pal.ink_soft));
-            let hint = match (&picked, snaps.len()) {
-                (Some(_), _) => "·  Revert puts the VM back as it was then; what changed since is lost.",
-                (None, 1) => "·  Tick it to use Revert and the buttons after it.",
-                (None, _) => "·  Tick one to use Revert and the buttons after it.",
+            let hint = match (n, snaps.len()) {
+                (1, _) => "·  Revert puts the VM back as it was then; what changed since is lost.".to_string(),
+                (0, 1) => "·  Tick it to use Revert and the buttons after it.".to_string(),
+                (0, _) => "·  Tick one to use Revert and the buttons after it, or several to export or delete them at once.".to_string(),
+                (_, _) => "·  Export and Delete act on each of them, one after the other; the others take just one.".to_string(),
             };
             ui.label(egui::RichText::new(hint).size(12.0).color(pal.ink_faint));
         });
@@ -7372,28 +7529,24 @@ impl App {
         let (mut close, mut save, mut tick) = (false, None, None);
         let (saving, deleting) = (&self.snap_saving, &self.snap_deleting);
         let (with_description, with_holds) = (cols.contains(&Col::Description), cols.contains(&Col::Holds));
-        let on = picked.as_ref().map(|x| x.rref.clone());
-        table_pick(ui, "snaps", on.as_ref().and_then(|r| snaps.iter().position(|x| x.rref == *r)));
+        let on = refs.clone();
+        table_pick(ui, "snaps", snaps.iter().enumerate().filter(|(_, x)| on.contains(&x.rref)).map(|(i, _)| i).collect());
+        // (and a tick box over theirs, to tick them all or none)
+        let live = snaps.iter().filter(|x| !self.snap_deleting.contains(&x.rref)).count();
+        table_head_tick(ui, "snaps", if n == 0 { Ticked::None } else if n >= live { Ticked::All } else { Ticked::Some });
         let clicked = self.table_with(ui, "snaps", &headers, &rows, true, &mut |ui, row, col, r, hot| {
             let x = &snaps[row];
             let gone = deleting.contains(&x.rref);
             let p = ui.painter().clone();
             let current = parent.as_deref() == Some(x.rref.as_str());
             if cols[col] == Col::Tick {
-                // its round tick box (one at a time: ticking it unticks the other)
+                // its tick box (square: several can be ticked)
                 if gone {
                     return;
                 }
-                let ticked = on.as_deref() == Some(x.rref.as_str());
                 let b = Rect::from_center_size(pos2(r.min.x + 9.0, r.center().y), vec2(16.0, 16.0));
                 let resp = ui.interact(b.expand(4.0), ui.id().with(("pick", &x.rref)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-                // (a round one: one at a time, as a radio button)
-                if ticked {
-                    p.circle_filled(b.center(), 8.0, pal.accent);
-                    p.circle_filled(b.center(), 3.2, pal.on_accent);
-                } else {
-                    p.circle_stroke(b.center(), 7.5, Stroke::new(1.3_f32, if resp.hovered() || hot { pal.ink_soft } else { pal.border_strong }));
-                }
+                paint_tick_box(&p, b, if on.contains(&x.rref) { Ticked::All } else { Ticked::None }, resp.hovered() || hot, &pal);
                 if resp.clicked() {
                     tick = Some(x.rref.clone());
                 }
@@ -7496,10 +7649,22 @@ impl App {
         if let Some((snap, text)) = save {
             out.push(Intent::SaveSnapshotDescription(sid, snap, text));
         }
-        // a click on its box or anywhere on its row ticks it, or unticks it if it was
-        let tick = tick.or_else(|| clicked.map(|i| snaps[i].rref.clone()).filter(|r| !self.snap_deleting.contains(r)));
-        if let Some(r) = tick {
-            self.snap_pick = if on.as_deref() == Some(r.as_str()) { None } else { Some(r) };
+        // a click on its box (or on its row with Ctrl, ⌘ on a Mac) ticks it or unticks it, the
+        // others staying as they are; a click elsewhere on its row ticks it alone (or unticks it,
+        // if it was the only one); the box in the heading ticks them all, or none
+        let picks = &mut self.snap_picks;
+        let row = clicked.map(|i| snaps[i].rref.clone()).filter(|r| !self.snap_deleting.contains(r));
+        let ctrl = ui.input(|i| i.modifiers.command);
+        if table_head_ticked(ui, "snaps") {
+            *picks = if n >= live { vec![] } else { snaps.iter().filter(|x| !self.snap_deleting.contains(&x.rref)).map(|x| x.rref.clone()).collect() };
+        } else if let Some(r) = tick.or_else(|| row.clone().filter(|_| ctrl)) {
+            if !picks.contains(&r) {
+                picks.push(r);
+            } else {
+                picks.retain(|x| *x != r);
+            }
+        } else if let Some(r) = row {
+            *picks = if *picks == [r.clone()] { vec![] } else { vec![r] };
         }
     }
 
@@ -7919,6 +8084,7 @@ impl App {
         let mut take_many: Option<(Vec<(u32, String, String, bool)>, String, String, bool)> = None;
         let mut revert_to: Option<(u32, String, bool)> = None;
         let mut delete_snap: Option<(u32, String)> = None;
+        let mut delete_snaps: Option<(u32, Vec<String>)> = None;
         // from the template and copy dialogs
         let mut make_tpl: Option<(u32, String, String, String, String)> = None;
         let mut copy_to: Option<(u32, String, String, Option<String>)> = None;
@@ -7953,6 +8119,8 @@ impl App {
         // the Export dialog: its Save dialog, or the export to start (and where)
         let mut export_browse: Option<(PathBuf, String)> = None;
         let mut export_now: Option<PathBuf> = None;
+        // from the Export dialog for several snapshots: the folder Browse opens in; Export
+        let (mut export_folder, mut export_many): (Option<PathBuf>, bool) = (None, false);
         let mut stop_stream: Option<usize> = None;
         // storage the New VM dialog wants checked: pool, storage, server
         let mut checks: Vec<(u32, String, Option<String>)> = vec![];
@@ -8236,6 +8404,12 @@ impl App {
                 ExportAction::Browse => export_browse = Some(d.browse_start()),
                 ExportAction::Export(p) => export_now = Some(p),
             },
+            Dialog::ExportMany(d) => match d.ui(ctx, &pal) {
+                ExportManyAction::None => {}
+                ExportManyAction::Close => close = true,
+                ExportManyAction::Browse(dir) => export_folder = Some(dir),
+                ExportManyAction::Export => export_many = true,
+            },
             Dialog::NewVm(d) => {
                 match d.ui(ctx, &pal) {
                     NewVmAction::None => {}
@@ -8401,6 +8575,44 @@ impl App {
                         }
                         if dialog_button(ui, &pal, "trash", "Delete", Look::Danger, true) {
                             delete_snap = Some((*sid, snap.clone()));
+                        }
+                    });
+                });
+            }
+            Dialog::ConfirmDeleteSnapshots { sid, snaps, vm_name, memory } => {
+                dialog_window(ctx, "Delete Snapshots").show(ctx, |ui| {
+                    ui.set_width(440.0);
+                    ui.add(egui::Label::new(format!("Delete these {} snapshots of '{}'?", snaps.len(), vm_name)).wrap());
+                    ui.add_space(6.0);
+                    // their names (the first eight, then how many more)
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    for (_, name) in snaps.iter().take(8) {
+                        ui.horizontal(|ui| {
+                            paint_icon(ui.painter(), Rect::from_min_size(ui.cursor().min + vec2(4.0, 1.0), vec2(16.0, 16.0)), IconKind::Snapshot, &pal, pal.window);
+                            ui.add_space(26.0);
+                            ui.add(egui::Label::new(egui::RichText::new(name.as_str()).color(pal.ink)).truncate());
+                        });
+                    }
+                    if snaps.len() > 8 {
+                        ui.label(egui::RichText::new(format!("and {} more", snaps.len() - 8)).color(pal.ink_soft));
+                    }
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                    ui.add_space(8.0);
+                    let theirs = match *memory {
+                        0 => "Their copies of the disks go".to_string(),
+                        m if m == snaps.len() => "Their copies of the disks and their saved memory go".to_string(),
+                        1 => "Their copies of the disks go, and the saved memory of the one that has it".to_string(),
+                        m => format!("Their copies of the disks go, and the saved memory of the {} that have it", m),
+                    };
+                    let text = format!("{}; the VM itself isn't touched. They're deleted one after the other; the space comes back once the storage has merged the disks, in a few minutes. This can't be undone.", theirs);
+                    ui.add(egui::Label::new(egui::RichText::new(text).color(pal.ink_soft)).wrap());
+                    ui.add_space(12.0);
+                    dialog_buttons(ui, |ui| {
+                        if dialog_button(ui, &pal, "close", "Cancel", Look::Plain, true) || ui.input(|i| i.key_pressed(Key::Escape)) {
+                            close = true;
+                        }
+                        if dialog_button(ui, &pal, "trash", &format!("Delete {}", snaps.len()), Look::Danger, true) {
+                            delete_snaps = Some((*sid, snaps.iter().map(|x| x.0.clone()).collect()));
                         }
                     });
                 });
@@ -9138,6 +9350,16 @@ impl App {
                 self.start_export(&d, path, ctx);
             }
         }
+        if let Some(dir) = export_folder {
+            self.pick_export_folder(dir, ctx);
+        }
+        if export_many {
+            if let Dialog::ExportMany(d) = std::mem::replace(&mut self.dialog, Dialog::None) {
+                let jobs: VecDeque<(ExportDialog, PathBuf)> = d.jobs().into();
+                let total = jobs.len();
+                self.next_export(ExportBatch { log: 0, next: jobs, total }, ctx);
+            }
+        }
         if let Some(log) = stop_stream {
             if let Some((t, _, _)) = self.streams.get(&log) {
                 t.cancel.store(true, Ordering::Relaxed);
@@ -9239,7 +9461,11 @@ impl App {
         }
         if let Some((sid, snap)) = delete_snap {
             self.dialog = Dialog::None;
-            self.delete_snapshot(sid, snap, ctx);
+            self.delete_snapshots(sid, vec![snap], ctx);
+        }
+        if let Some((sid, snaps)) = delete_snaps {
+            self.dialog = Dialog::None;
+            self.delete_snapshots(sid, snaps, ctx);
         }
         if let Some((sid, vm, source, name, description)) = make_tpl {
             self.dialog = Dialog::None;
@@ -9459,7 +9685,34 @@ impl eframe::App for App {
                 "snapshots-unscheduled" => out.extend(sel.sid.map(|sid| Intent::OpenVmSnapshots(sid, "vm-desk".into()))),
                 "snapshots-picked" => {
                     out.push(Intent::Tab(Tab::Snapshots));
-                    self.snap_pick = Some("vm-web-snap-2".into());
+                    self.snap_picks = vec!["vm-web-snap-2".into()];
+                }
+                // three of the Web Server's snapshots ticked; and Delete's and Export's dialogs for
+                // them, their exports going one after the other (with SVM_SHOT_WAIT), and them
+                // deleted one after the other (Activities open)
+                "snapshots-several" | "snapshots-delete-several" | "snapshots-export-several" | "snapshots-exporting" | "snapshots-deleted" => {
+                    out.push(Intent::Tab(Tab::Snapshots));
+                    let three: Vec<String> = ["vm-web-auto-1", "vm-web-snap-2", "vm-web-snap-1"].iter().map(|r| r.to_string()).collect();
+                    self.snap_picks = three.clone();
+                    if let Some(sid) = sel.sid {
+                        match self.shot_show.as_str() {
+                            "snapshots-delete-several" => out.push(Intent::AskDeleteSnapshots(sid, three)),
+                            "snapshots-export-several" => out.push(Intent::ExportSnapshots(sid, three)),
+                            "snapshots-deleted" => self.delete_snapshots(sid, three, ctx),
+                            "snapshots-exporting" => {
+                                self.ask_export_snapshots(sid, three);
+                                if let Dialog::ExportMany(mut d) = std::mem::replace(&mut self.dialog, Dialog::None) {
+                                    let dir = std::env::temp_dir().join("svm-demo");
+                                    let _ = std::fs::create_dir_all(&dir);
+                                    d.chose(dir);
+                                    let jobs: VecDeque<_> = d.jobs().into();
+                                    let total = jobs.len();
+                                    self.next_export(ExportBatch { log: 0, next: jobs, total }, ctx);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                 }
                 // the VM Conversion page: its VMs (two ticked), the Convert dialog's two steps, and
                 // a conversion under way (with SVM_SHOT_WAIT)
@@ -10695,10 +10948,61 @@ pub(crate) fn flat_button(ui: &mut Ui, glyph: &str, label: &str, tint: Option<Co
     resp
 }
 
-/// Tints row `row` of the table `id` (by where it is in its `rows`) as the one ticked, from this
-/// frame on; None: none.
-fn table_pick(ui: &Ui, id: &str, row: Option<usize>) {
-    ui.data_mut(|d| d.insert_temp(egui::Id::new(("table-picked", id)), row));
+/// Tints rows `rows` of the table `id` (by where they are in its `rows`) as the ones ticked, from
+/// this frame on.
+fn table_pick(ui: &Ui, id: &str, rows: Vec<usize>) {
+    ui.data_mut(|d| d.insert_temp(egui::Id::new(("table-picked", id)), rows));
+}
+
+/// Puts a tick box in the heading of table `id`'s first column (a column of tick boxes, with no
+/// heading), from this frame on: how many of its rows are ticked, None, Some or All.
+fn table_head_tick(ui: &Ui, id: &str, state: Ticked) {
+    ui.data_mut(|d| d.insert_temp(egui::Id::new(("table-head-tick", id)), Some(state)));
+}
+
+/// Whether the tick box in table `id`'s heading was clicked this frame (asked once).
+fn table_head_ticked(ui: &Ui, id: &str) -> bool {
+    ui.data_mut(|d| d.remove_temp::<bool>(egui::Id::new(("table-head-ticked", id)))).unwrap_or(false)
+}
+
+/// How many of a list's rows are ticked.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Ticked {
+    None,
+    Some,
+    All,
+}
+
+/// A square tick box: empty (its edge darker when `hot`), ticked, or (some of a list ticked) a dash.
+fn paint_tick_box(p: &egui::Painter, b: Rect, state: Ticked, hot: bool, pal: &Pal) {
+    match state {
+        Ticked::None => {
+            p.rect_stroke(b, Rounding::same(4.0), Stroke::new(1.2_f32, if hot { pal.ink_soft } else { pal.border_strong }));
+        }
+        Ticked::All => {
+            p.rect_filled(b, Rounding::same(4.0), pal.accent);
+            paint_glyph(p, b.shrink(1.0), "check", pal.on_accent);
+        }
+        Ticked::Some => {
+            p.rect_filled(b, Rounding::same(4.0), pal.accent);
+            p.line_segment([pos2(b.min.x + 4.0, b.center().y), pos2(b.max.x - 4.0, b.center().y)], Stroke::new(2.0_f32, pal.on_accent));
+        }
+    }
+}
+
+/// "the snapshot after it", "the 3 snapshots after it": what's left of a batch of exports.
+fn after_it(n: usize) -> String {
+    if n == 1 {
+        "the snapshot after it".into()
+    } else {
+        format!("the {} snapshots after it", n)
+    }
+}
+
+/// A sentence's start: its first letter a capital.
+fn capitalize(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
 }
 
 /// How wide a `flat_button` with its label is: 10 + icon 16 + 6 + label + 10.

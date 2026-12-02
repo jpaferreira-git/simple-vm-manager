@@ -306,8 +306,12 @@ to XenCenter, feature by feature: [Simple VM Manager and XenCenter](docs/xencent
   its disks as they are now, named with the date and time unless you name it, and, for a running VM,
   its memory too if you tick it, so that reverting resumes it right where it was. The VM's
   *Snapshots* tab lists them, the newest first: when each was taken, what it holds, a description
-  you can edit in place, and "Now" on the one the VM's current state comes from. Pick one (a click
-  on its round box or its row: one at a time) and the buttons after *New Snapshot* act on it. *Revert* asks
+  you can edit in place, and "Now" on the one the VM's current state comes from. Tick one (its box,
+  or a click on its row) and the buttons after *New Snapshot* act on it. Tick several (their boxes,
+  Ctrl-click on their rows, or the box over the list for all of them) and *Export to a File* and
+  *Delete* act on each of them, one after the other: Export asks for a folder and saves a file each
+  (named after the VM and the snapshot, numbered rather than replacing a file that's there), Delete
+  asks once for them all; the others take just one. *Revert* asks
   first, offers to take a snapshot of now before it, turns the VM off if it's on, puts it back, and
   then leaves it as it was at the time: resumed, started again, or off. *Delete* takes one away,
   with its copies of the disks. *New VM* makes a VM of its own from a snapshot of the disks: its

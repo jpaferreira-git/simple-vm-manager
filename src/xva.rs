@@ -610,6 +610,185 @@ impl ExportDialog {
     }
 }
 
+/// Files in `dir` for exports named `names` (as `file_name` makes them): numbered, "Name (2).xva",
+/// when a file's there already or another of them has the name (in any case: Windows and macOS
+/// don't tell "A" from "a"), so none is replaced.
+pub fn unique_files(dir: &Path, names: &[String]) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = vec![];
+    for name in names {
+        let file = file_name(name);
+        let stem = file.trim_end_matches(".xva").to_string();
+        let taken = |p: &PathBuf, out: &[PathBuf]| p.exists() || out.iter().any(|q| q.to_string_lossy().to_lowercase() == p.to_string_lossy().to_lowercase());
+        let mut p = dir.join(&file);
+        let mut n = 2;
+        while taken(&p, &out) {
+            p = dir.join(format!("{} ({}).xva", stem, n));
+            n += 1;
+        }
+        out.push(p);
+    }
+    out
+}
+
+pub enum ExportManyAction {
+    None,
+    Close,
+    /// Open the system's folder chooser, in this folder.
+    Browse(PathBuf),
+    /// Save them, one after the other (see `ExportManyDialog::jobs`).
+    Export,
+}
+
+/// Export to a File… for several snapshots of a VM: the folder their files go in (each named
+/// after the VM and the snapshot, numbered when the name's taken, so nothing's replaced) and
+/// whether the server compresses them. They're saved one after the other.
+pub struct ExportManyDialog {
+    pub sid: u32,
+    /// The VM, and its name.
+    pub owner: String,
+    pub of: String,
+    /// The snapshots: reference and name, as listed.
+    pub snaps: Vec<(String, String)>,
+    pub folder: String,
+    pub compress: bool,
+    /// The VM's disks' size.
+    disks: i64,
+    /// For the folder as last looked at: the files they'd go in, and the room there.
+    plan: Option<(PathBuf, Vec<PathBuf>, Option<u64>)>,
+}
+
+impl ExportManyDialog {
+    pub fn new(sid: u32, owner: String, of: String, snaps: Vec<(String, String)>, disks: i64) -> ExportManyDialog {
+        ExportManyDialog { sid, owner, of, snaps, folder: tilde(&downloads()), compress: true, disks, plan: None }
+    }
+
+    /// The folder chosen in the folder chooser.
+    pub fn chose(&mut self, p: PathBuf) {
+        self.folder = tilde(&p);
+    }
+
+    /// The folder they go in ("~" read as the home folder), or why it can't be that.
+    fn target(&self) -> Result<PathBuf, String> {
+        let raw = self.folder.trim();
+        if raw.is_empty() {
+            return Err(String::new());
+        }
+        let p = expand(raw);
+        if p.is_dir() {
+            Ok(p)
+        } else if p.exists() {
+            Err("That's a file: choose a folder.".into())
+        } else if p.is_relative() {
+            Err("Type the whole path, or use Browse.".into())
+        } else {
+            Err("That folder doesn't exist.".into())
+        }
+    }
+
+    /// The names their files are made from: "VM – snapshot", as one snapshot's export names it.
+    fn names(&self) -> Vec<String> {
+        self.snaps.iter().map(|(_, name)| format!("{} – {}", self.of, name)).collect()
+    }
+
+    /// The folder Browse opens in.
+    pub fn browse_start(&self) -> PathBuf {
+        self.target().unwrap_or_else(|_| downloads())
+    }
+
+    /// Each snapshot's export (as its own Export dialog would start it) and its file, in the
+    /// order they're listed; nothing while the folder isn't right.
+    pub fn jobs(&self) -> Vec<(ExportDialog, PathBuf)> {
+        let Ok(dir) = self.target() else { return vec![] };
+        let files = unique_files(&dir, &self.names());
+        self.snaps
+            .iter()
+            .zip(files)
+            .map(|((rref, name), file)| {
+                let path = tilde(&file);
+                let d = ExportDialog { sid: self.sid, obj: rref.clone(), owner: self.owner.clone(), kind: Exported::Snapshot, name: name.clone(), of: self.of.clone(), running: false, path, compress: self.compress, disks: self.disks, room: None };
+                (d, file)
+            })
+            .collect()
+    }
+
+    pub fn ui(&mut self, ctx: &egui::Context, pal: &Pal) -> ExportManyAction {
+        let mut action = ExportManyAction::None;
+        let n = self.snaps.len();
+        let target = self.target();
+        // (their files and the room there, looked at again when the folder changes)
+        match &target {
+            Ok(dir) if self.plan.as_ref().map_or(true, |(d, _, _)| d != dir) => self.plan = Some((dir.clone(), unique_files(dir, &self.names()), free_space(dir))),
+            Err(_) => self.plan = None,
+            _ => {}
+        }
+        dialog_window(ctx, "Export Snapshots").id(egui::Id::new("export-many-dialog")).show(ctx, |ui| {
+            ui.set_width(500.0);
+            ui.spacing_mut().item_spacing.y = 8.0;
+            let what = format!("Saves {} snapshots of '{}' on this computer, each in a file of its own, one after the other. Brought back (New VM, from a file), each comes in as a template.", n, self.of);
+            ui.add(egui::Label::new(egui::RichText::new(what).color(pal.ink_soft)).wrap());
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                field_label(ui, "Save in:", LABEL_WIDTH);
+                let w = ui.available_width() - 108.0;
+                text_field(ui, pal, &mut self.folder, w, false);
+                if dialog_button(ui, pal, "folder", "Browse…", Look::Plain, true) {
+                    action = ExportManyAction::Browse(self.browse_start());
+                }
+            });
+            let indent = LABEL_WIDTH + ui.spacing().item_spacing.x;
+            // their files (the first six, then how many more)
+            if let Some((_, files, _)) = &self.plan {
+                ui.horizontal(|ui| {
+                    ui.add_space(indent);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.label(egui::RichText::new("Their files:").size(12.0).color(pal.ink_soft));
+                        for f in files.iter().take(6) {
+                            let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                            ui.add(egui::Label::new(egui::RichText::new(name).size(12.5).color(pal.ink)).truncate());
+                        }
+                        if files.len() > 6 {
+                            ui.label(egui::RichText::new(format!("and {} more", files.len() - 6)).size(12.0).color(pal.ink_soft));
+                        }
+                    });
+                });
+            }
+            ui.horizontal(|ui| {
+                ui.add_space(indent);
+                crate::app::tick(ui, pal, &mut self.compress, "Compress them");
+                ui.label(egui::RichText::new("smaller, made on the server as they go").size(12.0).color(pal.ink_soft));
+            });
+            let mut facts = vec![format!("The VM's disks: {} (a file holds only what's written on them)", fmt_bytes(self.disks))];
+            if let Some((_, _, Some(free))) = &self.plan {
+                facts.push(format!("{} free there", fmt_bytes(*free as i64)));
+            }
+            ui.horizontal(|ui| {
+                ui.add_space(indent);
+                ui.add(egui::Label::new(egui::RichText::new(facts.join("  ·  ")).size(12.0).color(pal.ink_soft)).wrap());
+            });
+            if let Err(why) = &target {
+                if !why.is_empty() {
+                    ui.add(egui::Label::new(egui::RichText::new(why.as_str()).size(12.5).color(pal.red)).wrap());
+                }
+            }
+            ui.add_space(4.0);
+            dialog_buttons(ui, |ui| {
+                if dialog_button(ui, pal, "close", "Cancel", Look::Plain, true) {
+                    action = ExportManyAction::Close;
+                }
+                let ready = target.is_ok();
+                if dialog_button(ui, pal, "download", &format!("Export {}", n), Look::Primary, ready) || (ready && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                    action = ExportManyAction::Export;
+                }
+            });
+        });
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            action = ExportManyAction::Close;
+        }
+        action
+    }
+}
+
 /// The New VM dialog's summary of a file: its system, size, disks and cards, in one line.
 pub fn summary(info: &XvaInfo) -> String {
     let mut parts = vec![];
@@ -727,6 +906,18 @@ mod tests {
         assert_eq!(tilde(&p), "~/Downloads/a.xva");
         assert_eq!(expand("~/Downloads/a.xva"), p);
         assert_eq!(tilde(Path::new("/srv/x.xva")), "/srv/x.xva");
+    }
+
+    #[test]
+    fn several_files_never_replace_one() {
+        let dir = std::env::temp_dir().join(format!("svm-xva-many-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Web – Nightly.xva"), b"x").unwrap();
+        // (one's file is there already; two differ only in case; one has a "/")
+        let names: Vec<String> = ["Web – Nightly", "Web – Fresh", "Web – fresh", "Web – a/b"].iter().map(|s| s.to_string()).collect();
+        let files: Vec<String> = unique_files(&dir, &names).iter().map(|p| p.file_name().unwrap().to_string_lossy().to_string()).collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(files, ["Web – Nightly (2).xva", "Web – Fresh.xva", "Web – fresh (2).xva", "Web – a-b.xva"]);
     }
 
     #[test]
