@@ -340,6 +340,9 @@ struct LogEntry {
     progress: Option<Arc<Progress>>,
     /// Listed under Activities: something that ran a while, or a server going or coming back.
     activity: bool,
+    /// Listed under Activities, but it doesn't open it by itself (see `activities_for`): a VM's
+    /// plain Shut Down or Reboot, everyday and over in moments.
+    quiet: bool,
     /// For a job the app takes through several steps: what closing the app now would leave
     /// half done (the step under way finishes on the server, the rest doesn't happen).
     if_closed: Option<String>,
@@ -2394,6 +2397,7 @@ impl App {
             started: Instant::now(),
             progress: (status == "In progress").then(Progress::new),
             activity: status == "In progress",
+            quiet: false,
             if_closed: None,
         });
         self.log.len() - 1
@@ -2523,7 +2527,7 @@ impl App {
         if self.shot_path.is_some() || self.show_activities.is_some() {
             return;
         }
-        self.show_activities = (from..self.log.len()).find(|&i| self.log[i].activity && self.log[i].status == "In progress");
+        self.show_activities = (from..self.log.len()).find(|&i| self.log[i].activity && !self.log[i].quiet && self.log[i].status == "In progress");
     }
 
     /// Whether Activities opens by itself now (from which line of the log on it's for):
@@ -2536,7 +2540,7 @@ impl App {
             return None;
         }
         self.show_activities = None;
-        self.log.iter().skip(from).any(|e| e.activity && e.status == "In progress").then_some(from)
+        self.log.iter().skip(from).any(|e| e.activity && !e.quiet && e.status == "In progress").then_some(from)
     }
 
     /// The computer woke up: every server is looked at again right away (its connection may have
@@ -4092,6 +4096,9 @@ impl App {
         let text = format!("{} VM '{}'", a.verb, vm.name);
         let (vm_name, server_name, conn) = (vm.name.clone(), s.name(), s.conn.clone());
         let log = self.add_log(sid, &server_name, Some(&vref), &vm_name, &text, "In progress");
+        // (a plain Shut Down or Reboot is seen on the VM itself: Activities isn't opened for it;
+        // the forced ones, Start and the rest open it)
+        self.log[log].quiet = matches!(a.op, "clean_shutdown" | "clean_reboot");
         let prog = self.progress(log);
         if let Some(s) = self.server_mut(sid) {
             s.busy.insert(vref.clone(), (format!("{}…", a.verb), a.op));
