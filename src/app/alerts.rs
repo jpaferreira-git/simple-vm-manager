@@ -70,6 +70,8 @@ pub(super) struct AlertRow {
     /// A server's certificate running out: which server, and whether it's the one for the pool
     /// (Renew makes a new one).
     pub renew: Option<(String, bool)>,
+    /// It's about the pool's license: the License dialog looks into it.
+    pub license: bool,
 }
 
 /// The Alerts page: everything or only what needs attention, which pool (None: all), what's
@@ -243,7 +245,8 @@ impl App {
             let sid = key.split(':').nth(1).and_then(|x| x.parse().ok()).unwrap_or(0);
             let pool = self.server(sid).map(|s| s.name()).unwrap_or_default();
             let time = self.app_alerts_since.get(&text).copied().unwrap_or_else(unix_now);
-            out.push(AlertRow { key: format!("app:{}", text), sid, sev: Severity::Warning, title: text, detail, body: String::new(), raw: String::new(), source: Source::App, node: Some(key), obj: String::new(), pool, time, dismiss: None, perf: false, renew: None });
+            let license = text.contains("'s license ");
+            out.push(AlertRow { key: format!("app:{}", text), sid, sev: Severity::Warning, title: text, detail, body: String::new(), raw: String::new(), source: Source::App, node: Some(key), obj: String::new(), pool, time, dismiss: None, perf: false, renew: None, license });
         }
         for s in &self.servers {
             let (Some(d), Some(c)) = (&s.data, self.messages.get(&s.id)) else { continue };
@@ -294,6 +297,7 @@ impl App {
                     dismiss: Some(m.rref.clone()),
                     perf,
                     renew,
+                    license: crate::license::about_license(m),
                 });
             }
         }
@@ -650,6 +654,9 @@ fn opened(ui: &mut Ui, pal: &Pal, r: &AlertRow, out: &mut Vec<Intent>) {
                         out.push(Intent::AskRenewCert(r.sid, h.clone(), *internal, r.dismiss.clone()));
                     }
                 }
+                if r.license && link(ui, "Look into the license  ›") {
+                    out.push(Intent::License(Some(r.sid)));
+                }
                 if r.perf {
                     if let Some(n) = &r.node {
                         if link(ui, "See it in Performance  ›") {
@@ -693,8 +700,8 @@ pub(super) fn alert_strip(ui: &mut Ui, pal: &Pal, rows: &[AlertRow], out: &mut V
             let w = ui.available_width();
             let p = ui.painter().clone();
             let when = p.layout_no_wrap(fmt_when(r.time, unix_now(), local_offset(r.time)), FontId::proportional(12.5), soft);
-            let linked = r.perf || r.renew.is_some();
-            let link = if r.renew.is_some() { "Renew  ›" } else if r.perf { "See it  ›" } else { "" };
+            let linked = r.perf || r.renew.is_some() || r.license;
+            let link = if r.renew.is_some() { "Renew  ›" } else if r.license { "Look into it  ›" } else if r.perf { "See it  ›" } else { "" };
             let link_g = p.layout_no_wrap(link.to_string(), FontId::proportional(13.0), pal.link);
             let right = when.size().x + 14.0 + if linked { link_g.size().x + 14.0 } else { 0.0 } + 34.0;
             let mut job = egui::text::LayoutJob::default();
@@ -732,6 +739,7 @@ pub(super) fn alert_strip(ui: &mut Ui, pal: &Pal, rows: &[AlertRow], out: &mut V
                 if lresp.clicked() {
                     match &r.renew {
                         Some((h, internal)) => out.push(Intent::AskRenewCert(r.sid, h.clone(), *internal, r.dismiss.clone())),
+                        None if r.license => out.push(Intent::License(Some(r.sid))),
                         None => out.push(Intent::Tab(Tab::Performance)),
                     }
                 }

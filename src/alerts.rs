@@ -194,7 +194,7 @@ pub fn describe(m: &XenMessage, obj: &str) -> Said {
         "HA_STATEFILE_LOST" => said(format!("{} lost its high availability storage", its), ""),
         "LICENSE_EXPIRES_SOON" => said(format!("{} license runs out soon", its), ""),
         "LICENSE_EXPIRED" => said(format!("{} license has run out", its), ""),
-        "GRACE_LICENSE" => said(format!("{} is on a grace license", it), "Its license server can't be reached"),
+        "GRACE_LICENSE" => said(format!("{} is on a grace license", it), "It can't get a full license for now"),
         "LICENSE_SERVER_UNREACHABLE" | "LICENSE_SERVER_UNAVAILABLE" => said("The license server can't be reached".to_string(), ""),
         "PBD_PLUG_FAILED_ON_SERVER_START" => said(format!("{} couldn't mount a storage when it started", it), ""),
         "HOST_CLOCK_SKEW_DETECTED" => said(format!("{} clock differs from the pool coordinator's", its), "Set both to the same time server (NTP)"),

@@ -451,8 +451,9 @@ impl App {
             1 => Fact::new("Version", versions[0].clone()),
             _ => Fact { dot: Some(pal.orange), ..Fact::new("Version", versions.join(", ")) },
         }];
+        // (a click looks into it: the License dialog)
         if let Some((text, st)) = d.license(now) {
-            line.push(Fact { dot: Some(tone(st)), ..Fact::new("License", text) });
+            line.push(Fact { dot: Some(tone(st)), link: true, tip: "Click to look into it: what each server has, its license server, and what to do".into(), ..Fact::new("License", text) });
         }
         // its updates (a click opens them)
         // (when they were checked: under the mouse, and in the dialog)
@@ -515,8 +516,10 @@ impl App {
 
         let sid = s.id;
         fitted_page(ui, &sel.key, |ui, w, space| {
-            if strip(ui, &pal, w, &line).map_or(false, |i| line[i].link) {
-                out.push(Intent::PoolUpdates(Some(sid)));
+            match strip(ui, &pal, w, &line).map(|i| line[i].label) {
+                Some("Updates") => out.push(Intent::PoolUpdates(Some(sid))),
+                Some("License") => out.push(Intent::License(Some(sid))),
+                _ => {}
             }
             if helper_card {
                 ui.add_space(16.0);

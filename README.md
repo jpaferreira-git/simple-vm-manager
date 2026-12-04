@@ -124,6 +124,14 @@ to XenCenter, feature by feature: [Simple VM Manager and XenCenter](docs/xencent
   storage, its cards fitting the window as a server's do (a long list scrolls inside its card). When something is wrong (a server off or not answering, storage not mounted, the license
   running out, servers on different versions) its Details tab gets an orange dot and says what,
   under *Needs attention*.
+- **A pool's license, looked into** — a click on *License* (on its Overview, in its Details, in
+  Settings, or on a license alert) opens a dialog that says how each server's license stands (its
+  edition, a grace it's on, till when), tries the license server from this computer (its name, and
+  ports 8083, 27000 and 7279), lists the pool's alerts about it, and says in words why it stands so
+  and what to do: a license server that doesn't answer, servers that can't reach one this computer
+  does, or a 30-day grace while the license server can't reach Citrix's License Activation Service.
+  *Renew Now* has each server get its license again (as XenCenter's Assign License); *Change* points
+  every server at another license server (address and port) and has them get it from there.
 - **Pool updates** — *Updates* on the toolbar, or the Updates item on a pool's Overview: green
   only when every server has every update, yellow when updates are waiting (none for security) or
   a server must still restart for ones installed, red when security updates are waiting (the
