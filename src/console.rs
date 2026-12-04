@@ -834,10 +834,20 @@ fn cut_text(b: &[u8]) -> String {
     t.trim_end_matches('\0').replace("\r\n", "\n")
 }
 
+/// The keys that are accents on a US-International keyboard (the usual one in Brazil, Windows' and
+/// Linux's): pressed, they type nothing yet and put their accent on the next letter ('c makes ç,
+/// 'I makes Í), and a space after one is taken as the key's own character (' and a space make ').
+const DEAD_KEYS: &str = "'\"`~^";
+
 /// The keys that type `text`, a group for each character, and how many characters were left out
 /// (only plain ASCII can be typed: QEMU's keyboard map and the server's text console have nothing
 /// else). On a VM's keyboard a capital or a symbol gets Shift, as on a US keyboard, held across a
 /// run of them (fewer keys to send); the server's text console takes each character as it is.
+///
+/// The VM's own keyboard layout turns the keys into characters, and a US-International one would
+/// put ' " ` ~ ^ on the letter after them: so each is followed by a comma, which takes no accent on
+/// any keyboard (the accent comes out as itself, then the comma), and Backspace rubs the comma out.
+/// On a keyboard without accents the comma comes and goes the same, so the text is right on both.
 fn typing_keys(text: &str, host: bool) -> (Vec<Vec<KeyEv>>, usize) {
     let mut out: Vec<Vec<KeyEv>> = vec![];
     let mut left_out = 0;
@@ -860,6 +870,13 @@ fn typing_keys(text: &str, host: bool) -> (Vec<Vec<KeyEv>>, usize) {
             shifted = shift;
         }
         g.extend([(true, keysym, scancode), (false, keysym, scancode)]);
+        if !host && DEAD_KEYS.contains(ch) {
+            if shifted {
+                g.push((false, SHIFT.0, SHIFT.1)); // "," with Shift would be "<"
+                shifted = false;
+            }
+            g.extend([(true, COMMA.0, COMMA.1), (false, COMMA.0, COMMA.1), (true, BACKSPACE.0, BACKSPACE.1), (false, BACKSPACE.0, BACKSPACE.1)]);
+        }
         out.push(g);
     }
     if let (true, Some(g)) = (shifted, out.last_mut()) {
@@ -1247,6 +1264,9 @@ const DELETE: (u32, u32) = (0xffff, 0xd3);
 const ESCAPE: (u32, u32) = (0xff1b, 0x01);
 const TAB: (u32, u32) = (0xff09, 0x0f);
 const F4: (u32, u32) = (0xffc1, 0x3e);
+const BACKSPACE: (u32, u32) = (0xff08, 0x0e);
+/// Typed as the other characters are: as its keysym, for QEMU's keyboard map.
+const COMMA: (u32, u32) = (0x2c, 0);
 
 /// Key combinations the desktop keeps for itself (the Windows key, Alt+Tab…) and the window never
 /// sees, so the Console tab sends them from its "Send keys" menu.
@@ -2765,6 +2785,95 @@ mod tests {
         // the server's text console takes the characters as they are, without Shift
         let (keys, _) = typing_keys("B", true);
         assert_eq!(keys, vec![vec![(true, 'B' as u32, 0), (false, 'B' as u32, 0)]]);
+    }
+
+    /// What a VM makes of typed keys: with a US keyboard, the characters as sent; with a
+    /// US-International one (`accents`), as Windows has it: ' " ` ~ ^ type nothing at first, then a
+    /// letter takes the accent, a space gives the accent alone, and anything else comes after it.
+    fn typed_on(keys: &[Vec<KeyEv>], accents: bool) -> String {
+        let mut s = String::new();
+        let mut accent: Option<char> = None;
+        for &(down, keysym, _) in keys.iter().flatten() {
+            if !down || keysym == SHIFT.0 {
+                continue;
+            }
+            let ch = match keysym {
+                0xff0d => '\n',
+                0xff09 => '\t',
+                0xff08 => '\u{8}',
+                k => char::from_u32(k).unwrap(),
+            };
+            match accent.take() {
+                Some(_) if ch.is_ascii_alphabetic() => {
+                    // the letter with its accent: "'c" makes "ç", "'I" makes "Í"
+                    let with = match ch {
+                        'c' => 'ç',
+                        'C' => 'Ç',
+                        'I' => 'Í',
+                        _ => '¿',
+                    };
+                    s.push(with);
+                    continue;
+                }
+                Some(a) if ch == ' ' => {
+                    s.push(a);
+                    continue;
+                }
+                Some(a) => s.push(a),
+                None => {}
+            }
+            match ch {
+                c if accents && DEAD_KEYS.contains(c) => accent = Some(c),
+                '\u{8}' => {
+                    s.pop();
+                }
+                c => s.push(c),
+            }
+        }
+        s.extend(accent);
+        s
+    }
+
+    #[test]
+    fn typing_on_a_keyboard_with_accents() {
+        // João's script (2026-12-04), typed into a Windows VM whose keyboard is US-International
+        let script = "if ((Get-WindowsCapability -Online -Name OpenSSH.Server*).State -ne 'Installed') { Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0 }\n\
+            Set-Service sshd -StartupType Automatic; Start-Service sshd\n\
+            $f = 'C:\\ProgramData\\ssh\\administrators_authorized_keys'\n\
+            Set-Content $f 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILT29zPDZP+JvqUMnWLnxA4cZFczuSRdnhitxp83MPnM claude-cloud-connector-2026-12-04' -Encoding ascii\n\
+            icacls $f /inheritance:r /grant '*S-1-5-32-544:F' /grant '*S-1-5-18:F'\n\
+            Write-Host \"done\" `\n  -ForegroundColor Green; \"^'~`\"\"\n";
+        let (keys, left_out) = typing_keys(script, false);
+        assert_eq!(left_out, 0);
+        assert_eq!(keys.len(), script.chars().count()); // a group for each character, for the progress
+        // right on both keyboards
+        assert_eq!(typed_on(&keys, true), script);
+        assert_eq!(typed_on(&keys, false), script);
+        // without the comma and Backspace after the accents, as before: what João's screen showed
+        let bare: Vec<Vec<KeyEv>> = keys.iter().map(|g| g.iter().copied().filter(|k| (k.1, k.2) != COMMA && (k.1, k.2) != BACKSPACE).collect()).collect();
+        let before = typed_on(&bare, true);
+        assert!(before.contains("-ne Ínstalled')"));
+        assert!(before.contains("$f = Ç:\\ProgramData"));
+        assert!(before.contains("2026-12-04'-Encoding ascii"));
+        // a shifted accent lets go of Shift before the comma ("<" with it), and it stays up after
+        let (keys, _) = typing_keys("A\"B", false);
+        assert_eq!(
+            keys[1],
+            vec![
+                (true, '"' as u32, 0),
+                (false, '"' as u32, 0),
+                (false, SHIFT.0, SHIFT.1),
+                (true, COMMA.0, COMMA.1),
+                (false, COMMA.0, COMMA.1),
+                (true, BACKSPACE.0, BACKSPACE.1),
+                (false, BACKSPACE.0, BACKSPACE.1),
+            ]
+        );
+        assert_eq!(keys[2][0], (true, SHIFT.0, SHIFT.1));
+        assert_eq!(typed_on(&keys, true), "A\"B");
+        // the server's text console has no accents: the characters alone
+        let (keys, _) = typing_keys("'a'", true);
+        assert_eq!(keys.iter().flatten().count(), 6);
     }
 
     #[test]
