@@ -5073,6 +5073,12 @@ fn demo_alerts(d: &PoolData) -> (Vec<XenMessage>, HashMap<String, String>, (Stri
     if std::env::var("SVM_DEMO_NO_SR_STATS").is_ok() {
         list.retain(|m| !(m.name == "ALARM" && m.cls == "SR"));
     }
+    // SVM_DEMO_LICENSE=grace: each server says, this morning, that its license runs out soon
+    if std::env::var("SVM_DEMO_LICENSE").map_or(false, |v| v == "grace") {
+        for (i, h) in ["host-a", "host-b"].iter().enumerate() {
+            list.push(msg(30 + i, "LICENSE_EXPIRES_SOON", 2, "Host", h, 3 * 3600 + i as i64 * 60, "The license on this host expires soon".into()));
+        }
+    }
     // SVM_DEMO_MANY_ALERTS: demo-host-02 couldn't mount a storage at each of its last six starts
     if std::env::var("SVM_DEMO_MANY_ALERTS").is_ok() {
         for i in 0..6 {

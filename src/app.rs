@@ -3870,7 +3870,7 @@ impl App {
                     if shot && is_demo {
                         match self.shot_show.as_str() {
                             "home" | "iso-library" | "vm-storage" | "new-storage" | "new-storage-inside" | "new-storage-error" => self.select("root".into()),
-                            "storage" | "pool" | "pool-details" | "pool-updates" | "pool-updating" | "pool-update-stopped" | "status-report" | "root-password" | "pool-actions" | "helper" | "license" | "license-renewed" | "license-changed" => self.select(format!("srv:{}", id)),
+                            "storage" | "pool" | "pool-details" | "pool-updates" | "pool-updating" | "pool-update-stopped" | "status-report" | "root-password" | "pool-actions" | "helper" | "license" | "license-renewed" | "license-changed" | "license-details" | "license-change" => self.select(format!("srv:{}", id)),
                             "isos" | "iso-disconnect" | "iso-delete" | "iso-describe" | "iso-upload" | "iso-upload-choose" | "iso-upload-web" | "iso-upload-done" | "sr-unmounted" | "sr-detached" | "sr-auto-repair" | "sr-repair-failed" => {
                                 self.expanded.insert(format!("folder:{}:srs", id));
                                 self.select(format!("sr:{}:sr-iso", id));
@@ -10127,14 +10127,19 @@ impl eframe::App for App {
                 }
                 "pool-updates" | "pool-updating" | "pool-update-stopped" => out.push(Intent::PoolUpdates(sel.sid)),
                 // the License dialog (SVM_DEMO_LICENSE=grace|unreachable|soon|expired|trial says how it
-                // stands); the servers asked again, or pointed at another license server
-                "license" | "license-renewed" | "license-changed" => {
+                // stands); with why and what to do shown, or the license server's fields; the
+                // servers asked again, or pointed at another license server
+                "license" | "license-renewed" | "license-changed" | "license-details" | "license-change" => {
                     if let Some(sid) = sel.sid {
                         self.open_license(sid, ctx);
                         match self.shot_show.as_str() {
                             "license-renewed" => self.license_renew(sid, None, ctx),
                             "license-changed" => self.license_renew(sid, Some(("licenses2.demo.lan".into(), String::new())), ctx),
                             _ => {}
+                        }
+                        if let Dialog::License(d) = &mut self.dialog {
+                            d.open = self.shot_show == "license-details";
+                            d.editing |= self.shot_show == "license-change";
                         }
                     }
                 }
