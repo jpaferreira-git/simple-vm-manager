@@ -441,6 +441,17 @@ pub trait Connection: Send + Sync {
     /// Wake-on-LAN signal), set to Wake-on-LAN first when it has no way set. Done once the pool
     /// has sent it; the server takes minutes to answer.
     fn power_on_host(&self, host_ref: &str) -> Result<(), ApiError>;
+    /// Has a server get its license from its license server again, now, for `edition` (its own:
+    /// host.apply_edition, as XenCenter's Assign License does). When it can't get one, nothing
+    /// changes and the error says why (LICENSE_CHECKOUT_ERROR with the license server's answer).
+    fn apply_edition(&self, host_ref: &str, edition: &str) -> Result<(), ApiError>;
+    /// Points a server at a license server: its address, and its port (empty: XenServer's
+    /// default). Anything else set there is kept.
+    fn set_license_server(&self, host_ref: &str, address: &str, port: &str) -> Result<(), ApiError>;
+    /// Whether this computer reaches a license server (see license.rs).
+    fn probe_license_server(&self, address: &str, port: &str) -> crate::license::Probe {
+        crate::license::probe(address, port)
+    }
     /// Puts a server in maintenance mode: no new VMs sent to it (even after a restart, where the
     /// server allows), its VMs moved to the pool's other servers and those that can't move shut
     /// down (with `stop`; without, it fails first when there are any), then marked as XenCenter
@@ -2038,6 +2049,10 @@ impl Connection for RealConnection {
                 edition: s(&r, "edition"),
                 license_name: r.get("license_params").map(|l| s(l, "sku_marketing_name")).unwrap_or_default(),
                 license_expiry: r.get("license_params").and_then(|l| parse_xen_time(&s(l, "expiry"))),
+                license_server: r.get("license_server").map(|l| s(l, "address")).unwrap_or_default(),
+                license_port: r.get("license_server").map(|l| s(l, "port")).unwrap_or_default(),
+                license_grace: r.get("license_params").map(|l| s(l, "grace")).unwrap_or_default(),
+                license_css: r.get("license_params").and_then(|l| parse_css(&s(l, "css_expiry"))),
                 suspend_sr: Some(s(&r, "suspend_image_sr")).filter(|x| !x.is_empty() && x != "OpaqueRef:NULL"),
                 crash_dump_sr: Some(s(&r, "crash_dump_sr")).filter(|x| !x.is_empty() && x != "OpaqueRef:NULL"),
                 updates_applied: s(&r, "latest_synced_updates_applied"),
@@ -3234,6 +3249,23 @@ impl Connection for RealConnection {
             self.call("host.set_power_on_mode", vec![json!(host), json!("wake-on-lan"), json!({})], t)?;
         }
         self.call("host.power_on", vec![json!(host)], 15 * 60_000).map(|_| ())
+    }
+
+    fn apply_edition(&self, host: &str, edition: &str) -> Result<(), ApiError> {
+        // (force false: when no license comes, nothing changes)
+        self.call("host.apply_edition", vec![json!(host), json!(edition), json!(false)], 180_000).map(|_| ())
+    }
+
+    fn set_license_server(&self, host: &str, address: &str, port: &str) -> Result<(), ApiError> {
+        let t = 60_000;
+        let mut m = self.call("host.get_license_server", vec![json!(host)], t)?.as_object().cloned().unwrap_or_default();
+        m.insert("address".into(), json!(address));
+        if port.is_empty() {
+            m.remove("port");
+        } else {
+            m.insert("port".into(), json!(port));
+        }
+        self.call("host.set_license_server", vec![json!(host), Value::Object(m)], t).map(|_| ())
     }
 
     fn enter_maintenance(&self, host: &str, stop: bool) -> Result<(Vec<String>, usize), ApiError> {
@@ -4495,6 +4527,9 @@ fn demo_advice(d: &PoolData, request: i64, notes: &str) -> String {
     json!({ "version": 1, "at": demo_now() - if request == 0 { 5 * 3600 } else { 0 }, "by": "claude", "language": "en", "request": request, "checks": checks }).to_string()
 }
 
+/// The demo pool's license server.
+const DEMO_LICENSE_SERVER: &str = "licenses.demo.lan";
+
 pub struct DemoConnection {
     data: Mutex<PoolData>,
     /// Its pretend Helper VM.
@@ -4551,6 +4586,10 @@ impl DemoConnection {
             brand: "XenServer".into(),
             edition: "xenserver-premium".into(),
             license_name: String::new(),
+            license_server: DEMO_LICENSE_SERVER.into(),
+            license_port: String::new(),
+            license_grace: String::new(),
+            license_css: None,
             suspend_sr: None,
             crash_dump_sr: None,
             updates_applied: String::new(),
@@ -4618,6 +4657,18 @@ impl DemoConnection {
                     "soon" => h.license_expiry = Some(now + 12 * 86_400 + 3600),
                     "expired" => h.license_expiry = Some(now - 5 * 86_400),
                     "trial" => (h.edition, h.license_expiry) = ("trial".into(), None),
+                    // as on XenServer 9 whose license server can't get a full license (30 days), or
+                    // that doesn't answer (15 days)
+                    "grace" => {
+                        (h.edition, h.license_name, h.license_grace) = ("cloud".into(), "XenServer Premium Edition (cloud-based)".into(), "upgrade grace".into());
+                        h.license_expiry = Some((now / 86_400 + 30) * 86_400);
+                        h.license_css = Some(now + 294 * 86_400);
+                        h.version = "9.0.0".into();
+                    }
+                    "unreachable" => {
+                        h.license_grace = "regular grace".into();
+                        h.license_expiry = Some((now / 86_400 + 11) * 86_400);
+                    }
                     _ => {}
                 }
             }
@@ -5411,9 +5462,9 @@ fn demo_records(d: &PoolData, kind: &str, rref: &str) -> Option<Vec<(String, Val
                 "suspend_image_sr": opt(&h.suspend_sr), "crash_dump_sr": opt(&h.crash_dump_sr), "crashdumps": [], "patches": [], "updates": [], "PBDs": [], "host_CPUs": [],
                 "cpu_info": { "cpu_count": h.cpu_count.to_string(), "socket_count": "1", "threads_per_core": "2", "vendor": "GenuineIntel", "speed": "3600.000", "modelname": h.cpu_model, "family": "6", "model": "158", "stepping": "13",
                               "flags": "fpu de tsc msr pae mce cx8 apic sep mca cmov pat clflush acpi mmx fxsr sse sse2 ht syscall nx rdtscp lm constant_tsc rep_good nopl nonstop_tsc cpuid pni pclmulqdq monitor est ssse3 fma cx16 sse4_1 sse4_2 movbe popcnt aes xsave avx f16c rdrand hypervisor lahf_lm abm 3dnowprefetch fsgsbase bmi1 avx2 bmi2 erms" },
-                "hostname": h.name, "address": h.address, "metrics": format!("{}-metrics", h.rref), "license_params": { "restrict_vmss": "false", "restrict_pool_size": "false", "sku_type": "free", "expiry": h.license_expiry.map(|t| xt(Some(t))).unwrap_or_default() },
+                "hostname": h.name, "address": h.address, "metrics": format!("{}-metrics", h.rref), "license_params": { "restrict_vmss": "false", "restrict_pool_size": "false", "sku_type": "free", "expiry": h.license_expiry.map(|t| xt(Some(t))).unwrap_or_default(), "grace": or(&h.license_grace, "no") },
                 "ha_statefiles": [], "ha_network_peers": [], "blobs": {}, "tags": [], "external_auth_type": "", "external_auth_service_name": "", "external_auth_configuration": {},
-                "edition": or(&h.edition, "free"), "license_server": { "address": "localhost", "port": "27000" }, "bios_strings": { "bios-vendor": "American Megatrends Inc.", "system-manufacturer": "Demo Computers", "system-product-name": "Demo Server 1U" },
+                "edition": or(&h.edition, "free"), "license_server": if h.license_port.is_empty() { json!({ "address": h.license_server }) } else { json!({ "address": h.license_server, "port": h.license_port }) }, "bios_strings": { "bios-vendor": "American Megatrends Inc.", "system-manufacturer": "Demo Computers", "system-product-name": "Demo Server 1U" },
                 "power_on_mode": h.power_on_mode, "power_on_config": {}, "local_cache_sr": NULL, "chipset_info": { "iommu": "true" }, "PCIs": [], "PGPUs": [], "PUSBs": [],
                 "ssl_legacy": false, "guest_VCPUs_params": {}, "display": "enabled", "virtual_hardware_platform_versions": ["0", "1", "2"], "control_domain": h.control_domain,
                 "updates_requiring_reboot": [], "features": [], "iscsi_iqn": format!("iqn.2026-11.com.example:{}", &h.uuid[..8.min(h.uuid.len())]), "multipathing": false, "uefi_certificates": "",
@@ -6528,6 +6579,46 @@ impl Connection for DemoConnection {
         }
         recompute(&mut d);
         Ok(())
+    }
+    /// SVM_DEMO_LICENSE=unreachable: the license server doesn't answer, so none comes; =grace: it
+    /// answers but has no full license to give (the servers stay on grace). Pointed at another
+    /// (one whose name has "bad" in it doesn't answer), they get a full one.
+    fn apply_edition(&self, host: &str, edition: &str) -> Result<(), ApiError> {
+        said("host.apply_edition", &[json!(host), json!(edition), json!(false)]);
+        std::thread::sleep(Duration::from_millis(1500));
+        let how = std::env::var("SVM_DEMO_LICENSE").unwrap_or_default();
+        let mut d = self.data.lock().unwrap();
+        let Some(h) = d.hosts.iter_mut().find(|h| h.rref == host) else { return Err(ApiError { code: "HANDLE_INVALID".into(), details: vec!["host".into(), host.into()] }) };
+        let moved = h.license_server != DEMO_LICENSE_SERVER;
+        if h.license_server.contains("bad") || (how == "unreachable" && !moved) {
+            return Err(ApiError { code: "LICENSE_CHECKOUT_ERROR".into(), details: vec![format!("Cannot connect to license server {}", h.license_server)] });
+        }
+        if moved || how != "grace" {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|t| t.as_secs() as i64).unwrap_or(0);
+            h.license_grace.clear();
+            h.license_expiry = Some(now + 300 * 86_400);
+        }
+        Ok(())
+    }
+    fn set_license_server(&self, host: &str, address: &str, port: &str) -> Result<(), ApiError> {
+        said("host.set_license_server", &[json!(host), json!({ "address": address, "port": port })]);
+        std::thread::sleep(Duration::from_millis(300));
+        if let Some(h) = self.data.lock().unwrap().hosts.iter_mut().find(|h| h.rref == host) {
+            (h.license_server, h.license_port) = (address.to_string(), port.to_string());
+        }
+        Ok(())
+    }
+    /// The demo's license server is 10.20.0.40; it doesn't answer with SVM_DEMO_LICENSE=unreachable,
+    /// nor does one whose name has "bad" in it, and "nowhere" isn't found at all.
+    fn probe_license_server(&self, address: &str, port: &str) -> crate::license::Probe {
+        use crate::license::{ports_for, Probe, Reach};
+        std::thread::sleep(Duration::from_millis(1200));
+        let silent = (address == DEMO_LICENSE_SERVER && std::env::var("SVM_DEMO_LICENSE").map_or(false, |v| v == "unreachable")) || address.contains("bad");
+        if address.contains("nowhere") {
+            return Probe { address: address.into(), found: Err("Name or service not known".into()), ports: vec![] };
+        }
+        let ip = if address == DEMO_LICENSE_SERVER { "10.20.0.40".to_string() } else { address.to_string() };
+        Probe { address: address.into(), found: Ok(vec![ip]), ports: ports_for(port).into_iter().map(|(p, w)| (p, w, if silent { Reach::Silent } else { Reach::Open })).collect() }
     }
     fn enter_maintenance(&self, host: &str, stop: bool) -> Result<(Vec<String>, usize), ApiError> {
         let before: Vec<String> = self.data.lock().unwrap().vms.iter().filter(|v| v.host.as_deref() == Some(host) && matches!(v.power, PowerState::Running | PowerState::Paused)).map(|v| v.rref.clone()).collect();
