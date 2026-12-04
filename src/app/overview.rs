@@ -521,7 +521,7 @@ pub(super) fn row(ui: &mut Ui, pal: &Pal, lead: Option<Lead>, label: &str, value
 
 /// Opens (or closes) the popover `id` when `clicked`, and draws it while it's open at the right of
 /// `anchor` (its row), under it, or over it when there's no room under it.
-fn popover(ui: &Ui, id: egui::Id, clicked: bool, anchor: &egui::Response, width: f32, add: impl FnOnce(&mut Ui)) {
+pub(super) fn popover(ui: &Ui, id: egui::Id, clicked: bool, anchor: &egui::Response, width: f32, add: impl FnOnce(&mut Ui)) {
     if clicked {
         ui.memory_mut(|m| m.toggle_popup(id));
     }
@@ -612,7 +612,7 @@ fn size_field(ui: &mut Ui, pal: &Pal, text: &mut String, width: f32) -> egui::Re
     resp
 }
 
-fn close_popover(ui: &Ui) {
+pub(super) fn close_popover(ui: &Ui) {
     ui.memory_mut(|m| m.close_popup());
 }
 

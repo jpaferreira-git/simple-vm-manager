@@ -62,7 +62,7 @@ fn main() -> eframe::Result {
     // snapshots-several|snapshots-delete-several|snapshots-export-several|snapshots-exporting|snapshots-deleted|
     // snapshot-revert|snapshot-delete|snapshot-taken|templates|template|new-vm-template|make-template|
     // make-template-snapshot|copy-vm|copy-vm-thin|template-made|vm-off|vm-edited|vm-bios|vm-rename|host|host-off|host-waking|
-    // host-maintenance|host-in-maintenance|host-exit-maintenance|vm-performance|host-performance|alerts|alerts-all|alerts-dismissed|alert-rules|
+    // host-maintenance|host-in-maintenance|host-exit-maintenance|vm-performance|host-performance|host-performance-card|host-performance-cards|alerts|alerts-all|alerts-dismissed|alert-rules|
     // export|export-off|exporting|new-vm-import|importing|snapshots-page|snapshots-ticked|schedules|schedule-edit|schedule-new|
     // schedule-pick|take-snapshots|details|details-search|change-ip|new-vm-snapshot|new-vm-copying|new-vm-cloud-init|new-vm-user-data|vm-usb|vm-usb-add|backup|restore|toolstack|renew-cert|status-report|root-password|pool-actions|vm-actions|host-actions|sr-alert-rules|helper|advisor|activities|log-detail|license|license-details|license-change|license-renewed|license-changed picks what the screenshot shows (default: a VM's
     // General tab; welcome is Home with no server; storage, search, logs, console and isos show that
@@ -76,7 +76,8 @@ fn main() -> eframe::Result {
     // in maintenance mode, snapshots the Web Server's Snapshots tab (the others with a dialog over
     // it; snapshots-several with three ticked, -delete-several and -export-several their dialogs,
     // -exporting and -deleted those three exported or deleted one after the other, Activities open), vm-performance and host-performance the Web Server's and demo-host-01's Performance tab
-    // (a week; SVM_PERF_SPAN=minutes|hours|year for another span), alerts the Alerts page (one
+    // (a week; SVM_PERF_SPAN=minutes|hours|year for another span; host-performance-card with its
+    // Network chart showing eth1 alone, host-performance-cards with its choice of cards open), alerts the Alerts page (one
     // opened; alerts-all with everything, alerts-dismissed with one dismissed as it starts),
     // alert-rules the Web Server's Alerts dialog; copy-vm-thin Copy VM onto the NFS share (thin); export the running Web Server's Export dialog,
     // export-off the Test Desktop's (off); exporting and importing one under way in Activities (with
