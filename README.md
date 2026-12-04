@@ -170,7 +170,8 @@ to XenCenter, feature by feature: [Simple VM Manager and XenCenter](docs/xencent
   *Actions*, while the console is shown. *Type the clipboard* types it, a key for each character,
   with how far it is and *Stop*: for a Linux console, an installer, a login screen (plain letters,
   digits and symbols, as on a US keyboard; about 40 characters a second, as fast as XenServer
-  passes keys on to a VM without dropping any). On a Windows VM with XenServer VM Tools, *Paste the
+  passes keys on to a VM without dropping any). It comes out right on a US-International keyboard
+  too, whose ' " ` ~ ^ put an accent on the next letter: each is followed by a comma and Backspace. On a Windows VM with XenServer VM Tools, *Paste the
   clipboard* comes first: it hands the text to the VM Tools and presses Ctrl+V, at once and with
   accents (Western European letters). Older VM Tools, and the Windows login or lock screen, don't
   take it, and nothing comes back to say so: if nothing is pasted, *Type the clipboard* works there.
