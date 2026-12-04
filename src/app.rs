@@ -771,6 +771,9 @@ pub struct App {
     /// and what came or why not), those being read.
     perf_span: Span,
     perf_open: HashSet<String>,
+    /// The card its Network chart shows, by VM or server (by its card's key; else all its cards
+    /// together).
+    perf_card: HashMap<String, String>,
     history: HashMap<(String, Span), (Instant, Result<Records, String>)>,
     history_busy: HashSet<(String, Span)>,
     /// The charts last made from those records (made again from a new reading).
@@ -963,6 +966,7 @@ impl App {
                 _ => Span::Week,
             },
             perf_open: ["vms", "disk:0"].map(String::from).into_iter().collect(),
+            perf_card: HashMap::new(),
             history: HashMap::new(),
             history_busy: HashSet::new(),
             perf_charts: None,
@@ -3735,7 +3739,7 @@ impl App {
                                 self.host_rebooting.insert("host-b".into(), crate::pool_update::now() - 14 * 60);
                                 self.select(format!("host:{}:host-b", id));
                             }
-                            "host" | "host-details" | "change-ip" | "host-shutdown" | "host-restart" | "host-maintenance" | "host-performance" | "backup" | "restore" | "toolstack" | "renew-cert" | "host-actions" => self.select(format!("host:{}:host-a", id)),
+                            "host" | "host-details" | "change-ip" | "host-shutdown" | "host-restart" | "host-maintenance" | "host-performance" | "host-performance-card" | "host-performance-cards" | "backup" | "restore" | "toolstack" | "renew-cert" | "host-actions" => self.select(format!("host:{}:host-a", id)),
                             // (with SVM_DEMO_OFF=host-b, or SVM_DEMO_MAINTENANCE=host-b)
                             "host-off" | "host-in-maintenance" | "host-exit-maintenance" => self.select(format!("host:{}:host-b", id)),
                             "host-waking" => {
@@ -9871,7 +9875,11 @@ impl eframe::App for App {
                     out.push(Intent::Snapshots);
                     out.extend(sel.sid.map(|sid| Intent::TakeSnapshots(["vm-web", "vm-db", "vm-desk"].map(|v| (sid, v.to_string())).to_vec())));
                 }
-                "vm-performance" | "host-performance" => out.push(Intent::Tab(Tab::Performance)),
+                "vm-performance" | "host-performance" | "host-performance-cards" => out.push(Intent::Tab(Tab::Performance)),
+                "host-performance-card" => {
+                    out.push(Intent::Tab(Tab::Performance));
+                    self.perf_card.insert("host-a".into(), "pif:eth1".into());
+                }
                 "alerts" | "alerts-all" => {
                     out.push(Intent::Alerts);
                     self.alerts_view.every = self.shot_show == "alerts-all";

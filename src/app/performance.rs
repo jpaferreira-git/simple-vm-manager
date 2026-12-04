@@ -1,9 +1,10 @@
 //! A VM's or a server's Performance tab: how it's done over the last ten minutes, two hours, week
-//! or year, as its server keeps it. CPU, memory, disk and network as four charts; then everything
-//! else the server measures, item by item (each CPU, disk, card, storage…), opened with a click.
-//! Under the mouse, a chart says its figures at that time.
+//! or year, as its server keeps it. CPU, memory, disk and network as four charts (with more than
+//! one card, the network's shows all of them together or the one picked from its dropdown); then
+//! everything else the server measures, item by item (each CPU, disk, storage…), opened with a
+//! click. Under the mouse, a chart says its figures at that time.
 
-use super::overview::{figures_sized, fit, panel, row, say, section, Fig, Lead, Tail};
+use super::overview::{close_popover, figures_sized, fit, panel, popover, row, say, section, Fig, Lead, Tail};
 use super::*;
 use crate::alerts::Watched;
 use crate::history::*;
@@ -90,6 +91,12 @@ impl App {
         let mut pick = None;
         let mut fold = None;
         let open = &self.perf_open;
+        // the card the Network chart shows (if one, and it's still there), and the one picked now:
+        // Some(None) for all of them together
+        let card = self.perf_card.get(&key).cloned();
+        let mut card_pick: Option<Option<String>> = None;
+        // (a check's screenshot may show the choice of cards open)
+        let cards_open = pin && self.shot_show == "host-performance-cards";
         egui::ScrollArea::vertical().id_salt("performance").auto_shrink([false; 2]).show(ui, |ui| {
             let pad = 20.0;
             let w = ui.available_width() - 2.0 * pad;
@@ -144,7 +151,33 @@ impl App {
                                     ui.spacing_mut().item_spacing.x = gap;
                                     for c in two {
                                         let pin = if pin && c.title == "CPU" { c.lines.first().and_then(|l| index_of_peak(&l.vals)) } else { None };
-                                        chart_card(ui, &pal, cw, c, times, span, false, pal.surface, pin);
+                                        // the network's: all the cards together, or the one picked
+                                        if c.title == "Network" && charts.cards.len() > 1 {
+                                            let one = charts.cards.iter().find(|x| Some(&x.key) == card.as_ref());
+                                            let label = one.map_or("All cards", |x| x.name.as_str());
+                                            let chart = one.map_or(c, |x| &x.chart);
+                                            if let Some(b) = chart_card(ui, &pal, cw, chart, times, span, false, pal.surface, pin, Some(label)) {
+                                                let id = b.id.with("pop");
+                                                if cards_open {
+                                                    ui.memory_mut(|m| m.open_popup(id));
+                                                }
+                                                popover(ui, id, b.clicked(), &b, 340.0, |ui| {
+                                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                                    if card_choice(ui, &pal, "All cards", "together", one.is_none()) {
+                                                        card_pick = Some(None);
+                                                        close_popover(ui);
+                                                    }
+                                                    for x in &charts.cards {
+                                                        if card_choice(ui, &pal, &x.name, &x.detail, one.map_or(false, |o| o.key == x.key)) {
+                                                            card_pick = Some(Some(x.key.clone()));
+                                                            close_popover(ui);
+                                                        }
+                                                    }
+                                                });
+                                            }
+                                        } else {
+                                            chart_card(ui, &pal, cw, c, times, span, false, pal.surface, pin, None);
+                                        }
                                     }
                                 });
                             }
@@ -161,7 +194,6 @@ impl App {
                                             GroupKind::Cpus => Lead::Mark("cpu"),
                                             GroupKind::Load => Lead::Mark("activity"),
                                             GroupKind::Disk | GroupKind::Storage => Lead::Icon(IconKind::Sr),
-                                            GroupKind::Card => Lead::Icon(IconKind::Net),
                                         };
                                         let (resp, _) = row(ui, &pal, Some(lead), &g.name, &g.detail, Tail::Fold(is_open), true, last || is_open);
                                         if resp.clicked() {
@@ -191,7 +223,37 @@ impl App {
                 self.perf_open.insert(k);
             }
         }
+        match card_pick {
+            Some(Some(c)) => {
+                self.perf_card.insert(key, c);
+            }
+            Some(None) => {
+                self.perf_card.remove(&key);
+            }
+            None => {}
+        }
     }
+}
+
+/// A card in the Network chart's dropdown: a tick when it's the one shown, its name, and what it
+/// is (softer, cut short to fit; all of it under the mouse).
+fn card_choice(ui: &mut Ui, pal: &Pal, name: &str, detail: &str, on: bool) -> bool {
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let p = ui.painter();
+    if resp.hovered() {
+        p.rect_filled(r, Rounding::same(6.0), pal.hover);
+    }
+    if on {
+        paint_glyph(p, Rect::from_center_size(pos2(r.min.x + 13.0, r.center().y), vec2(14.0, 14.0)), "check", pal.accent);
+    }
+    let x = r.min.x + 28.0;
+    let font = if on { FontId::new(13.5, FontFamily::Name("bold".into())) } else { FontId::proportional(13.5) };
+    let n = p.text(pos2(x, r.center().y), Align2::LEFT_CENTER, name, font, pal.ink);
+    let (g, cut) = fit(p, detail, FontId::proportional(12.0), pal.ink_faint, r.max.x - 8.0 - n.max.x - 12.0);
+    p.galley(pos2(n.max.x + 12.0, r.center().y - g.size().y / 2.0), g, pal.ink_faint);
+    let resp = if cut { resp.on_hover_text(format!("{}  ·  {}", name, detail)) } else { resp };
+    resp.clicked()
 }
 
 /// How far back: four choices side by side, the one shown filled. The one clicked, if another.
@@ -270,7 +332,7 @@ fn minis(ui: &mut Ui, pal: &Pal, charts: &[Chart], times: &[i64], span: Span) {
             ui.add_space(pad);
             ui.spacing_mut().item_spacing.x = gap;
             for c in r {
-                chart_card(ui, pal, if c.wide { w } else { cw }, c, times, span, true, pal.window, None);
+                chart_card(ui, pal, if c.wide { w } else { cw }, c, times, span, true, pal.window, None, None);
             }
         });
     }
@@ -280,9 +342,10 @@ fn minis(ui: &mut Ui, pal: &Pal, charts: &[Chart], times: &[i64], span: Span) {
 /// A chart in its card: its title (and a key to its lines), its figures (now, or the average,
 /// with its peak and what it's out of), the lines over its scale with the times under them, a
 /// hatched stretch where there are no records yet, and under the mouse (or at `pin`) each line's
-/// figure at that point. `mini`: smaller, inside an open group.
+/// figure at that point. `mini`: smaller, inside an open group. `pick`: a dropdown after its
+/// title saying which of several it shows (its response, to open the choice from).
 #[allow(clippy::too_many_arguments)]
-fn chart_card(ui: &mut Ui, pal: &Pal, w: f32, c: &Chart, times: &[i64], span: Span, mini: bool, fill: Color32, pin: Option<usize>) {
+fn chart_card(ui: &mut Ui, pal: &Pal, w: f32, c: &Chart, times: &[i64], span: Span, mini: bool, fill: Color32, pin: Option<usize>, pick: Option<&str>) -> Option<egui::Response> {
     let plot_h = if !mini {
         170.0
     } else if c.wide {
@@ -296,7 +359,19 @@ fn chart_card(ui: &mut Ui, pal: &Pal, w: f32, c: &Chart, times: &[i64], span: Sp
     let p = ui.painter().clone();
     p.rect(r, Rounding::same(if mini { 10.0 } else { 14.0 }), fill, Stroke::new(1.0_f32, pal.border.gamma_multiply(0.7)));
     let title_y = r.min.y + if mini { 15.0 } else { 18.0 };
-    p.text(pos2(r.min.x + pad, title_y), Align2::LEFT_CENTER, c.title.to_uppercase(), FontId::proportional(11.0), pal.ink_faint);
+    let title = p.text(pos2(r.min.x + pad, title_y), Align2::LEFT_CENTER, c.title.to_uppercase(), FontId::proportional(11.0), pal.ink_faint);
+    // which one it shows, after its title: a dropdown
+    let picker = pick.map(|label| {
+        let g = p.layout_no_wrap(label.to_string(), FontId::proportional(12.5), pal.ink);
+        let b = Rect::from_min_size(pos2(title.max.x + 10.0, title_y - 12.0), vec2(g.size().x + 34.0, 24.0));
+        let resp = ui.interact(b, ui.id().with(("pick", c.title.as_str())), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        let open = ui.memory(|m| m.is_popup_open(resp.id.with("pop")));
+        p.rect(b, Rounding::same(7.0), if resp.hovered() || open { pal.hover } else { pal.input }, Stroke::new(1.0_f32, if open { pal.accent } else { pal.border_strong }));
+        p.galley(pos2(b.min.x + 10.0, b.center().y - g.size().y / 2.0), g, pal.ink);
+        let v = pos2(b.max.x - 13.0, b.center().y);
+        p.add(egui::Shape::line(vec![v + vec2(-4.0, -2.0), v + vec2(0.0, 2.0), v + vec2(4.0, -2.0)], Stroke::new(1.5_f32, pal.ink_soft)));
+        resp.on_hover_text("Show one card's traffic, or all of them together")
+    });
     let cols: Vec<Color32> = c.lines.iter().map(|l| hue(pal, l.hue)).collect();
     let crowd = c.lines.len() > 3;
     // a key to two or three lines, at the top right
@@ -446,7 +521,7 @@ fn chart_card(ui: &mut Ui, pal: &Pal, w: f32, c: &Chart, times: &[i64], span: Sp
         let f = if n > 1 { (h.x - plot.min.x) / plot.width() * (n - 1) as f32 } else { 0.0 };
         f.round().clamp(0.0, n.saturating_sub(1) as f32) as usize
     });
-    let Some(i) = near.or(pin).filter(|i| *i < n && c.lines.iter().any(|l| l.vals.get(*i).map_or(false, |v| v.is_finite()))) else { return };
+    let Some(i) = near.or(pin).filter(|i| *i < n && c.lines.iter().any(|l| l.vals.get(*i).map_or(false, |v| v.is_finite()))) else { return picker };
     let x = x_at(i);
     p.line_segment([pos2(x, plot.min.y), pos2(x, plot.max.y)], Stroke::new(1.0_f32, pal.ink.gamma_multiply(0.35)));
     for (l, col) in c.lines.iter().zip(&cols) {
@@ -485,4 +560,5 @@ fn chart_card(ui: &mut Ui, pal: &Pal, w: f32, c: &Chart, times: &[i64], span: Sp
         lp.galley(pos2(b.max.x - 11.0 - value.size().x, cy - value.size().y / 2.0), value, pal.ink);
         y += 20.0;
     }
+    picker
 }

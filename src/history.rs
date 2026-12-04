@@ -1,8 +1,8 @@
 //! A VM's or a server's records over more than the Overview's last ten minutes, as its server keeps
 //! them: a point every 5 seconds for ten minutes, every minute for two hours, every hour for a
 //! week and every day for a year (its RRD's archives, read through rrd_updates). And the charts
-//! the Performance tab makes of them: CPU, memory, disk and network, then everything else the
-//! server measures, item by item.
+//! the Performance tab makes of them: CPU, memory, disk and network (all the cards together, or
+//! one of them), then everything else the server measures, item by item.
 
 use crate::model::{civil_from_days, fmt_bytes, HostInfo, PoolData, PowerState, VmDisk, VmInfo};
 use std::collections::BTreeMap;
@@ -189,12 +189,11 @@ pub enum GroupKind {
     Cpus,
     Load,
     Disk,
-    Card,
     Storage,
 }
 
-/// One of the things measured besides the four totals (a disk, a card, each CPU…): its row, and
-/// its charts under it once it's opened.
+/// One of the things measured besides the four totals (a disk, each CPU, a storage…): its row,
+/// and its charts under it once it's opened.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Group {
     /// Remembered open or closed by it, for every VM or server alike ("cpus", "disk:0"…).
@@ -205,10 +204,23 @@ pub struct Group {
     pub charts: Vec<Chart>,
 }
 
-/// Everything the Performance tab shows: the four totals, then the rest by group.
+/// A network card's own traffic, which the Network chart can show in place of all the cards'.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Card {
+    /// Remembered as the one shown by it ("card:0", "pif:eth1").
+    pub key: String,
+    pub name: String,
+    pub detail: String,
+    /// Titled as the Network chart it stands in for.
+    pub chart: Chart,
+}
+
+/// Everything the Performance tab shows: the four totals (the last of them, Network, all the
+/// cards together), the cards one by one, then the rest by group.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Charts {
     pub main: Vec<Chart>,
+    pub cards: Vec<Card>,
     pub groups: Vec<Group>,
 }
 
@@ -411,6 +423,7 @@ pub fn vm_charts(r: &Records, v: &VmInfo) -> Charts {
     }
     let mut found: Vec<&str> = cards.keys().copied().collect();
     found.sort_by_key(|d| (d.parse::<u32>().unwrap_or(u32::MAX), d.to_string()));
+    let mut each = vec![];
     for dev in found {
         let k = &cards[dev];
         if !k.contains_key("rx") && !k.contains_key("tx") {
@@ -419,10 +432,10 @@ pub fn vm_charts(r: &Records, v: &VmInfo) -> Charts {
         let get = |w: &str| k.get(w).map_or(none.clone(), |v| (*v).clone());
         let nic = v.nics.iter().find(|x| x.device == dev);
         let detail = nic.map_or(String::new(), |x| [x.network.clone(), x.ip.clone()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · "));
-        let chart = Chart { wide: true, ..Chart::new("Traffic", Unit::Rate, two("in", "out", get("rx"), get("tx"))) };
-        groups.push(Group { key: format!("card:{}", dev), kind: GroupKind::Card, name: format!("Card {}", dev), detail, charts: vec![chart] });
+        let chart = Chart::new("Network", Unit::Rate, two("in", "out", get("rx"), get("tx")));
+        each.push(Card { key: format!("card:{}", dev), name: format!("Card {}", dev), detail, chart });
     }
-    Charts { main, groups }
+    Charts { main, cards: each, groups }
 }
 
 /// A server's charts from its records (asked with its VMs'): its pool's details name its VMs,
@@ -516,6 +529,7 @@ pub fn host_charts(r: &Records, h: &HostInfo, d: &PoolData) -> Charts {
         let chart = Chart { wide: true, ..Chart::new("Load average", Unit::Plain, vec![Line { name: "load".into(), hue: Hue::Purple, vals: l }]) };
         groups.push(Group { key: "load".into(), kind: GroupKind::Load, name: "Server load".into(), detail: "Work waiting for its CPUs".into(), charts: vec![chart] });
     }
+    let mut each = vec![];
     for (dev, k) in &pifs {
         let nic = h.nics.iter().find(|x| x.device == *dev);
         let detail = nic.map_or(String::new(), |x| {
@@ -527,8 +541,8 @@ pub fn host_charts(r: &Records, h: &HostInfo, d: &PoolData) -> Charts {
             [if x.management { "Management".to_string() } else { String::new() }, x.network.clone(), speed].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ")
         });
         let get = |w: &str| k.get(w).map_or(none.clone(), |v| (*v).clone());
-        let chart = Chart { wide: true, ..Chart::new("Traffic", Unit::Rate, two("in", "out", get("rx"), get("tx"))) };
-        groups.push(Group { key: format!("pif:{}", dev), kind: GroupKind::Card, name: dev.to_string(), detail, charts: vec![chart] });
+        let chart = Chart::new("Network", Unit::Rate, two("in", "out", get("rx"), get("tx")));
+        each.push(Card { key: format!("pif:{}", dev), name: dev.to_string(), detail, chart });
     }
     let mut stores: Vec<(String, String, String, &BTreeMap<&str, &Vec<f64>>)> = srs
         .iter()
@@ -546,7 +560,7 @@ pub fn host_charts(r: &Records, h: &HostInfo, d: &PoolData) -> Charts {
             groups.push(Group { key: format!("sr:{}", sr8), kind: GroupKind::Storage, name, detail, charts });
         }
     }
-    Charts { main, groups }
+    Charts { main, cards: each, groups }
 }
 
 /// A figure as people read it, in its unit.
@@ -901,7 +915,11 @@ mod tests {
         assert_eq!(c.main[2].lines[0].vals, vec![100.0, 200.0], "read, not the throughput in MiB/s");
         assert_eq!(c.main[3].lines[1].vals, vec![3.0, 4.0]);
         let groups: Vec<(&str, &str)> = c.groups.iter().map(|g| (g.name.as_str(), g.detail.as_str())).collect();
-        assert_eq!(groups, [("Each CPU", "2 CPUs"), ("Disk 0", "40 GB · NFS"), ("Card 0", "LAN · 10.0.0.5")]);
+        assert_eq!(groups, [("Each CPU", "2 CPUs"), ("Disk 0", "40 GB · NFS")], "its cards aren't a group: the Network chart picks them");
+        let cards: Vec<(&str, &str, &str)> = c.cards.iter().map(|x| (x.key.as_str(), x.name.as_str(), x.detail.as_str())).collect();
+        assert_eq!(cards, [("card:0", "Card 0", "LAN · 10.0.0.5")]);
+        assert_eq!(c.cards[0].chart.title, "Network");
+        assert_eq!(c.cards[0].chart.lines[0].vals, vec![1.0, 2.0]);
         let disk: Vec<&str> = c.groups[1].charts.iter().map(|c| c.title.as_str()).collect();
         assert_eq!(disk, ["Read and write", "Requests", "Wait for the disk"]);
         assert_eq!(c.groups[1].key, "disk:0");
@@ -947,11 +965,14 @@ mod tests {
         assert_eq!(c.main[2].lines[0].vals, vec![1000.0, 2000.0], "read from its storage");
         assert_eq!(c.main[3].lines[0].vals, vec![10.0, 20.0], "its cards, not the loopback");
         let groups: Vec<(&str, &str)> = c.groups.iter().map(|g| (g.name.as_str(), g.detail.as_str())).collect();
-        assert_eq!(groups, [("CPU of each VM", "Mail, Web"), ("Each CPU", "2 CPUs"), ("Server load", "Work waiting for its CPUs"), ("eth0", "Management · LAN · 1 Gb/s"), ("Local storage", "25 GB of 100 GB")]);
+        assert_eq!(groups, [("CPU of each VM", "Mail, Web"), ("Each CPU", "2 CPUs"), ("Server load", "Work waiting for its CPUs"), ("Local storage", "25 GB of 100 GB")]);
+        let cards: Vec<(&str, &str, &str)> = c.cards.iter().map(|x| (x.key.as_str(), x.name.as_str(), x.detail.as_str())).collect();
+        assert_eq!(cards, [("pif:eth0", "eth0", "Management · LAN · 1 Gb/s")], "not the loopback");
+        assert_eq!(c.cards[0].chart.lines[1].vals, vec![30.0, 40.0]);
         let vms = &c.groups[0].charts[0].lines;
         assert_eq!(vms[0].name, "Mail", "the busiest first");
         assert!((vms[0].vals[1] - 0.5).abs() < 1e-9);
-        let wait = &c.groups[4].charts.iter().find(|c| c.unit == Unit::Micros).unwrap().lines[0].vals;
+        let wait = &c.groups[3].charts.iter().find(|c| c.unit == Unit::Micros).unwrap().lines[0].vals;
         assert_eq!(wait, &vec![200.0, 400.0], "read and write waits averaged");
     }
 
@@ -989,7 +1010,8 @@ mod tests {
             let r = demo_vm_records(&v, span, now, &|_| 0);
             assert!(r.times.len() >= 118 && r.times.len() <= 366, "{:?}: {}", span, r.times.len());
             let c = vm_charts(&r, &v);
-            assert_eq!(c.groups.len(), 3, "{:?}", span);
+            assert_eq!(c.groups.len(), 2, "{:?}", span);
+            assert_eq!(c.cards.len(), 1, "{:?}", span);
             assert!(peak(&c.main[0].lines[0].vals).unwrap() <= 1.0);
         }
         let year = vm_charts(&demo_vm_records(&v, Span::Year, now, &|_| 0), &v);
