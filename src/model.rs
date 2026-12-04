@@ -194,6 +194,13 @@ pub enum VmChange {
 }
 
 impl VmChange {
+    /// A setting, changed in a moment and seen on the VM's own page (its name, description, CPUs
+    /// and memory, DVD, network cards, USB): not a disk made, grown or taken away, which can
+    /// take a while.
+    pub fn is_setting(&self) -> bool {
+        !matches!(self, VmChange::AddDisk { .. } | VmChange::GrowDisk { .. } | VmChange::RemoveDisk { .. })
+    }
+
     /// What's being done, for the logs: "Renaming 'Web' to 'Web 2'".
     pub fn text(&self, vm: &str) -> String {
         match self {

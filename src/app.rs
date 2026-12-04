@@ -347,7 +347,8 @@ struct LogEntry {
     /// Listed under Activities: something that ran a while, or a server going or coming back.
     activity: bool,
     /// Listed under Activities, but it doesn't open it by itself (see `activities_for`): a VM's
-    /// plain Shut Down or Reboot, everyday and over in moments.
+    /// plain Shut Down or Reboot, everyday and over in moments; a change to a VM's settings (its
+    /// name, its description...), seen on its own page.
     quiet: bool,
     /// For a job the app takes through several steps: what closing the app now would leave
     /// half done (the step under way finishes on the server, the rest doesn't happen).
@@ -365,6 +366,34 @@ struct AutoShut {
 
 /// How long Activities, opened by itself, stays once what it was opened for has ended.
 const AUTO_SHUT: Duration = Duration::from_secs(4);
+
+/// How long something the user started runs before Activities opens by itself for it: what's
+/// over sooner (saving a setting, mostly) wasn't waited for.
+const WAITED: Duration = Duration::from_secs(1);
+
+/// What Activities, waiting to open by itself for what the user started, does now.
+#[derive(Debug, PartialEq)]
+enum Due {
+    Open,
+    /// Not yet: in this long (or once the dialog in the way is closed).
+    Wait(Option<Duration>),
+    /// Never: it was all over in a moment.
+    Drop,
+}
+
+/// `ran`: how long the one of the user's lines that's been under way longest has run (none: all
+/// have ended); `failed`: one of them failed; `dialog`: a dialog is in the way. One that's
+/// still going after `WAITED` opens it; all over in a moment, it doesn't, unless one failed and
+/// no message says so (the failure's dialog, which is then in the way, does).
+fn activities_wait(ran: Option<Duration>, failed: bool, dialog: bool) -> Due {
+    match ran {
+        None if failed && !dialog => Due::Open,
+        None => Due::Drop,
+        Some(_) if dialog => Due::Wait(None),
+        Some(t) if t < WAITED => Due::Wait(Some(WAITED - t)),
+        Some(_) => Due::Open,
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Kind {
@@ -764,7 +793,8 @@ pub struct App {
     /// Jobs under way that log only when they end, by key: their "In progress" line.
     jobs: HashMap<String, usize>,
     /// Something the user started is listed under Activities from this line of the log on:
-    /// Activities opens by itself to show it under way, once no dialog is in the way.
+    /// Activities opens by itself to show it under way, once it's run a moment (`WAITED`) and no
+    /// dialog is in the way.
     show_activities: Option<usize>,
     /// What was being made when contact was lost, kept in a file till it's sorted out.
     unfinished: Vec<Unfinished>,
@@ -2258,6 +2288,9 @@ impl App {
         let text = change.text(&v.name);
         let (conn, tx, ctx, server, vm_name) = (s.conn.clone(), self.tx.clone(), ctx.clone(), s.name(), v.name.clone());
         let log = self.add_log(sid, &server, Some(&vm), &vm_name, &text, "In progress");
+        // (a setting is seen being saved on the VM's page: Activities isn't opened for it; a
+        // failure says so in a message)
+        self.log[log].quiet = change.is_setting();
         let prog = self.progress(log);
         self.vm_saving.insert(vm.clone(), text.clone());
         std::thread::spawn(move || {
@@ -2646,16 +2679,32 @@ impl App {
     }
 
     /// Whether Activities opens by itself now (from which line of the log on it's for):
-    /// something the user started (or that came of it) is under way, and no dialog's in the way.
-    /// A dialog that shows the job itself (New VM, a pool's Updates) says it goes on under
-    /// Activities once it's closed: then it opens.
-    fn activities_due(&mut self) -> Option<usize> {
+    /// something the user started (or that came of it) has been under way a while (`WAITED`:
+    /// what's over in a moment wasn't waited for), and no dialog's in the way. A dialog that
+    /// shows the job itself (New VM, a pool's Updates) says it goes on under Activities once
+    /// it's closed: then it opens.
+    fn activities_due(&mut self, ctx: &egui::Context) -> Option<usize> {
         let from = self.show_activities?;
-        if !matches!(self.dialog, Dialog::None) || self.conv.dialog.is_some() {
-            return None;
+        let mine = || self.log.iter().skip(from).filter(|e| e.activity && !e.quiet);
+        let ran = mine().filter(|e| e.status == "In progress").map(|e| e.started.elapsed()).max();
+        let failed = mine().any(|e| e.status == "Failed");
+        let dialog = !matches!(self.dialog, Dialog::None) || self.conv.dialog.is_some();
+        match activities_wait(ran, failed, dialog) {
+            Due::Wait(later) => {
+                if let Some(t) = later {
+                    ctx.request_repaint_after(t);
+                }
+                None
+            }
+            Due::Drop => {
+                self.show_activities = None;
+                None
+            }
+            Due::Open => {
+                self.show_activities = None;
+                Some(from)
+            }
         }
-        self.show_activities = None;
-        self.log.iter().skip(from).any(|e| e.activity && !e.quiet && e.status == "In progress").then_some(from)
     }
 
     /// The computer woke up: every server is looked at again right away (its connection may have
@@ -9954,7 +10003,7 @@ impl eframe::App for App {
         // what's logged from here on in this frame comes of what the user does (a click, a key,
         // a dialog's button), not of the app's own work (that's above): see `activities_for`
         let user_from = self.log.len();
-        let open_activities = self.activities_due();
+        let open_activities = self.activities_due(ctx);
         let tree = self.build_tree();
         if let Some((key, tab)) = self.pending_select.clone() {
             if tree.find(&key).is_some() {
@@ -12005,6 +12054,29 @@ fn setup_fonts(ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activities_opens_only_for_what_is_waited_for() {
+        let ms = Duration::from_millis;
+        // under way: not at once, but once it's run a moment
+        assert_eq!(activities_wait(Some(ms(0)), false, false), Due::Wait(Some(WAITED)));
+        assert_eq!(activities_wait(Some(ms(400)), false, false), Due::Wait(Some(WAITED - ms(400))));
+        assert_eq!(activities_wait(Some(WAITED), false, false), Due::Open);
+        assert_eq!(activities_wait(Some(ms(5000)), true, false), Due::Open);
+        // a dialog in the way: once it's closed
+        assert_eq!(activities_wait(Some(ms(5000)), false, true), Due::Wait(None));
+        // over in a moment: never; a failure is shown, unless its message says it
+        assert_eq!(activities_wait(None, false, false), Due::Drop);
+        assert_eq!(activities_wait(None, true, false), Due::Open);
+        assert_eq!(activities_wait(None, true, true), Due::Drop);
+        assert_eq!(activities_wait(None, false, true), Due::Drop);
+        // a VM's settings never open it; its disks can take a while
+        assert!(VmChange::Description("Web".into()).is_setting());
+        assert!(VmChange::Name("Web 2".into()).is_setting());
+        assert!(VmChange::Resources { vcpus: 2, cores_per_socket: 1, memory: 1 << 30 }.is_setting());
+        assert!(!VmChange::AddDisk { name: "Data".into(), size: 1 << 30, sr: "sr".into() }.is_setting());
+        assert!(!VmChange::GrowDisk { vdi: "vdi".into(), size: 1 << 30 }.is_setting());
+    }
 
     #[test]
     fn sleep_is_noticed_from_the_clocks() {
