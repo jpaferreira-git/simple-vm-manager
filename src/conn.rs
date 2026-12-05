@@ -64,6 +64,8 @@ pub type ReconnectLive = Arc<Mutex<Live>>;
 #[derive(Debug, Default, Clone)]
 pub struct Live {
     pub stage: Stage,
+    /// Since when it's at that stage.
+    pub stage_since: Option<Instant>,
     /// Each server it's mounted on, in the order they let go of it (the coordinator last).
     pub servers: Vec<LiveServer>,
     /// Asked by the dialog: stop; the servers it was taken off get it back.
@@ -115,7 +117,13 @@ pub enum Step {
 
 impl Live {
     pub fn new() -> ReconnectLive {
-        Arc::new(Mutex::new(Live::default()))
+        Arc::new(Mutex::new(Live { stage_since: Some(Instant::now()), ..Default::default() }))
+    }
+
+    /// On to `stage`, from now.
+    pub fn go(&mut self, stage: Stage) {
+        self.stage = stage;
+        self.stage_since = Some(Instant::now());
     }
 
     pub fn server(&self, host: &str) -> Option<&LiveServer> {
@@ -1682,14 +1690,16 @@ impl RealConnection {
         let live = |h: &str| hosts.get(h).and_then(|r| metrics.get(&s(r, "metrics"))).map_or(true, |m| m.get("live").map_or(true, |x| x.as_bool().unwrap_or(true)));
         let name = |h: &str| hosts.get(h).map(|r| s(r, "name_label")).unwrap_or_else(|| h.to_string());
         // what the pool is still doing to it (a rescan waiting for the share) holds it: asked to
-        // stop, and given a few seconds to
+        // stop, and given time to (one waiting for the share takes a minute or so to end); the
+        // pool would make the unmounts wait for it anyway
+        lv.lock().unwrap().go(Stage::Stopping);
         let busy = || self.call_raw("SR.get_current_operations", vec![json!(sr)], t).ok().and_then(|o| o.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>())).unwrap_or_default();
         let tasks = busy();
         if !tasks.is_empty() {
             for task in &tasks {
                 let _ = self.call("task.cancel", vec![json!(task)], t);
             }
-            let end = Instant::now() + Duration::from_secs(if cfg!(test) { 2 } else { 15 });
+            let end = Instant::now() + Duration::from_secs(if cfg!(test) { 2 } else { 90 });
             while Instant::now() < end && !busy().is_empty() {
                 std::thread::sleep(Duration::from_secs(1));
             }
@@ -1715,7 +1725,7 @@ impl RealConnection {
         {
             let mut l = lv.lock().unwrap();
             l.servers = order.iter().map(|p| LiveServer { host: p.1.clone(), name: name(&p.1), coordinator: p.1 == coordinator, step: Step::Mounted, since: Instant::now(), freed: None, retries: 0 }).collect();
-            l.stage = Stage::Unmounting;
+            l.go(Stage::Unmounting);
         }
         let mut out = Reconnected::default();
         for (p, h, _) in order {
@@ -1730,10 +1740,10 @@ impl RealConnection {
             }
         }
         if let (None, Some(a)) = (&out.held, address) {
-            lv.lock().unwrap().stage = Stage::Readdressing;
+            lv.lock().unwrap().go(Stage::Readdressing);
             out.address = self.readdress(sr, a).err();
         }
-        lv.lock().unwrap().stage = Stage::Mounting;
+        lv.lock().unwrap().go(Stage::Mounting);
         out.mounts = self.mount_again(sr, Some(lv))?;
         Ok(out)
     }
@@ -2994,7 +3004,7 @@ impl Connection for RealConnection {
 
     fn reconnect_sr(&self, sr: &str, address: Option<&str>, lv: &ReconnectLive) -> Result<Reconnected, ApiError> {
         let r = self.reconnect(sr, address, lv);
-        lv.lock().unwrap().stage = Stage::Ended;
+        lv.lock().unwrap().go(Stage::Ended);
         r
     }
 
@@ -4967,7 +4977,7 @@ impl DemoConnection {
         {
             let mut l = lv.lock().unwrap();
             l.servers = order.iter().map(|(h, master, _)| LiveServer { host: h.clone(), name: names[h].clone(), coordinator: *master, step: Step::Mounted, since: Instant::now(), freed: None, retries: 0 }).collect();
-            l.stage = Stage::Unmounting;
+            l.go(Stage::Unmounting);
         }
         let mut out = Reconnected::default();
         let mut off: Vec<String> = vec![];
@@ -5004,7 +5014,7 @@ impl DemoConnection {
         }
         if out.held.is_none() {
             if let Some(a) = address {
-                lv.lock().unwrap().stage = Stage::Readdressing;
+                lv.lock().unwrap().go(Stage::Readdressing);
                 said("PBD.create", &[json!({ "SR": sr_ref, "device_config": { "server": a } })]);
                 std::thread::sleep(Duration::from_millis(600));
                 if let Some(x) = self.data.lock().unwrap().srs.iter_mut().find(|x| x.rref == sr_ref) {
@@ -5015,7 +5025,7 @@ impl DemoConnection {
                 x.ops.clear();
             }
         }
-        lv.lock().unwrap().stage = Stage::Mounting;
+        lv.lock().unwrap().go(Stage::Mounting);
         let mut again: Vec<&String> = off.iter().collect();
         again.sort_by_key(|h| !order.iter().any(|o| &o.0 == *h && o.1));
         for h in again {
@@ -6231,7 +6241,7 @@ impl Connection for DemoConnection {
     /// its command is run on that server's console (the demo's pretend one), or Stop.
     fn reconnect_sr(&self, sr_ref: &str, address: Option<&str>, lv: &ReconnectLive) -> Result<Reconnected, ApiError> {
         let r = self.demo_reconnect(sr_ref, address, lv);
-        lv.lock().unwrap().stage = Stage::Ended;
+        lv.lock().unwrap().go(Stage::Ended);
         r
     }
     fn reattach_sr(&self, sr_ref: &str, lib: &IsoLibrary) -> Result<(), ApiError> {

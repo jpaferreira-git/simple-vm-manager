@@ -210,23 +210,30 @@ impl ReconnectDialog {
         let (title, text) = match &self.ended {
             Some(e) => (e.title.clone(), e.text.clone()),
             None => {
+                // (how long, on the stages with no server's row going)
+                let took = l.stage_since.map(|t| t.elapsed().as_secs()).map(|s| format!("  {}:{:02}", s / 60, s % 60)).unwrap_or_default();
                 let text = match l.stage {
-                    Stage::Stopping => "Stopping what the pool is still doing to it.".to_string(),
+                    Stage::Stopping => format!("Stopping what the pool is still doing to it…{}", took),
                     Stage::Unmounting if l.stop => "Stopping: the servers it was taken off get it back.".to_string(),
                     Stage::Unmounting => "Each server unmounts it, one at a time.".to_string(),
-                    Stage::Readdressing => format!("Giving it the new address, {}.", self.asked.as_deref().unwrap_or("")),
+                    Stage::Readdressing => format!("Giving it the new address, {}…{}", self.asked.as_deref().unwrap_or(""), took),
                     Stage::Mounting => "Mounting it again on each server, the coordinator first.".to_string(),
                     Stage::Ended => "Finishing…".to_string(),
                 };
                 (format!("Reconnecting '{}'…", self.name), text)
             }
         };
-        ui.label(egui::RichText::new(title).size(15.0).strong());
+        let over = ended.is_some() || l.stage == Stage::Ended;
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(title).size(15.0).strong());
+            if !over {
+                ui.add(egui::Spinner::new().size(15.0).color(pal.ink_soft));
+            }
+        });
         if !text.is_empty() {
             soft(ui, pal, &text);
         }
         ui.add_space(4.0);
-        let over = ended.is_some() || l.stage == Stage::Ended;
         for x in &l.servers {
             server_row(ui, pal, x, freeing.map_or(false, |f| f.host == x.host), over, l.stage);
         }
