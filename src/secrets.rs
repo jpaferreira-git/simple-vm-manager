@@ -45,6 +45,24 @@ pub fn forget(host: &str, user: &str) {
     }
 }
 
+/// The Citrix Cloud account's secret (citrix.rs), by its client ID. Kept like a server's
+/// password, under "<client ID>@citrix-cloud".
+const CITRIX: &str = "citrix-cloud";
+
+pub fn load_citrix(client_id: &str) -> Option<String> {
+    entry(CITRIX, client_id.trim()).ok()?.get_password().ok()
+}
+
+pub fn save_citrix(client_id: &str, secret: &str) -> Result<(), String> {
+    save(CITRIX, client_id.trim(), secret)
+}
+
+pub fn forget_citrix(client_id: &str) {
+    if let Ok(e) = entry(CITRIX, client_id.trim()) {
+        let _ = e.delete_credential();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     /// Writes, reads and forgets a throwaway entry in this system's real keychain:
@@ -58,6 +76,19 @@ mod tests {
         assert_eq!(super::load(host, user).as_deref(), Some("s3cret pässwörd"));
         super::forget(host, user);
         assert_eq!(super::load(host, user), None);
+    }
+
+    /// A Citrix Cloud secret is kept, read and forgotten by its client ID, apart from servers'
+    /// passwords: cargo test -- --ignored citrix_round_trip
+    #[test]
+    #[ignore]
+    fn citrix_round_trip() {
+        let id = "00000000-test-citrix-client";
+        super::save_citrix(id, "s3cret/with+symbols=").unwrap();
+        assert_eq!(super::load_citrix(&format!(" {} ", id)).as_deref(), Some("s3cret/with+symbols="));
+        assert_eq!(super::load("citrix-cloud", id).as_deref(), Some("s3cret/with+symbols="));
+        super::forget_citrix(id);
+        assert_eq!(super::load_citrix(id), None);
     }
 
     /// A password kept under XenCraft (the app's name for a while) is found, and moved back:
