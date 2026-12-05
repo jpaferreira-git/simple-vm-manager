@@ -764,7 +764,15 @@ pub struct SrInfo {
     /// The "fuller than" limit set on it (its other_config's perfmon): the fraction, and for how
     /// long (seconds).
     pub fill_limit: Option<(f64, i64)>,
+    /// What the pool is doing to it right now (its current operations): each one's kind ("scan",
+    /// "plug"…) and when it began, by this computer's clock.
+    pub ops: Vec<(String, i64)>,
 }
+
+/// A rescan, a mount or an unmount takes seconds while the share answers: one still going after
+/// this long (seconds) is waiting for a share that doesn't, as after its address changed (the
+/// servers keep the one they looked up when they mounted it).
+pub const STUCK_SECS: i64 = 120;
 
 /// Storage that should be mounted somewhere it isn't.
 #[derive(Clone, Debug, PartialEq)]
@@ -1410,6 +1418,83 @@ impl SrInfo {
     pub fn is_thin(&self) -> bool {
         matches!(self.kind.as_str(), "ext" | "xfs" | "nfs" | "smb" | "cifs" | "file" | "zfs" | "gfs2")
     }
+
+    /// Reconnect can be done to it: storage the servers reach over the network or a SAN (shared
+    /// storage, ISO libraries), not a server's own.
+    pub fn can_reconnect(&self) -> bool {
+        !self.is_local()
+    }
+
+    /// The name or IP address of the server it's on, where Reconnect can change it: an NFS
+    /// storage's or NFS ISO library's ("nas" of "nas:/mnt/vms"). Empty for other kinds: a
+    /// Windows share's password goes with its connection, and iSCSI can name several servers.
+    pub fn address(&self) -> String {
+        let nfs = self.kind == "nfs" || (self.kind == "iso" && self.location.contains(":/") && !self.location.starts_with("//"));
+        if nfs && self.can_reconnect() {
+            location_host(&self.location).to_string()
+        } else {
+            String::new()
+        }
+    }
+
+    /// The pool's work on it that has been waiting on the share for over STUCK_SECS, if any: what
+    /// it is, in words ("a rescan"), and when it began (this computer's clock). Only work that
+    /// takes seconds when the share answers counts (not copying a disk to it).
+    pub fn stuck(&self, now: i64) -> Option<(&'static str, i64)> {
+        if !self.can_reconnect() {
+            return None;
+        }
+        let words = |op: &str| match op {
+            "scan" => Some("a rescan"),
+            "plug" => Some("mounting it"),
+            "unplug" => Some("unmounting it"),
+            "update" => Some("a look at how full it is"),
+            _ => None,
+        };
+        self.ops.iter().filter(|o| now - o.1 >= STUCK_SECS).filter_map(|(op, began)| Some((words(op)?, *began))).min_by_key(|o| o.1)
+    }
+}
+
+/// The server's part of a share's location: "nas" of "nas:/mnt/vms", "//nas/isos" or "nas"
+/// ("[fd00::5]" of "[fd00::5]:/vms").
+pub fn location_host(location: &str) -> &str {
+    let l = location.trim();
+    if let Some(rest) = l.strip_prefix("//").or_else(|| l.strip_prefix("\\\\")) {
+        return rest.split(['/', '\\']).next().unwrap_or("");
+    }
+    match l.find(":/") {
+        Some(i) => &l[..i],
+        None => l,
+    }
+}
+
+/// A share's location (or an NFS server) with its server's part made `host`: "nas:/vms" with
+/// "10.0.0.5" is "10.0.0.5:/vms", "//nas/isos" is "//10.0.0.5/isos".
+pub fn with_host(value: &str, host: &str) -> String {
+    let v = value.trim();
+    let host = host.trim();
+    if let Some(rest) = v.strip_prefix("//") {
+        return format!("//{}{}", host, rest.find('/').map_or("", |i| &rest[i..]));
+    }
+    match v.find(":/") {
+        Some(i) => format!("{}{}", host, &v[i..]),
+        None => host.to_string(),
+    }
+}
+
+/// What's wrong with a new address typed for a storage's server, if anything.
+pub fn address_problem(typed: &str, was: &str) -> Option<&'static str> {
+    let t = typed.trim();
+    if t.is_empty() {
+        return Some("Type the server's name or IP address.");
+    }
+    if !t.chars().all(|c| c.is_ascii_alphanumeric() || ".-_:[]".contains(c)) {
+        return Some("Only the server's name or IP address goes here (no folder, no spaces).");
+    }
+    if t.eq_ignore_ascii_case(was.trim()) {
+        return Some("That's the address it has now.");
+    }
+    None
 }
 
 impl PoolData {
@@ -1489,6 +1574,16 @@ impl PoolData {
             return None;
         }
         Some(SrTrouble { missing: missing.iter().map(|h| h.rref.clone()).collect(), nowhere, detached: false })
+    }
+
+    /// What's wrong with a storage, in a word or two for lists: not mounted (everywhere), or not
+    /// answering (see `SrInfo::stuck`).
+    pub fn sr_trouble_words(&self, x: &SrInfo, now: i64) -> Option<&'static str> {
+        match self.sr_trouble(x) {
+            Some(t) if t.nowhere => Some("Not mounted"),
+            Some(_) => Some("Not mounted everywhere"),
+            None => x.stuck(now).map(|_| "Not answering"),
+        }
     }
     /// The pool's license in words (its edition, till when or how soon it runs out) and how it
     /// stands: running out within 30 days, a trial, or not the same on every server is worth a
@@ -2590,6 +2685,47 @@ mod iso_tests {
         // a server's own storage never: DVD drives, USB, local disks
         assert_eq!(d.sr_trouble(&SrInfo { kind: "udev".into(), ..Default::default() }), None);
         assert_eq!(d.sr_trouble(&SrInfo { kind: "lvm".into(), links: vec![("a".into(), false)], ..Default::default() }), None);
+    }
+
+    #[test]
+    fn storage_not_answering() {
+        let now = 1_000_000;
+        let nfs = |ops: &[(&str, i64)]| SrInfo { kind: "nfs".into(), shared: true, location: "nas.lan:/mnt/vms".into(), ops: ops.iter().map(|(o, t)| (o.to_string(), *t)).collect(), ..Default::default() };
+        // a rescan going for a minute is fine; for over two minutes, it's waiting on the share
+        assert_eq!(nfs(&[("scan", now - 60)]).stuck(now), None);
+        assert_eq!(nfs(&[("scan", now - 600)]).stuck(now), Some(("a rescan", now - 600)));
+        // the one waiting longest is said
+        assert_eq!(nfs(&[("plug", now - 200), ("scan", now - 900)]).stuck(now), Some(("a rescan", now - 900)));
+        // copying a disk to it takes as long as it takes
+        assert_eq!(nfs(&[("vdi_copy", now - 3600), ("vdi_mirror", now - 3600)]).stuck(now), None);
+        // a server's own storage isn't for Reconnect
+        assert_eq!(SrInfo { kind: "lvm".into(), ops: vec![("scan".into(), now - 900)], ..Default::default() }.stuck(now), None);
+        let d = PoolData { hosts: vec![HostInfo { rref: "a".into(), is_master: true, live: true, ..Default::default() }], ..Default::default() };
+        let mut x = nfs(&[("scan", now - 900)]);
+        x.links = vec![("a".into(), true)];
+        assert_eq!(d.sr_trouble_words(&x, now), Some("Not answering"));
+        x.links = vec![("a".into(), false)];
+        assert_eq!(d.sr_trouble_words(&x, now), Some("Not mounted"));
+    }
+
+    #[test]
+    fn storage_addresses() {
+        assert_eq!(location_host("nas.lan:/mnt/vms"), "nas.lan");
+        assert_eq!(location_host("//nas/isos"), "nas");
+        assert_eq!(location_host("10.0.0.5"), "10.0.0.5");
+        assert_eq!(location_host("[fd00::5]:/vms"), "[fd00::5]");
+        assert_eq!(with_host("nas.lan:/mnt/vms", "10.0.0.9"), "10.0.0.9:/mnt/vms");
+        assert_eq!(with_host("//nas/isos/linux", "files"), "//files/isos/linux");
+        assert_eq!(with_host("nas.lan", "10.0.0.9"), "10.0.0.9");
+        let x = SrInfo { kind: "nfs".into(), shared: true, location: "nas.lan:/mnt/vms".into(), ..Default::default() };
+        assert_eq!(x.address(), "nas.lan");
+        assert_eq!(SrInfo { kind: "lvmoiscsi".into(), shared: true, location: "10.0.0.7".into(), ..Default::default() }.address(), "");
+        assert_eq!(SrInfo { kind: "iso".into(), shared: true, location: "files:/isos".into(), ..Default::default() }.address(), "files");
+        assert_eq!(SrInfo { kind: "iso".into(), shared: true, location: "//files/isos".into(), ..Default::default() }.address(), "");
+        assert_eq!(address_problem(" 10.0.0.9 ", "nas.lan"), None);
+        assert!(address_problem("", "nas.lan").is_some());
+        assert!(address_problem("nas.lan:/other", "nas.lan").is_some());
+        assert!(address_problem("NAS.lan", "nas.lan").is_some());
     }
 
     #[test]

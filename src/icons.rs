@@ -41,6 +41,8 @@ pub enum SrHealth {
     Partly,
     /// Mounted on no server: a red "!".
     Nowhere,
+    /// Mounted, but the pool's work on it has waited for the share for minutes: a red "!".
+    Stuck,
 }
 
 /// A turning ring's colour: green while a VM starts, red while it shuts down…
@@ -194,9 +196,9 @@ pub fn paint_icon(p: &Painter, rect: Rect, kind: IconKind, pal: &Pal, bg: Color3
             match health {
                 SrHealth::Up => dot(p, o, pal.green, bg),
                 SrHealth::Off => dot(p, o, pal.red, bg),
-                SrHealth::Partly | SrHealth::Nowhere => {
+                SrHealth::Partly | SrHealth::Nowhere | SrHealth::Stuck => {
                     let c = o + vec2(12.5, 12.5);
-                    p.circle(c, 3.9, if health == SrHealth::Nowhere { pal.red } else { pal.orange }, Stroke::new(1.4_f32, bg));
+                    p.circle(c, 3.9, if health == SrHealth::Partly { pal.orange } else { pal.red }, Stroke::new(1.4_f32, bg));
                     p.line_segment([c + vec2(0.0, -2.2), c + vec2(0.0, 0.6)], Stroke::new(1.3_f32, Color32::WHITE));
                     p.circle_filled(c + vec2(0.0, 2.0), 0.75, Color32::WHITE);
                 }
