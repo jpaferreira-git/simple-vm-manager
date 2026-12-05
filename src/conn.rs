@@ -28,6 +28,23 @@ pub const DEMO_ACTION_MS: u64 = 1500; // estimated
 /// plugged into the server it's for. The storage's name is the first detail.
 pub const NOT_ANSWERING: &str = "SR_NOT_ANSWERING";
 pub const NOT_PLUGGED: &str = "SR_NOT_PLUGGED";
+/// Reconnect: a server didn't let go of a storage within `LET_GO_SECS` (it's still waiting for
+/// the share where it mounted it).
+pub const HELD: &str = "SR_STILL_HELD";
+pub const LET_GO_SECS: u64 = 120;
+
+/// How Reconnect went (see `Connection::reconnect_sr`).
+#[derive(Debug, Clone, Default)]
+pub struct Reconnected {
+    /// The server that didn't let go of it, and why: it wasn't taken off any more servers, and
+    /// those it had been taken off had it mounted again.
+    pub held: Option<(String, ApiError)>,
+    /// Why the new address couldn't be given to it, if it couldn't: it was mounted again as it
+    /// was.
+    pub address: Option<ApiError>,
+    /// Each server it was mounted on again, by name, and how that went (the coordinator first).
+    pub mounts: Vec<(String, Result<(), ApiError>)>,
+}
 /// A revert that worked, but the VM couldn't be started (or resumed) again after it.
 pub const NOT_RESTARTED: &str = "REVERTED_NOT_STARTED";
 /// A long job's server stopped answering (a power cut, say): its name in the details.
@@ -320,6 +337,13 @@ pub trait Connection: Send + Sync {
     /// If the coordinator's fails, the rest aren't tried (they'd wait as long for the same share).
     /// Each server tried, by name, and how it went.
     fn repair_sr(&self, sr_ref: &str) -> Result<Vec<(String, Result<(), ApiError>)>, ApiError>;
+    /// Reconnect: what the pool is still doing to the storage (a rescan waiting for the share)
+    /// is stopped, then it's unmounted from every server (the members first, the coordinator
+    /// last), each having LET_GO_SECS to let go, and mounted again as Repair does (the
+    /// coordinator first), so each server looks its address up afresh. With `address`, the
+    /// connections are made again with that server in between (NFS only). A server that doesn't
+    /// let go stops it there; the servers it had been taken off get it back.
+    fn reconnect_sr(&self, sr_ref: &str, address: Option<&str>) -> Result<Reconnected, ApiError>;
     /// Gives a library the pool has no settings for any more (detached) new ones, on every server
     /// of the pool for shared storage (otherwise on the coordinator), and mounts it, keeping its
     /// discs and their descriptions. If the coordinator can't mount it, nothing is kept.
@@ -892,7 +916,13 @@ pub struct RealConnection {
     tls: Arc<native_tls::TlsConnector>,
     /// How many looks in a row each server (by reference) hasn't answered (see `knock_hosts`).
     silent: Mutex<HashMap<String, u32>>,
+    /// Tests: a pretend server answering every call in place of the network.
+    #[cfg(test)]
+    fake: Mutex<Option<Arc<FakeServer>>>,
 }
+
+#[cfg(test)]
+type FakeServer = dyn Fn(&str, &[Value]) -> Result<Value, ApiError> + Send + Sync;
 
 /// A server is counted as not answering after this many looks in a row (a look every 15 seconds)
 /// without an answer, so a moment's hiccup on the network doesn't turn it red.
@@ -1062,6 +1092,8 @@ impl RealConnection {
             id: AtomicU64::new(0),
             tls: Arc::new(tls),
             silent: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            fake: Mutex::new(None),
         }
     }
 
@@ -1398,6 +1430,90 @@ impl RealConnection {
         }
     }
 
+    /// Unplugs a storage's connection, waiting LET_GO_SECS at most: one still going then is asked
+    /// to stop, and is HELD. Noted in the watched job's details as one call (not each look at
+    /// how it's going).
+    fn let_go(&self, pbd: &Value) -> Result<(), ApiError> {
+        said("PBD.unplug", &[pbd.clone()]);
+        let began = Instant::now();
+        let r = (|| {
+            let task = self.call_raw("Async.PBD.unplug", vec![pbd.clone()], 60_000)?.as_str().unwrap_or_default().to_string();
+            let end = Instant::now() + Duration::from_secs(if cfg!(test) { 3 } else { LET_GO_SECS });
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+                let status = self.call_raw("task.get_status", vec![json!(task)], 20_000).map(|v| val_str(&v)).unwrap_or_default();
+                let done = match status.as_str() {
+                    "success" => Some(Ok(Value::Null)),
+                    "failure" => {
+                        let info: Vec<String> = self.call_raw("task.get_error_info", vec![json!(task)], 20_000).ok().and_then(|v| v.as_array().map(|a| a.iter().map(val_str).collect())).unwrap_or_default();
+                        Some(Err(ApiError { code: info.first().cloned().unwrap_or_else(|| "UNKNOWN".into()), details: info.into_iter().skip(1).collect() }))
+                    }
+                    "cancelled" => Some(Err(ApiError { code: HELD.into(), details: vec![] })),
+                    _ if Instant::now() >= end => {
+                        let _ = self.call_raw("task.cancel", vec![json!(task)], 20_000);
+                        return Err(ApiError { code: HELD.into(), details: vec![] });
+                    }
+                    _ => None,
+                };
+                if let Some(r) = done {
+                    let _ = self.call_raw("task.destroy", vec![json!(task)], 20_000);
+                    return r;
+                }
+            }
+        })();
+        answered(&r, began.elapsed());
+        r.map(|_| ())
+    }
+
+    /// Makes each of a storage's connections (all unplugged) again with its server's address
+    /// `host` (NFS: its "server", or an ISO library's "location"), its other settings as they
+    /// were. If one can't be made, the ones already changed are made as they were again.
+    fn readdress(&self, sr: &str, host: &str) -> Result<(), ApiError> {
+        let t = 30_000;
+        // (connection, server, settings, other settings)
+        let mut old: Vec<(Value, String, Map<String, Value>, Value)> = vec![];
+        for p in self.call("SR.get_PBDs", vec![json!(sr)], t)?.as_array().cloned().unwrap_or_default() {
+            let r = self.call("PBD.get_record", vec![p.clone()], t)?;
+            if b(&r, "currently_attached") {
+                return Err(ApiError::other("It's still mounted on a server, so its address can't be changed."));
+            }
+            let config = r.get("device_config").and_then(|c| c.as_object()).cloned().unwrap_or_default();
+            old.push((p, s(&r, "host"), config, r.get("other_config").cloned().unwrap_or_else(|| json!({}))));
+        }
+        let make = |h: &str, config: &Map<String, Value>, other: &Value| self.call("PBD.create", vec![json!({ "host": h, "SR": sr, "device_config": config, "other_config": other })], t);
+        // the ones made with the new address: undone (and made as they were) if another fails
+        let mut made: Vec<(Value, usize)> = vec![];
+        let undo = |made: &[(Value, usize)]| {
+            for (p, i) in made {
+                let _ = self.call("PBD.destroy", vec![p.clone()], t);
+                let _ = make(&old[*i].1, &old[*i].2, &old[*i].3);
+            }
+        };
+        for (i, (p, h, config, other)) in old.iter().enumerate() {
+            let key = if config.contains_key("server") { "server" } else { "location" };
+            let Some(was) = config.get(key).map(val_str).filter(|v| !v.is_empty()) else {
+                undo(&made);
+                return Err(ApiError::other("Its connection has no server address to change."));
+            };
+            let mut new = config.clone();
+            new.insert(key.into(), json!(with_host(&was, host)));
+            // a server has one connection to a storage: the old one goes first
+            if let Err(e) = self.call("PBD.destroy", vec![p.clone()], t) {
+                undo(&made);
+                return Err(e);
+            }
+            match make(h, &new, other) {
+                Ok(p) => made.push((p, i)),
+                Err(e) => {
+                    let _ = make(h, config, other);
+                    undo(&made);
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Waits for a task to end: Ok(true) when it succeeded, Ok(false) when it's still going at the
     /// deadline, and the task's own error when it failed.
     fn task_result(&self, task: &str, limit: Duration) -> Result<bool, ApiError> {
@@ -1658,6 +1774,10 @@ impl RealConnection {
 
     /// A call straight away, not noted anywhere.
     fn call_raw(&self, method: &str, extra: Vec<Value>, timeout_ms: u64) -> Result<Value, ApiError> {
+        #[cfg(test)]
+        if let Some(f) = self.fake.lock().unwrap().clone() {
+            return f(method, &extra);
+        }
         let (host, session) = self.session(timeout_ms.min(60_000))?;
         let mut params = vec![json!(session)];
         params.extend(extra.iter().cloned());
@@ -2081,7 +2201,13 @@ impl Connection for RealConnection {
             f.extend(list(&r, "capabilities"));
             features.insert(s(&r, "type"), f);
         }
+        // what the pool is doing to each storage now (its current operations, by task): when each
+        // began is read below
+        let mut pending: Vec<(usize, String, String)> = vec![];
         for (k, r) in self.all("SR", t)? {
+            for (task, op) in r.get("current_operations").and_then(|o| o.as_object()).cloned().unwrap_or_default() {
+                pending.push((pd.srs.len(), task, val_str(&op)));
+            }
             let shared = b(&r, "shared");
             let can = |what: &[&str]| features.get(&s(&r, "type")).map_or(true, |f| f.iter().any(|x| what.contains(&x.as_str())));
             let links = plugged.get(&k).cloned().unwrap_or_default();
@@ -2122,7 +2248,22 @@ impl Connection for RealConnection {
                     .into_iter()
                     .find(|v| v.name == "physical_utilisation")
                     .map(|v| (v.level.unwrap_or(0.8), v.period.unwrap_or(60))),
+                ops: vec![],
             });
+        }
+        // each one's start, by this computer's clock (its task's, less how far the coordinator's
+        // clock is from this one's): a rescan waiting for minutes is a share that doesn't answer
+        if !pending.is_empty() {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+            let server_now = self.call_raw("host.get_servertime", vec![json!(master)], 15_000).ok().and_then(|v| parse_xen_time(&val_str(&v)));
+            for (i, task, op) in pending {
+                let created = self.call_raw("task.get_created", vec![json!(task)], 15_000).ok().and_then(|v| parse_xen_time(&val_str(&v)));
+                let began = match (created, server_now) {
+                    (Some(c), Some(n)) => now - (n - c).max(0),
+                    _ => now,
+                };
+                pd.srs[i].ops.push((op, began));
+            }
         }
         // every network's name (a VM's card may be on one that isn't shown)
         let mut net_names: HashMap<String, String> = HashMap::new();
@@ -2617,6 +2758,58 @@ impl Connection for RealConnection {
                 break;
             }
         }
+        Ok(out)
+    }
+
+    fn reconnect_sr(&self, sr: &str, address: Option<&str>) -> Result<Reconnected, ApiError> {
+        let t = 30_000;
+        let coordinator = self.all("pool", t)?.values().map(|p| s(p, "master")).next().unwrap_or_default();
+        let hosts = self.all("host", t)?;
+        let metrics = self.all("host_metrics", t)?;
+        let live = |h: &str| hosts.get(h).and_then(|r| metrics.get(&s(r, "metrics"))).map_or(true, |m| m.get("live").map_or(true, |x| x.as_bool().unwrap_or(true)));
+        let name = |h: &str| hosts.get(h).map(|r| s(r, "name_label")).unwrap_or_else(|| h.to_string());
+        // what the pool is still doing to it (a rescan waiting for the share) holds it: asked to
+        // stop, and given a few seconds to
+        let busy = || self.call_raw("SR.get_current_operations", vec![json!(sr)], t).ok().and_then(|o| o.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>())).unwrap_or_default();
+        let tasks = busy();
+        if !tasks.is_empty() {
+            for task in &tasks {
+                let _ = self.call("task.cancel", vec![json!(task)], t);
+            }
+            let end = Instant::now() + Duration::from_secs(if cfg!(test) { 2 } else { 15 });
+            while Instant::now() < end && !busy().is_empty() {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        }
+        // (connection, server, mounted)
+        let mut pbds: Vec<(Value, String, bool)> = vec![];
+        for p in self.call("SR.get_PBDs", vec![json!(sr)], t)?.as_array().cloned().unwrap_or_default() {
+            let r = self.call("PBD.get_record", vec![p.clone()], t)?;
+            pbds.push((p, s(&r, "host"), b(&r, "currently_attached")));
+        }
+        if pbds.is_empty() {
+            return Err(ApiError { code: "SR_HAS_NO_PBDS".into(), details: vec![sr.to_string()] });
+        }
+        // a new address needs every connection: none can be on a server that's off
+        if address.is_some() {
+            if let Some(p) = pbds.iter().find(|p| p.2 && !live(&p.1)) {
+                return Err(ApiError::other(format!("{} is off or isn't answering, so its connection to the storage can't be given a new address. Turn it on (or Reconnect without changing the address), then try again.", name(&p.1))));
+            }
+        }
+        // taken off the members first: the pool's coordinator lets go of shared storage last
+        let mut order: Vec<&(Value, String, bool)> = pbds.iter().filter(|p| p.2 && live(&p.1)).collect();
+        order.sort_by_key(|p| p.1 == coordinator);
+        let mut out = Reconnected::default();
+        for (p, h, _) in order {
+            if let Err(e) = self.let_go(p) {
+                out.held = Some((name(h), e));
+                break;
+            }
+        }
+        if let (None, Some(a)) = (&out.held, address) {
+            out.address = self.readdress(sr, a).err();
+        }
+        out.mounts = self.repair_sr(sr)?;
         Ok(out)
     }
 
@@ -4706,6 +4899,12 @@ impl DemoConnection {
                 x.location.clear();
                 x.share.clear();
             }
+            // the one in SVM_DEMO_STUCK has had a rescan waiting for it for eleven minutes, as
+            // after its server's address changed: Reconnect is what it needs
+            if listed("SVM_DEMO_STUCK", &x.rref) {
+                let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+                x.ops = vec![("scan".into(), now - 11 * 60)];
+            }
         }
         d.networks.push(NetInfo { rref: "net-0".into(), uuid: demo_uuid(), name: "Pool-wide network 0".into(), description: String::new(), bridge: "xenbr0".into(), mtu: 1500, device: "eth0".into(), vlan: -1 });
         d.networks.push(NetInfo { rref: "net-1".into(), uuid: demo_uuid(), name: "Storage network".into(), description: String::new(), bridge: "xenbr1".into(), mtu: 9000, device: "eth1".into(), vlan: -1 });
@@ -4720,6 +4919,8 @@ impl DemoConnection {
             ("vm-backup", "Backup Appliance", "Nightly backups", PowerState::Halted, None, "Debian 12", "", 2, 2, "sr-nfs", 500),
         ];
         for (i, (r, name, desc, p, host, os, ip, cpus, mem, srr, disk)) in vms.iter().enumerate() {
+            // the VMs named in SVM_DEMO_HALTED are off (to see what needs them off)
+            let (p, host): (&PowerState, &Option<&str>) = if listed("SVM_DEMO_HALTED", r) { (&PowerState::Halted, &None) } else { (p, host) };
             let sr_name = d.sr(srr).map(|x| x.name.clone()).unwrap_or_default();
             let storage_host = d.sr(srr).and_then(|x| x.host.clone());
             let thin = d.sr(srr).is_some_and(|x| x.is_thin());
@@ -5730,6 +5931,69 @@ impl Connection for DemoConnection {
         for l in x.links.iter_mut().filter(|l| !l.1) {
             l.1 = true;
             out.push((names.get(&l.0).cloned().unwrap_or_default(), Ok(())));
+        }
+        Ok(out)
+    }
+    /// Takes it off each server and mounts it again in a few seconds. A running VM with a disk
+    /// on it holds it on its server (as the server would); the storage named in SVM_DEMO_HELD
+    /// is held by the coordinator, as one whose mount still waits for the share's old address.
+    fn reconnect_sr(&self, sr_ref: &str, address: Option<&str>) -> Result<Reconnected, ApiError> {
+        said("SR.get_current_operations", &[json!(sr_ref)]);
+        let (order, names, users) = {
+            let d = self.data.lock().unwrap();
+            let x = d.sr(sr_ref).ok_or_else(|| ApiError { code: "HANDLE_INVALID".into(), details: vec!["SR".into(), sr_ref.into()] })?;
+            if x.links.is_empty() {
+                return Err(ApiError { code: "SR_HAS_NO_PBDS".into(), details: vec![sr_ref.into()] });
+            }
+            let mut order: Vec<(String, bool)> = x.links.iter().filter(|l| l.1).filter_map(|l| d.host(&l.0)).filter(|h| h.is_up()).map(|h| (h.rref.clone(), h.is_master)).collect();
+            order.sort_by_key(|h| h.1);
+            let names: HashMap<String, String> = d.hosts.iter().map(|h| (h.rref.clone(), h.name.clone())).collect();
+            // the servers where a running VM has a disk (or disc) on it, and those disks
+            let mut users: Vec<(String, String)> = d
+                .vms
+                .iter()
+                .filter(|v| matches!(v.power, PowerState::Running | PowerState::Paused))
+                .flat_map(|v| v.disks.iter().filter(|k| k.sr == sr_ref).map(|k| (v.host.clone().unwrap_or_default(), k.vdi.clone())))
+                .collect();
+            // (a library's discs in running VMs' DVD drives: on the coordinator, for want of better)
+            let master = d.hosts.iter().find(|h| h.is_master).map(|h| h.rref.clone()).unwrap_or_default();
+            let running = |name: &str| d.vms.iter().any(|v| v.name == name && matches!(v.power, PowerState::Running | PowerState::Paused));
+            users.extend(x.files.iter().filter(|f| f.in_drives.iter().any(|v| running(&v.0))).map(|f| (master.clone(), f.vdi.clone())));
+            (order, names, users)
+        };
+        let held_here = std::env::var("SVM_DEMO_HELD").map_or(false, |v| v.split(',').any(|r| r.trim() == sr_ref));
+        let mut out = Reconnected::default();
+        let mut off: Vec<String> = vec![];
+        for (h, master) in &order {
+            said("PBD.unplug", &[json!(format!("{}-pbd-{}", sr_ref, h))]);
+            std::thread::sleep(Duration::from_millis(700));
+            let busy: Vec<String> = users.iter().filter(|u| &u.0 == h).map(|u| u.1.clone()).collect();
+            if !busy.is_empty() {
+                out.held = Some((names[h].clone(), ApiError { code: "VDI_IN_USE".into(), details: busy }));
+                break;
+            }
+            if held_here && *master {
+                std::thread::sleep(Duration::from_millis(1500));
+                out.held = Some((names[h].clone(), ApiError { code: HELD.into(), details: vec![] }));
+                break;
+            }
+            off.push(h.clone());
+        }
+        let mut d = self.data.lock().unwrap();
+        let Some(x) = d.srs.iter_mut().find(|x| x.rref == sr_ref) else { return Ok(out) };
+        if out.held.is_none() {
+            x.ops.clear();
+            if let Some(a) = address {
+                said("PBD.create", &[json!({ "SR": sr_ref, "device_config": { "server": a } })]);
+                x.location = with_host(&x.location, a);
+            }
+        }
+        let mut again: Vec<&String> = off.iter().collect();
+        again.sort_by_key(|h| !order.iter().any(|o| &o.0 == *h && o.1));
+        for h in again {
+            said("PBD.plug", &[json!(format!("{}-pbd-{}", sr_ref, h))]);
+            std::thread::sleep(Duration::from_millis(500));
+            out.mounts.push((names[h].clone(), Ok(())));
         }
         Ok(out)
     }
@@ -7421,6 +7685,167 @@ mod tests {
         assert_eq!(vm(&c).snapshot("vm-web-snap-2").unwrap().description, "Kernel 6.8");
     }
 
+    /// A pretend pool for Reconnect on the real connection: servers a (coordinator) and b, NFS
+    /// storage "sr" mounted on both from "nas", a rescan stuck on it. Servers in `held` never let
+    /// go of it. Every call is in the log (the looks at how tasks go left out).
+    struct FakePool {
+        pbds: Vec<(String, String, bool, Value)>,
+        ops: Map<String, Value>,
+        tasks: HashMap<String, (String, Vec<String>)>,
+        held: Vec<String>,
+        log: Vec<String>,
+        made: u32,
+    }
+
+    fn fake_pool(held: &[&str]) -> (RealConnection, Arc<Mutex<FakePool>>) {
+        let nfs = json!({ "server": "nas", "serverpath": "/vms", "nfsversion": "3" });
+        let pool = Arc::new(Mutex::new(FakePool {
+            pbds: vec![("pbd-a".into(), "a".into(), true, nfs.clone()), ("pbd-b".into(), "b".into(), true, nfs)],
+            ops: [("task-scan".to_string(), json!("scan"))].into_iter().collect(),
+            tasks: HashMap::new(),
+            held: held.iter().map(|h| h.to_string()).collect(),
+            log: vec![],
+            made: 0,
+        }));
+        let c = RealConnection::new("127.0.0.1", "root", "x");
+        let p = pool.clone();
+        let answer = move |method: &str, args: &[Value]| -> Result<Value, ApiError> {
+            let mut p = p.lock().unwrap();
+            let arg = |i: usize| args.get(i).map(val_str).unwrap_or_default();
+            if !method.starts_with("task.get_") {
+                p.log.push(format!("{} {}", method, arg(0)).trim_end().to_string());
+            }
+            let fail = |code: &str| Err(ApiError { code: code.into(), details: vec![] });
+            let task = |p: &mut FakePool, status: &str, error: Vec<String>| {
+                p.made += 1;
+                let t = format!("task-{}", p.made);
+                p.tasks.insert(t.clone(), (status.into(), error));
+                Ok(json!(t))
+            };
+            match method {
+                "pool.get_all_records" => Ok(json!({ "pool-1": { "master": "a" } })),
+                "host.get_all_records" => Ok(json!({ "a": { "name_label": "tico", "metrics": "m-a" }, "b": { "name_label": "godofredo", "metrics": "m-b" } })),
+                "host_metrics.get_all_records" => Ok(json!({ "m-a": { "live": true }, "m-b": { "live": true } })),
+                "SR.get_shared" => Ok(json!(true)),
+                "SR.get_current_operations" => Ok(Value::Object(p.ops.clone())),
+                "SR.get_PBDs" => Ok(json!(p.pbds.iter().map(|x| x.0.clone()).collect::<Vec<_>>())),
+                "PBD.get_record" => {
+                    let x = p.pbds.iter().find(|x| x.0 == arg(0)).ok_or(ApiError { code: "HANDLE_INVALID".into(), details: vec![] })?;
+                    Ok(json!({ "host": x.1, "currently_attached": x.2, "device_config": x.3, "other_config": {} }))
+                }
+                "task.cancel" if arg(0) == "task-scan" => {
+                    p.ops.clear();
+                    Ok(Value::Null)
+                }
+                "task.cancel" => {
+                    if let Some(t) = p.tasks.get_mut(&arg(0)) {
+                        t.0 = "cancelled".into();
+                    }
+                    Ok(Value::Null)
+                }
+                "task.get_status" => Ok(json!(p.tasks.get(&arg(0)).map_or("success".to_string(), |t| t.0.clone()))),
+                "task.get_error_info" => Ok(json!(p.tasks.get(&arg(0)).map(|t| t.1.clone()).unwrap_or_default())),
+                "task.get_record" => Ok(p.tasks.get(&arg(0)).map_or(json!({ "status": "success" }), |t| json!({ "status": t.0, "error_info": t.1, "result": "" }))),
+                "task.destroy" => Ok(Value::Null),
+                "Async.PBD.unplug" => {
+                    let i = p.pbds.iter().position(|x| x.0 == arg(0)).unwrap();
+                    let host = p.pbds[i].1.clone();
+                    if !p.ops.is_empty() {
+                        return fail("OTHER_OPERATION_IN_PROGRESS");
+                    }
+                    // (the coordinator lets go of shared storage last)
+                    if host == "a" && p.pbds.iter().any(|x| x.1 != "a" && x.2) {
+                        return task(&mut p, "failure", vec!["SR_HAS_PBDS_PLUGGED_ELSEWHERE".into()]);
+                    }
+                    if p.held.contains(&host) {
+                        return task(&mut p, "pending", vec![]);
+                    }
+                    p.pbds[i].2 = false;
+                    task(&mut p, "success", vec![])
+                }
+                "Async.PBD.plug" => {
+                    let i = p.pbds.iter().position(|x| x.0 == arg(0)).unwrap();
+                    if s(&p.pbds[i].3, "server") == "gone" {
+                        return task(&mut p, "failure", vec!["SR_BACKEND_FAILURE_73".into(), "".into(), "NFS mount error".into()]);
+                    }
+                    p.pbds[i].2 = true;
+                    task(&mut p, "success", vec![])
+                }
+                "PBD.destroy" => {
+                    let i = p.pbds.iter().position(|x| x.0 == arg(0)).unwrap();
+                    if p.pbds[i].2 {
+                        return fail("PBD_IS_ATTACHED");
+                    }
+                    p.pbds.remove(i);
+                    Ok(Value::Null)
+                }
+                "PBD.create" => {
+                    let rec = &args[0];
+                    p.made += 1;
+                    let r = format!("pbd-new-{}", p.made);
+                    p.pbds.push((r.clone(), s(rec, "host"), false, rec["device_config"].clone()));
+                    Ok(json!(r))
+                }
+                _ => Err(ApiError { code: "MESSAGE_METHOD_UNKNOWN".into(), details: vec![method.into()] }),
+            }
+        };
+        *c.fake.lock().unwrap() = Some(Arc::new(answer));
+        (c, pool)
+    }
+
+    #[test]
+    fn reconnect_unmounts_and_mounts_again() {
+        let (c, pool) = fake_pool(&[]);
+        let r = c.reconnect_sr("sr", None).unwrap();
+        assert!(r.held.is_none() && r.address.is_none(), "{:?}", r);
+        assert_eq!(r.mounts.iter().map(|m| (m.0.as_str(), m.1.is_ok())).collect::<Vec<_>>(), vec![("tico", true), ("godofredo", true)], "the coordinator first");
+        let p = pool.lock().unwrap();
+        assert!(p.pbds.iter().all(|x| x.2), "mounted everywhere again");
+        // the stuck rescan stopped first; the member let go before the coordinator
+        let calls: Vec<&str> = p.log.iter().map(String::as_str).filter(|l| l.starts_with("task.cancel") || l.contains("PBD.unplug") || l.contains("PBD.plug")).collect();
+        assert_eq!(calls, vec!["task.cancel task-scan", "Async.PBD.unplug pbd-b", "Async.PBD.unplug pbd-a", "Async.PBD.plug pbd-a", "Async.PBD.plug pbd-b"]);
+    }
+
+    #[test]
+    fn reconnect_with_a_new_address() {
+        let (c, pool) = fake_pool(&[]);
+        let r = c.reconnect_sr("sr", Some("10.0.0.9")).unwrap();
+        assert!(r.held.is_none() && r.address.is_none(), "{:?}", r);
+        let p = pool.lock().unwrap();
+        assert_eq!(p.pbds.len(), 2);
+        for x in &p.pbds {
+            assert!(x.2, "mounted");
+            assert_eq!(x.3, json!({ "server": "10.0.0.9", "serverpath": "/vms", "nfsversion": "3" }), "only the server changes");
+        }
+        assert_eq!(p.pbds.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), vec!["a", "b"], "a connection for each server");
+    }
+
+    #[test]
+    fn reconnect_stops_at_a_server_that_holds_on() {
+        // the coordinator's mount still waits for the old address: the member gets it back
+        let (c, pool) = fake_pool(&["a"]);
+        let r = c.reconnect_sr("sr", Some("10.0.0.9")).unwrap();
+        let (host, e) = r.held.clone().unwrap();
+        assert_eq!((host.as_str(), e.code.as_str()), ("tico", HELD));
+        assert!(r.address.is_none(), "not tried");
+        assert_eq!(r.mounts.iter().map(|m| (m.0.as_str(), m.1.is_ok())).collect::<Vec<_>>(), vec![("godofredo", true)]);
+        let p = pool.lock().unwrap();
+        assert!(p.pbds.iter().all(|x| x.2 && s(&x.3, "server") == "nas"), "as it was: {:?}", p.pbds);
+        assert!(p.log.iter().any(|l| l.starts_with("task.cancel task-")), "the unplug asked to stop");
+    }
+
+    #[test]
+    fn reconnect_to_an_address_that_fails() {
+        // the new address doesn't answer: unmounted, with the new address, for another go
+        let (c, pool) = fake_pool(&[]);
+        let r = c.reconnect_sr("sr", Some("gone")).unwrap();
+        assert!(r.held.is_none() && r.address.is_none());
+        assert_eq!(r.mounts.len(), 1, "the coordinator's failed: the members aren't tried");
+        assert!(r.mounts[0].1.is_err());
+        let p = pool.lock().unwrap();
+        assert!(p.pbds.iter().all(|x| !x.2 && s(&x.3, "server") == "gone"));
+    }
+
     #[test]
     fn repair_mounts_storage_again() {
         let c = DemoConnection::new();
@@ -7448,6 +7873,30 @@ mod tests {
         lib.password = "right".into();
         c.reattach_sr("sr-iso", &lib).unwrap();
         assert_eq!(trouble(), None);
+    }
+
+    #[test]
+    fn demo_reconnect() {
+        let c = DemoConnection::new();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+        c.data.lock().unwrap().srs.iter_mut().find(|x| x.rref == "sr-nfs").unwrap().ops = vec![("scan".into(), now - 600)];
+        let stuck = || c.fetch(0).unwrap().sr("sr-nfs").unwrap().stuck(now).is_some();
+        assert!(stuck());
+        // the Web Server and Database run on demo-host-01 (the coordinator): it holds on to it, and
+        // demo-host-02 gets it back
+        let r = c.reconnect_sr("sr-nfs", None).unwrap();
+        assert_eq!(r.held.as_ref().map(|h| (h.0.as_str(), h.1.code.as_str())), Some(("demo-host-01", "VDI_IN_USE")));
+        assert_eq!(r.mounts.iter().map(|m| m.0.as_str()).collect::<Vec<_>>(), vec!["demo-host-02"]);
+        assert!(stuck(), "still not answering");
+        // with them off
+        for v in c.data.lock().unwrap().vms.iter_mut().filter(|v| v.rref == "vm-web" || v.rref == "vm-db") {
+            v.power = PowerState::Halted;
+        }
+        let r = c.reconnect_sr("sr-nfs", Some("10.20.0.15")).unwrap();
+        assert!(r.held.is_none());
+        assert_eq!(r.mounts.iter().map(|m| m.0.as_str()).collect::<Vec<_>>(), vec!["demo-host-01", "demo-host-02"]);
+        assert!(!stuck());
+        assert_eq!(c.fetch(0).unwrap().sr("sr-nfs").unwrap().location, "10.20.0.15:/mnt/tank/vms");
     }
 
     fn tools(pv: Value, detected: bool) -> (bool, String) {

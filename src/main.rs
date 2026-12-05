@@ -16,6 +16,7 @@ mod hosttools;
 mod icons;
 mod ipconf;
 mod license;
+mod reconnect;
 mod isolib;
 mod model;
 mod movevm;
@@ -58,7 +59,7 @@ fn main() -> eframe::Result {
     // --show home|welcome|objects|networks|storage|isos|search|logs|vm|console|add-server|confirm|about|iso|
     // iso-advanced|iso-error|iso-disconnect|iso-describe|iso-upload|
     // iso-upload-choose|iso-upload-web|iso-upload-done|iso-delete|new-vm|new-vm-advanced|new-vm-custom|new-vm-no-start|new-vm-created|new-vm-offline|vm-delete|host-console|vm-busy|settings|update|update-progress|host-shutdown|host-restart|pool|pool-details|pool-updates|pool-updating|pool-update-stopped|move-vm|move-vm-off|move-vm-local|sr-shared|host-details|iso-library|vm-storage|activities-moving|close-asked|new-template|networks-sorted|delete-network|host-slow-restart|new-network|new-network-error|new-storage|new-storage-inside|new-storage-error|
-    // sr-unmounted|sr-detached|sr-auto-repair|sr-repair-failed|host-down|snapshots|snapshots-picked|snapshots-failed|snapshots-unscheduled|snapshot-take|
+    // sr-unmounted|sr-detached|sr-auto-repair|sr-repair-failed|sr-stuck|sr-reconnect|sr-reconnect-address|sr-reconnect-steps|sr-reconnected|sr-reconnect-held|host-down|snapshots|snapshots-picked|snapshots-failed|snapshots-unscheduled|snapshot-take|
     // snapshots-several|snapshots-delete-several|snapshots-export-several|snapshots-exporting|snapshots-deleted|
     // snapshot-revert|snapshot-delete|snapshot-taken|templates|template|new-vm-template|make-template|
     // make-template-snapshot|copy-vm|copy-vm-thin|template-made|vm-off|vm-edited|vm-bios|vm-rename|host|host-off|host-waking|
@@ -70,7 +71,11 @@ fn main() -> eframe::Result {
     // finished card; iso-upload-choose and -web the Upload dialog's two steps; sr-unmounted the ISO
     // library mounted nowhere, sr-auto-repair the Logs after the app mounted it again by itself,
     // sr-detached Repair asking where it is,
-    // sr-repair-failed Repair's answer when the share doesn't, host-down a server that went down
+    // sr-repair-failed Repair's answer when the share doesn't, sr-stuck the NFS storage not
+    // answering (a rescan waiting for it), sr-reconnect Reconnect's question (its VMs running),
+    // -address and -steps with them off and the address being changed or what it does shown,
+    // sr-reconnected Activities after it and sr-reconnect-held its answer when the coordinator
+    // doesn't let go (both with SVM_SHOT_WAIT), host-down a server that went down
     // without shutting down, host-off (with SVM_DEMO_OFF=host-b) a server that's off, host-waking one
     // told to turn on twelve minutes ago, host-in-maintenance (with SVM_DEMO_MAINTENANCE=host-b) one
     // in maintenance mode, snapshots the Web Server's Snapshots tab (the others with a dialog over

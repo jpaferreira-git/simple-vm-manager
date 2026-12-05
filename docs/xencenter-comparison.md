@@ -134,6 +134,9 @@ Spotted a mistake? [Open an issue](https://github.com/jpaferreira-git/simple-vm-
 | ISO libraries (NFS or SMB) | ✅ | ✅ |
 | Upload ISO files (from this computer or a link), delete them | ✅ | ❌ |
 | Repair storage that isn't mounted | ✅ | ✅ |
+| See that storage stopped answering (a rescan waiting for minutes) | ✅ | ❌ |
+| Reconnect it, so every server looks its address up again (XenCenter: Detach, then Repair) | ✅ | ✅ |
+| Change an NFS storage's address, its disks kept | ✅ | ❌ |
 | Mount it again by itself, once the NAS is back | ✅³ | ❌ |
 | Reclaim freed space | ❌ | ✅ |
 | Detach or destroy storage for VMs | ❌ | ✅ |

@@ -8,6 +8,7 @@ use crate::history::{Records, Span};
 use crate::ipconf::{IpAction, IpChange, IpDialog};
 use crate::isolib::{mount_trouble, IsoAction, IsoDialog, MountTrouble};
 use crate::license::{LicenseAction, LicenseDialog, LicenseView};
+use crate::reconnect::{ReconnectAction, ReconnectDialog, ReconnectView};
 use crate::newnet::{Editing, NetworkAction, NetworkDialog, PoolCards};
 use crate::newsr::{Guest, StorageAction, StorageDialog};
 use crate::newvm::{NewVmAction, NewVmDialog};
@@ -163,6 +164,8 @@ enum Msg {
     /// Mounting a storage again ended: each server tried and how it went; `auto`: the app did it
     /// by itself on finding it unmounted.
     SrRepaired { sid: u32, sr: String, name: String, auto: bool, result: Result<Vec<(String, Result<(), ApiError>)>, ApiError> },
+    /// Reconnect ended (with `address`, the new one asked for): see `Reconnected`.
+    SrReconnected { sid: u32, sr: String, name: String, address: Option<String>, result: Result<Reconnected, ApiError> },
     /// A snapshot job on VM `vm` ended (taking one, reverting to one, deleting one): its log line,
     /// and what to call it if it failed; what's worth saying though it worked (disks left behind).
     SnapDone { sid: u32, vm: String, snap: Option<String>, log: usize, title: &'static str, text: String, result: Result<Vec<String>, ApiError> },
@@ -524,6 +527,8 @@ enum Dialog {
     NewVm(Box<NewVmDialog>),
     /// Disconnect (forget) an ISO library?
     ConfirmSr { sid: u32, sr: String, text: String },
+    /// Reconnect a storage (reconnect.rs)?
+    Reconnect(Box<ReconnectDialog>),
     /// Deleting an ISO file: server, library, disc, its name, the question.
     ConfirmDeleteIso { sid: u32, sr: String, vdi: String, name: String, text: String },
     /// Shutting a server down: which, its name, the VMs that move elsewhere and those that stop, and
@@ -678,6 +683,8 @@ enum Intent {
     AskForgetSr(u32, String),
     /// Mount a storage again where it isn't (asking where it is, if the pool has forgotten).
     RepairSr(u32, String),
+    /// Ask about Reconnect for a storage: each server unmounts it and mounts it again.
+    AskReconnectSr(u32, String),
     /// Open the Upload dialog of an ISO library.
     Upload(u32, String),
     /// Open the New VM dialog: for this pool (else the selected one), with this ISO's disc.
@@ -1103,6 +1110,16 @@ impl App {
                     std::env::set_var("SVM_DEMO_REPAIR_FAILS", "sr-iso");
                 }
                 "sr-detached" => std::env::set_var("SVM_DEMO_DETACHED", "sr-iso"),
+                // the NFS storage not answering (a rescan waiting for it for eleven minutes); with
+                // its VMs off for Reconnect to go ahead, and held by the coordinator for -held
+                "sr-stuck" | "sr-reconnect" => std::env::set_var("SVM_DEMO_STUCK", "sr-nfs"),
+                "sr-reconnect-address" | "sr-reconnect-steps" | "sr-reconnected" | "sr-reconnect-held" => {
+                    std::env::set_var("SVM_DEMO_STUCK", "sr-nfs");
+                    std::env::set_var("SVM_DEMO_HALTED", "vm-web,vm-db");
+                    if app.shot_show == "sr-reconnect-held" {
+                        std::env::set_var("SVM_DEMO_HELD", "sr-nfs");
+                    }
+                }
                 _ => {}
             }
             app.add_server(Arc::new(DemoConnection::new()));
@@ -1209,6 +1226,51 @@ impl App {
             let _ = tx.send(Msg::SrRepaired { sid, sr, name, auto, result });
             ctx.request_repaint();
         });
+    }
+
+    /// Reconnect, in the background: each server unmounts the storage and mounts it again (with
+    /// `address`, its server's new address in between).
+    fn reconnect_job(&mut self, sid: u32, sr: String, address: Option<String>, ctx: &egui::Context) {
+        let Some(s) = self.server(sid) else { return };
+        let name = s.data.as_ref().and_then(|d| d.sr(&sr)).map(|x| x.name.clone()).unwrap_or_default();
+        let (conn, tx, ctx, server) = (s.conn.clone(), self.tx.clone(), ctx.clone(), s.name());
+        self.sr_busy.insert(sr.clone());
+        let text = match &address {
+            Some(a) => format!("Reconnecting '{}' at {}", name, a),
+            None => format!("Reconnecting '{}'", name),
+        };
+        let prog = self.job(format!("sr:{}", sr), sid, &server, Some(&sr), &name, &text);
+        std::thread::spawn(move || {
+            crate::conn::watch(&prog);
+            let result = conn.reconnect_sr(&sr, address.as_deref());
+            let _ = tx.send(Msg::SrReconnected { sid, sr, name, address, result });
+            ctx.request_repaint();
+        });
+    }
+
+    /// What the Reconnect dialog shows of its storage now.
+    fn reconnect_view(&self, dl: &ReconnectDialog) -> ReconnectView {
+        let Some(d) = self.server(dl.sid).and_then(|s| s.data.as_ref()) else { return ReconnectView::default() };
+        let Some(x) = d.sr(&dl.sr) else { return ReconnectView::default() };
+        let now = unix_now();
+        let running = |v: &VmInfo| matches!(v.power, PowerState::Running | PowerState::Paused);
+        let mut users: Vec<String> = d.vms.iter().filter(|v| running(v) && v.disks.iter().any(|k| k.sr == x.rref)).map(|v| v.name.clone()).collect();
+        // (a library's discs in running VMs' DVD drives)
+        for f in &x.files {
+            for (vm, _) in &f.in_drives {
+                if !users.contains(vm) && d.vms.iter().any(|v| &v.name == vm && running(v)) {
+                    users.push(vm.clone());
+                }
+            }
+        }
+        let stuck = x.stuck(now).map(|(what, began)| {
+            let what = format!("{}{}", what[..1].to_uppercase(), &what[1..]);
+            format!("{} has been waiting for it since {} ({} minutes).", what, fmt_when(began, now, local_offset(now)).trim_start_matches("Today, "), (now - began) / 60)
+        });
+        let mut on: Vec<&HostInfo> = x.links.iter().filter(|l| l.1).filter_map(|l| d.host(&l.0)).filter(|h| h.is_up()).collect();
+        on.sort_by_key(|h| h.is_master);
+        let order = on.iter().map(|h| if h.is_master && d.is_pool() { format!("{} (the coordinator, last)", h.name) } else { h.name.clone() }).collect();
+        ReconnectView { found: true, users, stuck, order, uuid: x.uuid.clone(), busy: self.sr_busy.contains(&x.rref) }
     }
 
     /// Gives a detached library the settings typed in the Repair dialog, in the background.
@@ -2858,6 +2920,9 @@ impl App {
                                 "A VM still has a disc from this library in its DVD drive. Eject it first, then try again.".to_string()
                             } else if e.code == "SR_HAS_NO_PBDS" {
                                 "It isn't mounted on the pool's coordinator, so the pool can't look at it. Repair mounts it again.".to_string()
+                            } else if !forget && e.code == "CONNECTION" && e.details.join(" ").contains("still going on the server") {
+                                // the share doesn't answer where the servers mounted it
+                                "It hasn't answered in 2 minutes: its server may have a new address, or be off. Reconnect, beside its tabs, mounts it again on each server.".to_string()
                             } else {
                                 e.message()
                             };
@@ -2893,6 +2958,71 @@ impl App {
                                 self.dialog = Dialog::Message { title: "Repair".into(), text: format!("Couldn't mount '{}'{}.\n\n{}{}", name, place, mount_problem(&e, nfs), also) };
                             }
                         }
+                    }
+                    if let Some(s) = self.server_mut(sid) {
+                        s.next_refresh = Instant::now();
+                    }
+                }
+                Msg::SrReconnected { sid, sr, name, address, result } => {
+                    self.sr_busy.remove(&sr);
+                    let server = self.server(sid).map(|s| s.name()).unwrap_or_default();
+                    let d = self.server(sid).and_then(|s| s.data.as_ref());
+                    let x = d.and_then(|d| d.sr(&sr));
+                    let (nfs, uuid) = x.map_or((false, String::new()), |x| (x.share.starts_with("NFS"), x.uuid.clone()));
+                    // a share mounted as files (NFS, SMB, ISO libraries) can be let go of by hand
+                    let files = x.map_or(false, |x| matches!(x.kind.as_str(), "nfs" | "iso" | "smb" | "cifs"));
+                    let coordinator = d.and_then(|d| d.hosts.iter().find(|h| h.is_master)).map(|h| h.name.clone()).unwrap_or_else(|| "the coordinator".into());
+                    let host_ref = |name: &str| d.and_then(|d| d.hosts.iter().find(|h| h.name == name)).map(|h| h.rref.clone()).unwrap_or_default();
+                    let was = x.map(|x| x.address()).unwrap_or_default();
+                    let key = format!("sr:{}", sr);
+                    // a server that didn't let go: the dialog again, saying how to free it
+                    let mut again: Option<ReconnectDialog> = None;
+                    let (status, line, text) = match result {
+                        Err(e) => {
+                            let why = if e.code == "SR_HAS_NO_PBDS" { "The pool has no settings for reaching it any more: attach it again (an ISO library's Repair asks where it is).".to_string() } else { e.message() };
+                            ("Failed", format!("Couldn't reconnect '{}': {}", name, why), Some(format!("Couldn't reconnect '{}'.\n\n{}", name, why)))
+                        }
+                        Ok(r) => {
+                            let mounted: Vec<String> = r.mounts.iter().filter(|m| m.1.is_ok()).map(|m| m.0.clone()).collect();
+                            let back = if mounted.is_empty() { String::new() } else { format!("\n\nThe servers it had been taken off have it mounted again: {}.", mounted.join(", ")) };
+                            let unmounted = r.mounts.iter().find_map(|(h, m)| m.as_ref().err().map(|e| (h.clone(), e.clone())));
+                            if let Some((host, _)) = r.held.clone().filter(|h| h.1.code == HELD) {
+                                let command = files.then(|| format!("umount -f -l /run/sr-mount/{}", uuid));
+                                let held = crate::reconnect::Held { host_ref: host_ref(&host), host: host.clone(), command, others_back: !mounted.is_empty() };
+                                again = Some(ReconnectDialog::new(sid, sr.clone(), name.clone(), was).after(held, address.clone()));
+                                ("Failed", format!("Couldn't reconnect '{}': {} didn't let go of it within {} minutes", name, host, LET_GO_SECS / 60), None)
+                            } else if let Some((host, e)) = r.held {
+                                let (short, todo) = match e.code.as_str() {
+                                    "VDI_IN_USE" => (format!("a running VM on {} has a disk on it", host), "Shut down the VMs that use it (or move their disks elsewhere), then try again.".to_string()),
+                                    "OTHER_OPERATION_IN_PROGRESS" => (
+                                        "the pool is still busy with it".to_string(),
+                                        format!("Something the pool is doing to it (such as a rescan waiting for it) wouldn't stop. Restart the toolstack on {} (Restart Toolstack, in its Actions menu), then Reconnect again.", coordinator),
+                                    ),
+                                    _ => (format!("{} couldn't unmount it", host), e.message()),
+                                };
+                                ("Failed", format!("Couldn't reconnect '{}': {}", name, short), Some(format!("Couldn't reconnect '{}': {}.\n\n{}{}", name, short, todo, back)))
+                            } else if let Some((host, e)) = unmounted {
+                                let also = if mounted.is_empty() { String::new() } else { format!("\n\nIt's mounted on {} now.", mounted.join(", ")) };
+                                let at = match (&address, &r.address) {
+                                    (Some(a), None) => format!(" at {}", a),
+                                    _ => String::new(),
+                                };
+                                ("Failed", format!("Reconnecting '{}': couldn't mount it again{} on {}: {}", name, at, host, e.message()), Some(format!("Couldn't mount '{}' again{} on {}.\n\n{}{}", name, at, host, mount_problem(&e, nfs), also)))
+                            } else if let Some(e) = r.address {
+                                let why = e.message();
+                                ("Failed", format!("Reconnected '{}', but couldn't change its address: {}", name, why), Some(format!("Reconnected '{}', but couldn't change its address, so it's mounted as it was.\n\n{}", name, why)))
+                            } else {
+                                let at = address.as_ref().map(|a| format!(" at {}", a)).unwrap_or_default();
+                                let on = if mounted.is_empty() { String::new() } else { format!(": mounted again on {}", mounted.join(", ")) };
+                                ("Done", format!("Reconnected '{}'{}{}", name, at, on), None)
+                            }
+                        }
+                    };
+                    self.job_done(&key, sid, &server, Some(&sr), &name, &line, status);
+                    if let Some(dl) = again {
+                        self.dialog = Dialog::Reconnect(Box::new(dl));
+                    } else if let Some(text) = text {
+                        self.dialog = Dialog::Message { title: "Reconnect".into(), text };
                     }
                     if let Some(s) = self.server_mut(sid) {
                         s.next_refresh = Instant::now();
@@ -3905,7 +4035,7 @@ impl App {
                             "move-vm-local" | "vm-usb" => self.select(format!("vm:{}:vm-mail", id)),
                             // (Web Server: running)
                             "vm-actions" | "console-actions" | "console-actions-windows" => self.select(format!("vm:{}:vm-web", id)),
-                            "sr-shared" => {
+                            "sr-shared" | "sr-stuck" | "sr-reconnect" | "sr-reconnect-address" | "sr-reconnect-steps" | "sr-reconnected" | "sr-reconnect-held" => {
                                 self.expanded.insert(format!("folder:{}:srs", id));
                                 self.select(format!("sr:{}:sr-nfs", id));
                             }
@@ -4275,6 +4405,11 @@ impl App {
                 Intent::AddServer => self.dialog = Dialog::AddServer { server: String::new(), user: "root".into(), password: String::new(), error: String::new(), remember: self.keychain != Some(false) },
                 Intent::RescanSr(sid, sr) => self.sr_job(sid, sr, false, ctx),
                 Intent::RepairSr(sid, sr) => self.ask_repair(sid, sr, ctx),
+                Intent::AskReconnectSr(sid, sr) => {
+                    if let Some(x) = self.server(sid).and_then(|s| s.data.as_ref()).and_then(|d| d.sr(&sr)) {
+                        self.dialog = Dialog::Reconnect(Box::new(ReconnectDialog::new(sid, sr, x.name.clone(), x.address())));
+                    }
+                }
                 Intent::SaveDescription(sid, sr, vdi, name, text) => self.save_description(sid, sr, vdi, name, text, ctx),
                 Intent::Upload(sid, sr) => {
                     if let Some(x) = self.server(sid).and_then(|s| s.data.as_ref()).and_then(|d| d.sr(&sr)) {
@@ -4943,6 +5078,8 @@ impl App {
         for x in &d.srs {
             if let Some(t) = d.sr_trouble(x) {
                 out.push((x.name.clone(), if t.nowhere { "Isn't mounted".to_string() } else { "Isn't mounted on every server".to_string() }));
+            } else if let Some((what, began)) = x.stuck(unix_now()) {
+                out.push((x.name.clone(), format!("Isn't answering: {} has waited for it for {} minutes (its page has Reconnect)", what, (unix_now() - began) / 60)));
             }
         }
         // settings pointing to storage that's gone: the pool's together when they're the same
@@ -5024,6 +5161,9 @@ impl App {
                 if let Some(t) = d.sr_trouble(x) {
                     let detail = if t.detached { "The pool has no settings for it: Repair asks where it is".to_string() } else { "Repair, on its page, mounts it again".to_string() };
                     out.push((format!("sr:{}:{}", s.id, x.rref), format!("{} isn't mounted{}", x.name, if t.nowhere { "" } else { " everywhere" }), detail));
+                } else if let Some((what, began)) = x.stuck(now) {
+                    let detail = format!("{}{} has waited for it for {} minutes, as when its server's address changed. Reconnect, on its page, mounts it again", what[..1].to_uppercase(), &what[1..], (now - began) / 60);
+                    out.push((format!("sr:{}:{}", s.id, x.rref), format!("{} isn't answering", x.name), detail));
                 }
             }
             let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|t| t.as_secs() as i64).unwrap_or(0);
@@ -5202,7 +5342,14 @@ impl App {
                     a.ended = None;
                     ctx.data_mut(|d| d.insert_temp(auto, a));
                 } else if mine().any(|e| e.status == "Failed") {
-                    // one failed: it stays, to be seen, till it's closed
+                    // one failed: it stays, to be seen, till it's closed; unless a dialog says so
+                    // (Reconnect's or Repair's answer): then it would only hide that
+                    if !matches!(self.dialog, Dialog::None) {
+                        let mut state = egui::menu::BarState::load(&ctx, bar);
+                        **state = None;
+                        state.store(&ctx, bar);
+                        ctx.request_repaint();
+                    }
                     ctx.data_mut(|d| d.remove::<AutoShut>(auto));
                 } else {
                     // (the mouse on it holds it open; the wait starts again once it's off)
@@ -5237,7 +5384,7 @@ impl App {
         if m.response.hovered() || shown.is_some() {
             ui.painter().set(slot, egui::epaint::RectShape::filled(r, Rounding::same(6.0), pal.hover));
         }
-        if self.shot_path.is_some() && matches!(self.shot_show.as_str(), "activities" | "activities-moving" | "exporting" | "importing" | "snapshots-exporting" | "snapshots-deleted") {
+        if self.shot_path.is_some() && matches!(self.shot_show.as_str(), "activities" | "activities-moving" | "exporting" | "importing" | "snapshots-exporting" | "snapshots-deleted" | "sr-reconnected") {
             // the check's screenshot shows it open
             egui::Area::new(egui::Id::new("activities-shot")).order(egui::Order::Foreground).fixed_pos(r.left_bottom() + vec2(0.0, 4.0)).show(ui.ctx(), |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| body(ui, &mut vec![]));
@@ -5433,12 +5580,12 @@ impl App {
         if resp.secondary_clicked() {
             out.push(Intent::Select(node.key.clone()));
         }
-        // No menu at all (not even an empty one) for networks, the folders, and storage other than
-        // an ISO library (local disks, DVD drives, USB) unless it needs Repair.
+        // No menu at all (not even an empty one) for networks, the folders, and a server's own
+        // storage (local disks, DVD drives, USB): shared storage has Reconnect.
         let has_menu = match node.kind {
             Kind::Net | Kind::Folder => false,
             Kind::Template => true,
-            Kind::Sr => self.sr_of(node).map_or(false, |(s, x)| x.is_iso() || s.data.as_ref().and_then(|d| d.sr_trouble(x)).is_some()),
+            Kind::Sr => self.sr_of(node).map_or(false, |(_, x)| x.is_iso() || x.can_reconnect()),
             _ => true,
         };
         if !has_menu {
@@ -5470,7 +5617,7 @@ impl App {
             }
             Kind::Sr => {
                 // what its page has beside the tabs: an ISO library's actions, Repair when it
-                // isn't mounted somewhere
+                // isn't mounted somewhere, Reconnect
                 if let Some((s, x)) = self.sr_of(node) {
                     let (sid, sr, iso) = (s.id, x.rref.clone(), x.is_iso());
                     let trouble = s.data.as_ref().and_then(|d| d.sr_trouble(x));
@@ -5486,8 +5633,14 @@ impl App {
                             out.push(Intent::RepairSr(sid, sr.clone()));
                             ui.close_menu();
                         }
+                    } else if x.stuck(unix_now()).is_some() {
+                        // (a rescan would only wait as well)
                     } else if ui.add_enabled(!busy, egui::Button::new(if busy { "Working…" } else { "Rescan" })).clicked() {
                         out.push(Intent::RescanSr(sid, sr.clone()));
+                        ui.close_menu();
+                    }
+                    if x.can_reconnect() && ui.add_enabled(!busy && !uploading, egui::Button::new("Reconnect…")).on_hover_text("Each server unmounts it and mounts it again, looking up its address afresh").clicked() {
+                        out.push(Intent::AskReconnectSr(sid, sr.clone()));
                         ui.close_menu();
                     }
                     if iso {
@@ -7355,7 +7508,7 @@ impl App {
                 let bg = if resp.hovered() { pal.hover } else { pal.surface };
                 p.rect(r, Rounding::same(10.0), bg, Stroke::new(1.0_f32, pal.border.gamma_multiply(0.7)));
                 paint_icon(p, Rect::from_min_size(r.min + vec2(14.0, 13.0), vec2(16.0, 16.0)), sr_icon(d, x, self.sr_busy.contains(&x.rref)), &pal, bg);
-                let trouble = d.sr_trouble(x).map(|t| if t.nowhere { "Not mounted" } else { "Not mounted everywhere" });
+                let trouble = d.sr_trouble_words(x, unix_now());
                 let files = x.files.len();
                 let (state, col) = match trouble {
                     Some(t) => (t.to_string(), pal.red),
@@ -7415,7 +7568,7 @@ impl App {
                         place,
                         full,
                         default: d.default_sr.as_deref() == Some(x.rref.as_str()),
-                        trouble: d.sr_trouble(x).map(|t| if t.nowhere { "Not mounted" } else { "Not mounted everywhere" }),
+                        trouble: d.sr_trouble_words(x, unix_now()),
                         x: x.clone(),
                     }
                 })
@@ -8438,6 +8591,12 @@ impl App {
             _ => None,
         };
         let mut license_action = LicenseAction::None;
+        // the Reconnect dialog: what it shows of its storage, and what's asked of it
+        let reconnect_view = match &self.dialog {
+            Dialog::Reconnect(d) => Some(self.reconnect_view(d)),
+            _ => None,
+        };
+        let mut reconnect_action = ReconnectAction::None;
         let mut move_action: Option<(u32, MoveAction)> = None;
         // Move: the servers' load, read every few seconds while it's open, for its CPU bar
         let move_load = match &self.dialog {
@@ -8535,6 +8694,11 @@ impl App {
             Dialog::License(d) => {
                 if let Some(v) = &license_view {
                     license_action = d.ui(ctx, &pal, v);
+                }
+            }
+            Dialog::Reconnect(d) => {
+                if let Some(v) = &reconnect_view {
+                    reconnect_action = d.ui(ctx, &pal, v);
                 }
             }
             Dialog::None => {}
@@ -9563,6 +9727,23 @@ impl App {
         if let Some(sid) = look_license {
             self.open_license(sid, ctx);
         }
+        match reconnect_action {
+            ReconnectAction::None => {}
+            ReconnectAction::Close => close = true,
+            ReconnectAction::Go(address) => {
+                if let Dialog::Reconnect(d) = &self.dialog {
+                    let (sid, sr) = (d.sid, d.sr.clone());
+                    self.dialog = Dialog::None;
+                    self.reconnect_job(sid, sr, address, ctx);
+                }
+            }
+            ReconnectAction::Console(host) => {
+                if let Dialog::Reconnect(d) = &self.dialog {
+                    self.pending_select = Some((format!("host:{}:{}", d.sid, host), Tab::Console));
+                    self.dialog = Dialog::None;
+                }
+            }
+        }
         match license_action {
             LicenseAction::None => {}
             LicenseAction::Close => close = true,
@@ -10004,6 +10185,23 @@ impl eframe::App for App {
                 "confirm" => out.extend(ACTIONS.iter().position(|a| a.confirm && self.can_run(a, &sel)).map(Intent::Action)),
                 "about" => out.push(Intent::About),
                 "sr-detached" | "sr-repair-failed" => out.extend(sel.sid.map(|sid| Intent::RepairSr(sid, "sr-iso".into()))),
+                // Reconnect's question (with the address being changed, or what it does shown),
+                // and how it went (with SVM_SHOT_WAIT): Activities, or the coordinator holding it
+                "sr-reconnect" | "sr-reconnect-address" | "sr-reconnect-steps" => {
+                    if let Some(x) = sel.sid.and_then(|sid| self.server(sid)).and_then(|s| s.data.as_ref()).and_then(|d| d.sr("sr-nfs")) {
+                        let d = ReconnectDialog::new(sel.sid.unwrap_or_default(), x.rref.clone(), x.name.clone(), x.address());
+                        self.dialog = Dialog::Reconnect(Box::new(match self.shot_show.as_str() {
+                            "sr-reconnect-address" => d.editing(),
+                            "sr-reconnect-steps" => d.explained(),
+                            _ => d,
+                        }));
+                    }
+                }
+                "sr-reconnected" | "sr-reconnect-held" => {
+                    if let Some(sid) = sel.sid {
+                        self.reconnect_job(sid, "sr-nfs".into(), None, ctx);
+                    }
+                }
                 "snapshots" => out.push(Intent::Tab(Tab::Snapshots)),
                 // the pool's Helper tab (with SVM_DEMO_HELPER: it has a Helper VM)
                 "helper" => out.push(Intent::Tab(Tab::Helper)),
@@ -10588,9 +10786,10 @@ impl eframe::App for App {
                 }
                 vsep(&mut child, &pal);
             } else if let Some((s, x, trouble)) = self.sr_of(&sel).map(|(s, x)| (s, x, s.data.as_ref().and_then(|d| d.sr_trouble(x)))).filter(|(_, x, t)| x.is_iso() || t.is_some()) {
-                // an ISO library's actions, and Repair for storage that isn't mounted somewhere,
-                // next to its tabs
+                // an ISO library's actions, Repair for storage that isn't mounted somewhere, and
+                // Reconnect, next to its tabs
                 let (sid, sr, iso, broken) = (s.id, x.rref.clone(), x.is_iso(), trouble.is_some());
+                let stuck = x.stuck(unix_now()).is_some();
                 let busy = self.sr_busy.contains(&sr);
                 let uploading = self.uploads.get(&sr).map_or(false, Upload::active);
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(free).layout(egui::Layout::right_to_left(egui::Align::Center)));
@@ -10600,14 +10799,22 @@ impl eframe::App for App {
                 if iso {
                     need += flat_button_width(&child, "Disconnect") + flat_button_width(&child, "Upload");
                 }
+                if x.can_reconnect() {
+                    need += flat_button_width(&child, "Reconnect…");
+                }
                 let compact = free.width() < need;
                 if iso && flat_button(&mut child, "disconnect", "Disconnect", Some(pal.red), !busy && !uploading, compact, &pal).on_hover_text("Stop using this library; nothing on the share is deleted").clicked() {
                     out.push(Intent::AskForgetSr(sid, sr.clone()));
+                }
+                if x.can_reconnect() && reconnect_button(&mut child, &pal, stuck && !broken, !busy && !uploading, compact).clicked() {
+                    out.push(Intent::AskReconnectSr(sid, sr.clone()));
                 }
                 if broken {
                     if flat_button(&mut child, "connect", if busy { "Working…" } else { "Repair" }, Some(pal.green), !busy, compact, &pal).on_hover_text("Mount it again on the servers where it isn't").clicked() {
                         out.push(Intent::RepairSr(sid, sr.clone()));
                     }
+                } else if stuck {
+                    // (a rescan would only wait as well)
                 } else if flat_button(&mut child, "rescan", if busy { "Working…" } else { "Rescan" }, None, !busy, compact, &pal).on_hover_text("Look for ISO files added to or removed from the share").clicked() {
                     out.push(Intent::RescanSr(sid, sr.clone()));
                 }
@@ -10623,7 +10830,8 @@ impl eframe::App for App {
                 let default = s.data.as_ref().map_or(false, |d| d.default_sr.as_deref() == Some(sr.as_str()) && d.suspend_sr.as_deref().map_or(true, |r| r == sr));
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(free).layout(egui::Layout::right_to_left(egui::Align::Center)));
                 child.spacing_mut().item_spacing.x = 4.0;
-                let compact = free.width() < flat_button_width(&child, "Make Default") + flat_button_width(&child, "Alerts…") + 20.0 + SEP_W;
+                let reconnect = x.can_reconnect();
+                let compact = free.width() < flat_button_width(&child, "Make Default") + flat_button_width(&child, "Alerts…") + if reconnect { flat_button_width(&child, "Reconnect…") + 4.0 } else { 0.0 } + 20.0 + SEP_W;
                 let (label, tip) = if default {
                     ("Default", "This is the pool's default storage")
                 } else {
@@ -10634,7 +10842,10 @@ impl eframe::App for App {
                 }
                 let tip = "Get an alert when it's fuller than a limit you set (the pool watches, also while this app is closed)";
                 if flat_button(&mut child, "bell", "Alerts…", Some(pal.orange), true, compact, &pal).on_hover_text(tip).clicked() {
-                    out.push(Intent::AlertRules(sid, "SR", sr, x.name.clone(), Watched::Sr));
+                    out.push(Intent::AlertRules(sid, "SR", sr.clone(), x.name.clone(), Watched::Sr));
+                }
+                if reconnect && reconnect_button(&mut child, &pal, x.stuck(unix_now()).is_some(), !self.sr_busy.contains(&sr), compact).clicked() {
+                    out.push(Intent::AskReconnectSr(sid, sr));
                 }
                 vsep(&mut child, &pal);
             }
@@ -11027,10 +11238,10 @@ fn template_node(sid: u32, s: &ServerEntry, t: &VmInfo) -> Node {
     Node::new(format!("tpl:{}:{}", sid, t.rref), t.name.clone(), icon, Kind::Template, Some(sid), Some(t.rref.clone()))
 }
 
-/// A storage's icon: a ring turning while it's rescanned, repaired or disconnected; otherwise a
-/// green dot when it's mounted on a server that's up, a red one when its server is off or not
-/// answering, a "!" when it isn't mounted where it should be. A server's own storage (local
-/// disks, DVD drives, USB) has none.
+/// A storage's icon: a ring turning while it's rescanned, repaired, reconnected or disconnected;
+/// otherwise a green dot when it's mounted on a server that's up, a red one when its server is off
+/// or not answering, a "!" when it isn't mounted where it should be or doesn't answer. A server's
+/// own storage (local disks, DVD drives, USB) has none.
 /// Why Delete waits, from what the VM is busy with ("Moving…" → "It's moving: delete it once
 /// that's done").
 fn busy_tip(doing: &str) -> String {
@@ -11123,6 +11334,7 @@ fn sr_icon(d: &PoolData, x: &SrInfo, busy: bool) -> IconKind {
     let health = match d.sr_trouble(x) {
         Some(t) if t.nowhere => SrHealth::Nowhere,
         Some(_) => SrHealth::Partly,
+        None if x.stuck(unix_now()).is_some() => SrHealth::Stuck,
         None if mounted_on_up(d, x).next().is_some() => SrHealth::Up,
         None => SrHealth::Off,
     };
@@ -11141,6 +11353,11 @@ fn sr_status(d: &PoolData, x: &SrInfo) -> String {
         Some(h) => h.name.clone(),
         None => h.to_string(),
     };
+    let now = unix_now();
+    if let (None, Some((what, began))) = (d.sr_trouble(x), x.stuck(now)) {
+        let when = fmt_when(began, now, local_offset(now));
+        return format!("Not answering: {} has waited for it since {}", what, when.trim_start_matches("Today, "));
+    }
     match d.sr_trouble(x) {
         None => {
             let on: Vec<String> = mounted_on_up(d, x).map(|h| name(&h.rref)).collect();
@@ -11309,6 +11526,16 @@ pub(crate) fn centered<R>(ui: &mut Ui, max: f32, pad: f32, add: impl FnOnce(&mut
         .inner
     })
     .inner
+}
+
+/// Reconnect, beside a storage's tabs: green when it isn't answering (what it needs then).
+fn reconnect_button(ui: &mut Ui, pal: &Pal, needed: bool, enabled: bool, compact: bool) -> egui::Response {
+    let tip = if needed {
+        "It isn't answering: each server unmounts it and mounts it again, looking up its address afresh"
+    } else {
+        "Each server unmounts it and mounts it again, looking up its address afresh: for storage that stops answering, as after its server's address changed"
+    };
+    flat_button(ui, "connect", "Reconnect…", needed.then_some(pal.green), enabled, compact, pal).on_hover_text(tip)
 }
 
 pub(crate) fn flat_button(ui: &mut Ui, glyph: &str, label: &str, tint: Option<Color32>, enabled: bool, compact: bool, pal: &Pal) -> egui::Response {

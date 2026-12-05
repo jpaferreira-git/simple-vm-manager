@@ -220,6 +220,17 @@ to XenCenter, feature by feature: [Simple VM Manager and XenCenter](docs/xencent
   its settings for it altogether (XenCenter's *Detach*), *Repair* asks where it is and connects the
   same library again, its discs and their descriptions kept. The app also does this by itself,
   once, when it finds storage unmounted (Settings → Storage); History says how it went.
+- **Storage that stops answering** — as after the NFS server got a new IP address: each server keeps
+  the address it looked up when it mounted the share, so a *Rescan* never ends. A rescan (or a
+  mount) still waiting after two minutes gives the storage a red "!", and its page says since when.
+  *Reconnect…* (beside its tabs, and on its right-click menu, for any shared storage) unmounts it
+  from every server, the coordinator last, and mounts it again, the coordinator first, so each one
+  looks the address up afresh; XenCenter's *Detach* then *Repair* in one go. It first names the
+  running VMs with a disk there (they have to be shut down), and stops what the pool is still
+  doing to it. For NFS storage added by its IP address, *Change address* gives it the new one, its
+  disks untouched. A server that won't let go of the old mount within two minutes stops it there:
+  the others get it back, and the dialog shows the command that frees it (*Copy*, then *Open Its
+  Console* and *Type the clipboard*), with *Try Again*.
 - **VM storage** — *VM Storage* on the toolbar lists every pool's storage for VMs' disks: its kind
   (NFS, local disk…), where it is (the NFS folder, or the server it's in), how full it is, and which
   one is the pool's default, where new VMs' disks go and what suspending and moving VMs use
