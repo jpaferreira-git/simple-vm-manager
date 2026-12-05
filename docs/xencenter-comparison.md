@@ -137,6 +137,7 @@ Spotted a mistake? [Open an issue](https://github.com/jpaferreira-git/simple-vm-
 | See that storage stopped answering (a rescan waiting for minutes) | ✅ | ❌ |
 | Reconnect it, so every server looks its address up again (XenCenter: Detach, then Repair) | ✅ | ✅ |
 | Change an NFS storage's address, its disks kept | ✅ | ❌ |
+| Free a server stuck on the old address from the same window (its console, the command typed) | ✅ | ❌ |
 | Mount it again by itself, once the NAS is back | ✅³ | ❌ |
 | Reclaim freed space | ❌ | ✅ |
 | Detach or destroy storage for VMs | ❌ | ✅ |

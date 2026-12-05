@@ -228,9 +228,12 @@ to XenCenter, feature by feature: [Simple VM Manager and XenCenter](docs/xencent
   looks the address up afresh; XenCenter's *Detach* then *Repair* in one go. It first names the
   running VMs with a disk there (they have to be shut down), and stops what the pool is still
   doing to it. For NFS storage added by its IP address, *Change address* gives it the new one, its
-  disks untouched. A server that won't let go of the old mount within two minutes stops it there:
-  the others get it back, and the dialog shows the command that frees it (*Copy*, then *Open Its
-  Console* and *Type the clipboard*), with *Try Again*.
+  disks untouched. The dialog follows it server by server (the pool unmounts storage from one
+  server at a time). A server still waiting at the old address won't let go: after 20 seconds the
+  dialog shows that server's console right there, with *Type the Command* (it types the
+  `umount -f -l` that frees it, once you've logged in as root), and goes on by itself once the
+  server lets go. Closed, it goes on in the background and comes back when a server needs freeing;
+  *Stop* gives the storage back to the servers it was taken off.
 - **VM storage** — *VM Storage* on the toolbar lists every pool's storage for VMs' disks: its kind
   (NFS, local disk…), where it is (the NFS folder, or the server it's in), how full it is, and which
   one is the pool's default, where new VMs' disks go and what suspending and moving VMs use

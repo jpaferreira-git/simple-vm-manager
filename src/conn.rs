@@ -28,16 +28,27 @@ pub const DEMO_ACTION_MS: u64 = 1500; // estimated
 /// plugged into the server it's for. The storage's name is the first detail.
 pub const NOT_ANSWERING: &str = "SR_NOT_ANSWERING";
 pub const NOT_PLUGGED: &str = "SR_NOT_PLUGGED";
-/// Reconnect: a server didn't let go of a storage within `LET_GO_SECS` (it's still waiting for
-/// the share where it mounted it).
+/// Reconnect: a server didn't let go of a storage (it's still waiting for the share where it
+/// mounted it), within `GIVE_UP_SECS`; or Stop was clicked while it hadn't.
 pub const HELD: &str = "SR_STILL_HELD";
-pub const LET_GO_SECS: u64 = 120;
+pub const STOPPED: &str = "SR_RECONNECT_STOPPED";
+/// Reconnect: a server still letting go of a storage after this long is shown as stuck, with how
+/// to free it (a healthy one lets go in a second or two).
+pub const SLOW_SECS: u64 = 20;
+/// ... and after this long once another server needed freeing in the same Reconnect.
+pub const SOON_SECS: u64 = 5;
+/// ... and given up on after this long with nothing done about it (counted afresh after each
+/// freeing): the servers it had been taken off get it back.
+pub const GIVE_UP_SECS: u64 = 600;
+/// After the command that frees a server is run on its console, its unmount has this long to end
+/// by itself; then it's asked to stop and started again.
+pub const FREED_WAIT: Duration = Duration::from_secs(5);
 
 /// How Reconnect went (see `Connection::reconnect_sr`).
 #[derive(Debug, Clone, Default)]
 pub struct Reconnected {
-    /// The server that didn't let go of it, and why: it wasn't taken off any more servers, and
-    /// those it had been taken off had it mounted again.
+    /// The server that didn't let go of it, and why (HELD, STOPPED, or the server's error): it
+    /// wasn't taken off any more servers, and those it had been taken off had it mounted again.
     pub held: Option<(String, ApiError)>,
     /// Why the new address couldn't be given to it, if it couldn't: it was mounted again as it
     /// was.
@@ -45,6 +56,92 @@ pub struct Reconnected {
     /// Each server it was mounted on again, by name, and how that went (the coordinator first).
     pub mounts: Vec<(String, Result<(), ApiError>)>,
 }
+
+/// Reconnect as it goes: written by the thread doing it, read by its dialog, which also asks it to
+/// stop, or says that a server was freed (see `Connection::reconnect_sr`).
+pub type ReconnectLive = Arc<Mutex<Live>>;
+
+#[derive(Debug, Default, Clone)]
+pub struct Live {
+    pub stage: Stage,
+    /// Each server it's mounted on, in the order they let go of it (the coordinator last).
+    pub servers: Vec<LiveServer>,
+    /// Asked by the dialog: stop; the servers it was taken off get it back.
+    pub stop: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum Stage {
+    /// Stopping what the pool is still doing to it (a rescan waiting for it).
+    #[default]
+    Stopping,
+    /// Unmounting it from each server: one at a time (the pool takes one at a time).
+    Unmounting,
+    /// Giving its connections the new address.
+    Readdressing,
+    /// Mounting it again, the coordinator first.
+    Mounting,
+    Ended,
+}
+
+#[derive(Debug, Clone)]
+pub struct LiveServer {
+    pub host: String,
+    pub name: String,
+    pub coordinator: bool,
+    pub step: Step,
+    /// When its step began (an unmount started again after a freeing begins afresh).
+    pub since: Instant,
+    /// When the command that frees it was last run on its console (said by the dialog).
+    pub freed: Option<Instant>,
+    /// Times its unmount was started again after a freeing.
+    pub retries: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Step {
+    /// Mounted; its turn to let go hasn't come.
+    Mounted,
+    LettingGo,
+    /// Unmounted; to be mounted again.
+    Unmounted,
+    Mounting,
+    Back,
+    /// It didn't let go (it still has it mounted).
+    Held,
+    /// Couldn't be mounted again: why.
+    Failed(String),
+}
+
+impl Live {
+    pub fn new() -> ReconnectLive {
+        Arc::new(Mutex::new(Live::default()))
+    }
+
+    pub fn server(&self, host: &str) -> Option<&LiveServer> {
+        self.servers.iter().find(|x| x.host == host)
+    }
+
+    /// A server's step now; one not listed yet is added (one it's mounted on again that it wasn't on).
+    pub fn set(&mut self, host: &str, name: &str, step: Step) {
+        match self.servers.iter_mut().find(|x| x.host == host) {
+            Some(x) => {
+                x.step = step;
+                x.since = Instant::now();
+            }
+            None => self.servers.push(LiveServer { host: host.into(), name: name.into(), coordinator: false, step, since: Instant::now(), freed: None, retries: 0 }),
+        }
+    }
+
+    /// The server letting go of it now, if it has been at it for SLOW_SECS (or was freed or
+    /// started again: then it stays shown, though its new try is young). Once one server here
+    /// needed freeing, the next likely do too (the same old address): they're shown sooner.
+    pub fn stuck(&self) -> Option<&LiveServer> {
+        let secs = if self.servers.iter().any(|x| x.freed.is_some()) { SOON_SECS } else { SLOW_SECS };
+        self.servers.iter().find(|x| x.step == Step::LettingGo && (x.since.elapsed() >= Duration::from_secs(secs) || x.freed.is_some() || x.retries > 0))
+    }
+}
+
 /// A revert that worked, but the VM couldn't be started (or resumed) again after it.
 pub const NOT_RESTARTED: &str = "REVERTED_NOT_STARTED";
 /// A long job's server stopped answering (a power cut, say): its name in the details.
@@ -338,12 +435,16 @@ pub trait Connection: Send + Sync {
     /// Each server tried, by name, and how it went.
     fn repair_sr(&self, sr_ref: &str) -> Result<Vec<(String, Result<(), ApiError>)>, ApiError>;
     /// Reconnect: what the pool is still doing to the storage (a rescan waiting for the share)
-    /// is stopped, then it's unmounted from every server (the members first, the coordinator
-    /// last), each having LET_GO_SECS to let go, and mounted again as Repair does (the
-    /// coordinator first), so each server looks its address up afresh. With `address`, the
-    /// connections are made again with that server in between (NFS only). A server that doesn't
-    /// let go stops it there; the servers it had been taken off get it back.
-    fn reconnect_sr(&self, sr_ref: &str, address: Option<&str>) -> Result<Reconnected, ApiError>;
+    /// is stopped, then it's unmounted from every server, one at a time (the members first, the
+    /// coordinator last), and mounted again as Repair does (the coordinator first), so each
+    /// server looks its address up afresh. With `address`, the connections are made again with
+    /// that server in between (NFS only). How far it is goes into `live` as it goes.
+    ///
+    /// A server still waiting for the share at its old address doesn't let go: it's waited for
+    /// (the dialog shows how to free it, on its console), its unmount started again
+    /// FREED_WAIT after `live` says it was freed. Given up on after GIVE_UP_SECS with nothing
+    /// done, or when `live` asks to stop: the servers it had been taken off get it back.
+    fn reconnect_sr(&self, sr_ref: &str, address: Option<&str>, live: &ReconnectLive) -> Result<Reconnected, ApiError>;
     /// Gives a library the pool has no settings for any more (detached) new ones, on every server
     /// of the pool for shared storage (otherwise on the coordinator), and mounts it, keeping its
     /// discs and their descriptions. If the coordinator can't mount it, nothing is kept.
@@ -1430,39 +1531,211 @@ impl RealConnection {
         }
     }
 
-    /// Unplugs a storage's connection, waiting LET_GO_SECS at most: one still going then is asked
-    /// to stop, and is HELD. Noted in the watched job's details as one call (not each look at
+    /// Unplugs a storage's connection on server `host`, as Reconnect does (see `reconnect_sr`):
+    /// waited for while it's stuck, started again after a freeing, given up on (HELD) or stopped
+    /// (STOPPED) as `live` says. Noted in the watched job's details as one call (not each look at
     /// how it's going).
-    fn let_go(&self, pbd: &Value) -> Result<(), ApiError> {
+    fn let_go(&self, pbd: &Value, host: &str, live: &ReconnectLive) -> Result<(), ApiError> {
         said("PBD.unplug", &[pbd.clone()]);
         let began = Instant::now();
+        let give_up = Duration::from_secs(if cfg!(test) { 3 } else { GIVE_UP_SECS });
+        let freed_wait = if cfg!(test) { Duration::from_secs(1) } else { FREED_WAIT };
+        let status = |task: &str| self.call_raw("task.get_status", vec![json!(task)], 20_000).map(|v| val_str(&v)).unwrap_or_default();
+        let error = |task: &str| {
+            let info: Vec<String> = self.call_raw("task.get_error_info", vec![json!(task)], 20_000).ok().and_then(|v| v.as_array().map(|a| a.iter().map(val_str).collect())).unwrap_or_default();
+            ApiError { code: info.first().cloned().unwrap_or_else(|| "UNKNOWN".into()), details: info.into_iter().skip(1).collect() }
+        };
+        // asked to stop, and given a moment to
+        let cancel = |task: &str| {
+            let _ = self.call_raw("task.cancel", vec![json!(task)], 20_000);
+            let end = Instant::now() + Duration::from_secs(if cfg!(test) { 1 } else { 15 });
+            while Instant::now() < end && status(task) == "pending" {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        };
         let r = (|| {
-            let task = self.call_raw("Async.PBD.unplug", vec![pbd.clone()], 60_000)?.as_str().unwrap_or_default().to_string();
-            let end = Instant::now() + Duration::from_secs(if cfg!(test) { 3 } else { LET_GO_SECS });
+            let start = || self.call_raw("Async.PBD.unplug", vec![pbd.clone()], 60_000).map(|v| val_str(&v));
+            let mut task = start()?;
+            // the freeing last acted on, and since when it has waited (afresh after each)
+            let mut acted: Option<Instant> = None;
+            let mut waited = Instant::now();
             loop {
                 std::thread::sleep(Duration::from_secs(1));
-                let status = self.call_raw("task.get_status", vec![json!(task)], 20_000).map(|v| val_str(&v)).unwrap_or_default();
-                let done = match status.as_str() {
-                    "success" => Some(Ok(Value::Null)),
-                    "failure" => {
-                        let info: Vec<String> = self.call_raw("task.get_error_info", vec![json!(task)], 20_000).ok().and_then(|v| v.as_array().map(|a| a.iter().map(val_str).collect())).unwrap_or_default();
-                        Some(Err(ApiError { code: info.first().cloned().unwrap_or_else(|| "UNKNOWN".into()), details: info.into_iter().skip(1).collect() }))
+                let done = match status(&task).as_str() {
+                    "success" => Some(Ok(())),
+                    // (started again after a freeing, while the stuck one still held it)
+                    "failure" if acted.is_some() && error(&task).code == "OTHER_OPERATION_IN_PROGRESS" && waited.elapsed() < give_up => {
+                        let _ = self.call_raw("task.destroy", vec![json!(task)], 20_000);
+                        std::thread::sleep(Duration::from_secs(2));
+                        task = start()?;
+                        None
                     }
+                    "failure" => Some(Err(error(&task))),
                     "cancelled" => Some(Err(ApiError { code: HELD.into(), details: vec![] })),
-                    _ if Instant::now() >= end => {
-                        let _ = self.call_raw("task.cancel", vec![json!(task)], 20_000);
-                        return Err(ApiError { code: HELD.into(), details: vec![] });
-                    }
                     _ => None,
                 };
                 if let Some(r) = done {
                     let _ = self.call_raw("task.destroy", vec![json!(task)], 20_000);
                     return r;
                 }
+                let (stop, freed) = {
+                    let l = live.lock().unwrap();
+                    (l.stop, l.server(host).and_then(|x| x.freed))
+                };
+                // freed on its console and still waiting: the stuck unmount may never notice, so a
+                // new one goes (a freed server lets go at once)
+                if let Some(f) = freed.filter(|f| !stop && Some(*f) != acted && f.elapsed() >= freed_wait) {
+                    acted = Some(f);
+                    waited = Instant::now();
+                    note("Freed on its console: unmounting it again");
+                    cancel(&task);
+                    if status(&task) == "success" {
+                        let _ = self.call_raw("task.destroy", vec![json!(task)], 20_000);
+                        return Ok(());
+                    }
+                    let _ = self.call_raw("task.destroy", vec![json!(task)], 20_000);
+                    task = start()?;
+                    let mut l = live.lock().unwrap();
+                    if let Some(x) = l.servers.iter_mut().find(|x| x.host == host) {
+                        x.retries += 1;
+                        x.since = Instant::now();
+                    }
+                    continue;
+                }
+                if stop || waited.elapsed() >= give_up {
+                    cancel(&task);
+                    // (it may have let go meanwhile)
+                    let r = if status(&task) == "success" { Ok(()) } else { Err(ApiError { code: if stop { STOPPED } else { HELD }.into(), details: vec![] }) };
+                    let _ = self.call_raw("task.destroy", vec![json!(task)], 20_000);
+                    return r;
+                }
             }
         })();
-        answered(&r, began.elapsed());
-        r.map(|_| ())
+        answered(&r.clone().map(|_| Value::Null), began.elapsed());
+        r
+    }
+
+    /// Mounts a storage again where it isn't (see `Connection::repair_sr`); with `lv`, each
+    /// server's mounting shown there as it goes.
+    fn mount_again(&self, sr: &str, lv: Option<&ReconnectLive>) -> Result<Vec<(String, Result<(), ApiError>)>, ApiError> {
+        let t = 30_000;
+        let coordinator = self.all("pool", t)?.values().map(|p| s(p, "master")).next().unwrap_or_default();
+        let hosts = self.all("host", t)?;
+        let metrics = self.all("host_metrics", t)?;
+        let live = |h: &str| hosts.get(h).and_then(|r| metrics.get(&s(r, "metrics"))).map_or(true, |m| m.get("live").map_or(true, |x| x.as_bool().unwrap_or(true)));
+        let name = |h: &str| hosts.get(h).map(|r| s(r, "name_label")).unwrap_or_else(|| h.to_string());
+        let shared = self.call("SR.get_shared", vec![json!(sr)], t)?.as_bool().unwrap_or(false);
+        let show = |h: &str, step: Step| {
+            if let Some(lv) = lv {
+                lv.lock().unwrap().set(h, &name(h), step);
+            }
+        };
+        // (connection, server, mounted)
+        let mut pbds: Vec<(Value, String, bool)> = vec![];
+        let mut config = Value::Null;
+        for p in self.call("SR.get_PBDs", vec![json!(sr)], t)?.as_array().cloned().unwrap_or_default() {
+            let r = self.call("PBD.get_record", vec![p.clone()], t)?;
+            if config.is_null() {
+                config = r.get("device_config").cloned().unwrap_or(Value::Null);
+            }
+            pbds.push((p, s(&r, "host"), b(&r, "currently_attached")));
+        }
+        if pbds.is_empty() {
+            return Err(ApiError { code: "SR_HAS_NO_PBDS".into(), details: vec![sr.to_string()] });
+        }
+        let mut out = vec![];
+        if shared {
+            let without: Vec<String> = hosts.keys().filter(|h| !pbds.iter().any(|p| &p.1 == *h)).cloned().collect();
+            for h in &without {
+                let rec = json!({ "host": h, "SR": sr, "device_config": config, "other_config": {} });
+                match self.call("PBD.create", vec![rec], t) {
+                    Ok(p) => pbds.push((p, h.clone(), false)),
+                    Err(e) => {
+                        show(h, Step::Failed(e.message()));
+                        out.push((name(h), Err(e)));
+                    }
+                }
+            }
+        }
+        pbds.retain(|p| !p.2 && live(&p.1));
+        pbds.sort_by_key(|p| p.1 != coordinator);
+        for (p, h, _) in pbds {
+            show(&h, Step::Mounting);
+            // mounting a share that doesn't answer can take a minute or two to give up
+            let r = self.call("PBD.plug", vec![p], 180_000).map(|_| ());
+            show(&h, r.as_ref().map_or_else(|e| Step::Failed(e.message()), |_| Step::Back));
+            let stop = r.is_err() && h == coordinator && shared;
+            out.push((name(&h), r));
+            if stop {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Reconnect (see `Connection::reconnect_sr`).
+    fn reconnect(&self, sr: &str, address: Option<&str>, lv: &ReconnectLive) -> Result<Reconnected, ApiError> {
+        let t = 30_000;
+        let coordinator = self.all("pool", t)?.values().map(|p| s(p, "master")).next().unwrap_or_default();
+        let hosts = self.all("host", t)?;
+        let metrics = self.all("host_metrics", t)?;
+        let live = |h: &str| hosts.get(h).and_then(|r| metrics.get(&s(r, "metrics"))).map_or(true, |m| m.get("live").map_or(true, |x| x.as_bool().unwrap_or(true)));
+        let name = |h: &str| hosts.get(h).map(|r| s(r, "name_label")).unwrap_or_else(|| h.to_string());
+        // what the pool is still doing to it (a rescan waiting for the share) holds it: asked to
+        // stop, and given a few seconds to
+        let busy = || self.call_raw("SR.get_current_operations", vec![json!(sr)], t).ok().and_then(|o| o.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>())).unwrap_or_default();
+        let tasks = busy();
+        if !tasks.is_empty() {
+            for task in &tasks {
+                let _ = self.call("task.cancel", vec![json!(task)], t);
+            }
+            let end = Instant::now() + Duration::from_secs(if cfg!(test) { 2 } else { 15 });
+            while Instant::now() < end && !busy().is_empty() {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        }
+        // (connection, server, mounted)
+        let mut pbds: Vec<(Value, String, bool)> = vec![];
+        for p in self.call("SR.get_PBDs", vec![json!(sr)], t)?.as_array().cloned().unwrap_or_default() {
+            let r = self.call("PBD.get_record", vec![p.clone()], t)?;
+            pbds.push((p, s(&r, "host"), b(&r, "currently_attached")));
+        }
+        if pbds.is_empty() {
+            return Err(ApiError { code: "SR_HAS_NO_PBDS".into(), details: vec![sr.to_string()] });
+        }
+        // a new address needs every connection: none can be on a server that's off
+        if address.is_some() {
+            if let Some(p) = pbds.iter().find(|p| p.2 && !live(&p.1)) {
+                return Err(ApiError::other(format!("{} is off or isn't answering, so its connection to the storage can't be given a new address. Turn it on (or Reconnect without changing the address), then try again.", name(&p.1))));
+            }
+        }
+        // taken off the members first: the pool's coordinator lets go of shared storage last
+        let mut order: Vec<&(Value, String, bool)> = pbds.iter().filter(|p| p.2 && live(&p.1)).collect();
+        order.sort_by_key(|p| p.1 == coordinator);
+        {
+            let mut l = lv.lock().unwrap();
+            l.servers = order.iter().map(|p| LiveServer { host: p.1.clone(), name: name(&p.1), coordinator: p.1 == coordinator, step: Step::Mounted, since: Instant::now(), freed: None, retries: 0 }).collect();
+            l.stage = Stage::Unmounting;
+        }
+        let mut out = Reconnected::default();
+        for (p, h, _) in order {
+            lv.lock().unwrap().set(h, &name(h), Step::LettingGo);
+            match self.let_go(p, h, lv) {
+                Ok(()) => lv.lock().unwrap().set(h, &name(h), Step::Unmounted),
+                Err(e) => {
+                    lv.lock().unwrap().set(h, &name(h), Step::Held);
+                    out.held = Some((name(h), e));
+                    break;
+                }
+            }
+        }
+        if let (None, Some(a)) = (&out.held, address) {
+            lv.lock().unwrap().stage = Stage::Readdressing;
+            out.address = self.readdress(sr, a).err();
+        }
+        lv.lock().unwrap().stage = Stage::Mounting;
+        out.mounts = self.mount_again(sr, Some(lv))?;
+        Ok(out)
     }
 
     /// Makes each of a storage's connections (all unplugged) again with its server's address
@@ -2716,101 +2989,13 @@ impl Connection for RealConnection {
         self.call("SR.forget", vec![json!(sr_ref)], t).map(|_| ())
     }
     fn repair_sr(&self, sr: &str) -> Result<Vec<(String, Result<(), ApiError>)>, ApiError> {
-        let t = 30_000;
-        let coordinator = self.all("pool", t)?.values().map(|p| s(p, "master")).next().unwrap_or_default();
-        let hosts = self.all("host", t)?;
-        let metrics = self.all("host_metrics", t)?;
-        let live = |h: &str| hosts.get(h).and_then(|r| metrics.get(&s(r, "metrics"))).map_or(true, |m| m.get("live").map_or(true, |x| x.as_bool().unwrap_or(true)));
-        let name = |h: &str| hosts.get(h).map(|r| s(r, "name_label")).unwrap_or_else(|| h.to_string());
-        let shared = self.call("SR.get_shared", vec![json!(sr)], t)?.as_bool().unwrap_or(false);
-        // (connection, server, mounted)
-        let mut pbds: Vec<(Value, String, bool)> = vec![];
-        let mut config = Value::Null;
-        for p in self.call("SR.get_PBDs", vec![json!(sr)], t)?.as_array().cloned().unwrap_or_default() {
-            let r = self.call("PBD.get_record", vec![p.clone()], t)?;
-            if config.is_null() {
-                config = r.get("device_config").cloned().unwrap_or(Value::Null);
-            }
-            pbds.push((p, s(&r, "host"), b(&r, "currently_attached")));
-        }
-        if pbds.is_empty() {
-            return Err(ApiError { code: "SR_HAS_NO_PBDS".into(), details: vec![sr.to_string()] });
-        }
-        let mut out = vec![];
-        if shared {
-            let without: Vec<String> = hosts.keys().filter(|h| !pbds.iter().any(|p| &p.1 == *h)).cloned().collect();
-            for h in &without {
-                let rec = json!({ "host": h, "SR": sr, "device_config": config, "other_config": {} });
-                match self.call("PBD.create", vec![rec], t) {
-                    Ok(p) => pbds.push((p, h.clone(), false)),
-                    Err(e) => out.push((name(h), Err(e))),
-                }
-            }
-        }
-        pbds.retain(|p| !p.2 && live(&p.1));
-        pbds.sort_by_key(|p| p.1 != coordinator);
-        for (p, h, _) in pbds {
-            // mounting a share that doesn't answer can take a minute or two to give up
-            let r = self.call("PBD.plug", vec![p], 180_000).map(|_| ());
-            let stop = r.is_err() && h == coordinator && shared;
-            out.push((name(&h), r));
-            if stop {
-                break;
-            }
-        }
-        Ok(out)
+        self.mount_again(sr, None)
     }
 
-    fn reconnect_sr(&self, sr: &str, address: Option<&str>) -> Result<Reconnected, ApiError> {
-        let t = 30_000;
-        let coordinator = self.all("pool", t)?.values().map(|p| s(p, "master")).next().unwrap_or_default();
-        let hosts = self.all("host", t)?;
-        let metrics = self.all("host_metrics", t)?;
-        let live = |h: &str| hosts.get(h).and_then(|r| metrics.get(&s(r, "metrics"))).map_or(true, |m| m.get("live").map_or(true, |x| x.as_bool().unwrap_or(true)));
-        let name = |h: &str| hosts.get(h).map(|r| s(r, "name_label")).unwrap_or_else(|| h.to_string());
-        // what the pool is still doing to it (a rescan waiting for the share) holds it: asked to
-        // stop, and given a few seconds to
-        let busy = || self.call_raw("SR.get_current_operations", vec![json!(sr)], t).ok().and_then(|o| o.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>())).unwrap_or_default();
-        let tasks = busy();
-        if !tasks.is_empty() {
-            for task in &tasks {
-                let _ = self.call("task.cancel", vec![json!(task)], t);
-            }
-            let end = Instant::now() + Duration::from_secs(if cfg!(test) { 2 } else { 15 });
-            while Instant::now() < end && !busy().is_empty() {
-                std::thread::sleep(Duration::from_secs(1));
-            }
-        }
-        // (connection, server, mounted)
-        let mut pbds: Vec<(Value, String, bool)> = vec![];
-        for p in self.call("SR.get_PBDs", vec![json!(sr)], t)?.as_array().cloned().unwrap_or_default() {
-            let r = self.call("PBD.get_record", vec![p.clone()], t)?;
-            pbds.push((p, s(&r, "host"), b(&r, "currently_attached")));
-        }
-        if pbds.is_empty() {
-            return Err(ApiError { code: "SR_HAS_NO_PBDS".into(), details: vec![sr.to_string()] });
-        }
-        // a new address needs every connection: none can be on a server that's off
-        if address.is_some() {
-            if let Some(p) = pbds.iter().find(|p| p.2 && !live(&p.1)) {
-                return Err(ApiError::other(format!("{} is off or isn't answering, so its connection to the storage can't be given a new address. Turn it on (or Reconnect without changing the address), then try again.", name(&p.1))));
-            }
-        }
-        // taken off the members first: the pool's coordinator lets go of shared storage last
-        let mut order: Vec<&(Value, String, bool)> = pbds.iter().filter(|p| p.2 && live(&p.1)).collect();
-        order.sort_by_key(|p| p.1 == coordinator);
-        let mut out = Reconnected::default();
-        for (p, h, _) in order {
-            if let Err(e) = self.let_go(p) {
-                out.held = Some((name(h), e));
-                break;
-            }
-        }
-        if let (None, Some(a)) = (&out.held, address) {
-            out.address = self.readdress(sr, a).err();
-        }
-        out.mounts = self.repair_sr(sr)?;
-        Ok(out)
+    fn reconnect_sr(&self, sr: &str, address: Option<&str>, lv: &ReconnectLive) -> Result<Reconnected, ApiError> {
+        let r = self.reconnect(sr, address, lv);
+        lv.lock().unwrap().stage = Stage::Ended;
+        r
     }
 
     fn reattach_sr(&self, sr: &str, lib: &IsoLibrary) -> Result<(), ApiError> {
@@ -4736,7 +4921,113 @@ pub struct DemoConnection {
     copies: Mutex<HashMap<String, Instant>>,
 }
 
+/// What was run on the demo's pretend server consoles: (the console's VM, the line), so a server
+/// holding storage in the demo's Reconnect can be freed as a real one is.
+static DEMO_RAN: Mutex<Vec<(String, String)>> = Mutex::new(vec![]);
+
+/// A line run on the demo's pretend console of `vm` (a server's control domain, or a VM).
+pub fn demo_console_ran(vm: &str, line: &str) {
+    DEMO_RAN.lock().unwrap().push((vm.to_string(), line.trim().to_string()));
+}
+
+/// Whether the command that frees storage `uuid` was run on that console.
+fn demo_freed(vm: &str, uuid: &str) -> bool {
+    DEMO_RAN.lock().unwrap().iter().any(|(v, l)| v == vm && l.starts_with("umount") && l.contains(uuid))
+}
+
 impl DemoConnection {
+    /// Reconnect, pretended (see `reconnect_sr`).
+    fn demo_reconnect(&self, sr_ref: &str, address: Option<&str>, lv: &ReconnectLive) -> Result<Reconnected, ApiError> {
+        said("SR.get_current_operations", &[json!(sr_ref)]);
+        std::thread::sleep(Duration::from_millis(500));
+        let (order, names, users, uuid) = {
+            let d = self.data.lock().unwrap();
+            let x = d.sr(sr_ref).ok_or_else(|| ApiError { code: "HANDLE_INVALID".into(), details: vec!["SR".into(), sr_ref.into()] })?;
+            if x.links.is_empty() {
+                return Err(ApiError { code: "SR_HAS_NO_PBDS".into(), details: vec![sr_ref.into()] });
+            }
+            // (server, the coordinator, its console's VM)
+            let mut order: Vec<(String, bool, String)> = x.links.iter().filter(|l| l.1).filter_map(|l| d.host(&l.0)).filter(|h| h.is_up()).map(|h| (h.rref.clone(), h.is_master, h.control_domain.clone())).collect();
+            order.sort_by_key(|h| h.1);
+            let names: HashMap<String, String> = d.hosts.iter().map(|h| (h.rref.clone(), h.name.clone())).collect();
+            // the servers where a running VM has a disk (or disc) on it, and those disks
+            let mut users: Vec<(String, String)> = d
+                .vms
+                .iter()
+                .filter(|v| matches!(v.power, PowerState::Running | PowerState::Paused))
+                .flat_map(|v| v.disks.iter().filter(|k| k.sr == sr_ref).map(|k| (v.host.clone().unwrap_or_default(), k.vdi.clone())))
+                .collect();
+            // (a library's discs in running VMs' DVD drives: on the coordinator, for want of better)
+            let master = d.hosts.iter().find(|h| h.is_master).map(|h| h.rref.clone()).unwrap_or_default();
+            let running = |name: &str| d.vms.iter().any(|v| v.name == name && matches!(v.power, PowerState::Running | PowerState::Paused));
+            users.extend(x.files.iter().filter(|f| f.in_drives.iter().any(|v| running(&v.0))).map(|f| (master.clone(), f.vdi.clone())));
+            (order, names, users, x.uuid.clone())
+        };
+        let held_here = std::env::var("SVM_DEMO_HELD").map_or(false, |v| v.split(',').any(|r| r.trim() == sr_ref));
+        {
+            let mut l = lv.lock().unwrap();
+            l.servers = order.iter().map(|(h, master, _)| LiveServer { host: h.clone(), name: names[h].clone(), coordinator: *master, step: Step::Mounted, since: Instant::now(), freed: None, retries: 0 }).collect();
+            l.stage = Stage::Unmounting;
+        }
+        let mut out = Reconnected::default();
+        let mut off: Vec<String> = vec![];
+        for (h, _, console) in &order {
+            lv.lock().unwrap().set(h, &names[h], Step::LettingGo);
+            said("PBD.unplug", &[json!(format!("{}-pbd-{}", sr_ref, h))]);
+            std::thread::sleep(Duration::from_millis(700));
+            let busy: Vec<String> = users.iter().filter(|u| &u.0 == h).map(|u| u.1.clone()).collect();
+            let mut held = (!busy.is_empty()).then(|| ApiError { code: "VDI_IN_USE".into(), details: busy });
+            if held.is_none() && held_here {
+                let began = Instant::now();
+                while !demo_freed(console, &uuid) {
+                    if lv.lock().unwrap().stop {
+                        held = Some(ApiError { code: STOPPED.into(), details: vec![] });
+                        break;
+                    }
+                    if began.elapsed() >= Duration::from_secs(GIVE_UP_SECS) {
+                        held = Some(ApiError { code: HELD.into(), details: vec![] });
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+                if held.is_none() {
+                    std::thread::sleep(Duration::from_millis(800));
+                }
+            }
+            if let Some(e) = held {
+                lv.lock().unwrap().set(h, &names[h], Step::Held);
+                out.held = Some((names[h].clone(), e));
+                break;
+            }
+            lv.lock().unwrap().set(h, &names[h], Step::Unmounted);
+            off.push(h.clone());
+        }
+        if out.held.is_none() {
+            if let Some(a) = address {
+                lv.lock().unwrap().stage = Stage::Readdressing;
+                said("PBD.create", &[json!({ "SR": sr_ref, "device_config": { "server": a } })]);
+                std::thread::sleep(Duration::from_millis(600));
+                if let Some(x) = self.data.lock().unwrap().srs.iter_mut().find(|x| x.rref == sr_ref) {
+                    x.location = with_host(&x.location, a);
+                }
+            }
+            if let Some(x) = self.data.lock().unwrap().srs.iter_mut().find(|x| x.rref == sr_ref) {
+                x.ops.clear();
+            }
+        }
+        lv.lock().unwrap().stage = Stage::Mounting;
+        let mut again: Vec<&String> = off.iter().collect();
+        again.sort_by_key(|h| !order.iter().any(|o| &o.0 == *h && o.1));
+        for h in again {
+            lv.lock().unwrap().set(h, &names[h], Step::Mounting);
+            said("PBD.plug", &[json!(format!("{}-pbd-{}", sr_ref, h))]);
+            std::thread::sleep(Duration::from_millis(600));
+            lv.lock().unwrap().set(h, &names[h], Step::Back);
+            out.mounts.push((names[h].clone(), Ok(())));
+        }
+        Ok(out)
+    }
+
     /// A server's VMs leave it: those on its own storage (or with nowhere to go) stop, the others
     /// move to another server that's on.
     fn host_off(&self, host: &str) -> Result<(), ApiError> {
@@ -5935,67 +6226,13 @@ impl Connection for DemoConnection {
         Ok(out)
     }
     /// Takes it off each server and mounts it again in a few seconds. A running VM with a disk
-    /// on it holds it on its server (as the server would); the storage named in SVM_DEMO_HELD
-    /// is held by the coordinator, as one whose mount still waits for the share's old address.
-    fn reconnect_sr(&self, sr_ref: &str, address: Option<&str>) -> Result<Reconnected, ApiError> {
-        said("SR.get_current_operations", &[json!(sr_ref)]);
-        let (order, names, users) = {
-            let d = self.data.lock().unwrap();
-            let x = d.sr(sr_ref).ok_or_else(|| ApiError { code: "HANDLE_INVALID".into(), details: vec!["SR".into(), sr_ref.into()] })?;
-            if x.links.is_empty() {
-                return Err(ApiError { code: "SR_HAS_NO_PBDS".into(), details: vec![sr_ref.into()] });
-            }
-            let mut order: Vec<(String, bool)> = x.links.iter().filter(|l| l.1).filter_map(|l| d.host(&l.0)).filter(|h| h.is_up()).map(|h| (h.rref.clone(), h.is_master)).collect();
-            order.sort_by_key(|h| h.1);
-            let names: HashMap<String, String> = d.hosts.iter().map(|h| (h.rref.clone(), h.name.clone())).collect();
-            // the servers where a running VM has a disk (or disc) on it, and those disks
-            let mut users: Vec<(String, String)> = d
-                .vms
-                .iter()
-                .filter(|v| matches!(v.power, PowerState::Running | PowerState::Paused))
-                .flat_map(|v| v.disks.iter().filter(|k| k.sr == sr_ref).map(|k| (v.host.clone().unwrap_or_default(), k.vdi.clone())))
-                .collect();
-            // (a library's discs in running VMs' DVD drives: on the coordinator, for want of better)
-            let master = d.hosts.iter().find(|h| h.is_master).map(|h| h.rref.clone()).unwrap_or_default();
-            let running = |name: &str| d.vms.iter().any(|v| v.name == name && matches!(v.power, PowerState::Running | PowerState::Paused));
-            users.extend(x.files.iter().filter(|f| f.in_drives.iter().any(|v| running(&v.0))).map(|f| (master.clone(), f.vdi.clone())));
-            (order, names, users)
-        };
-        let held_here = std::env::var("SVM_DEMO_HELD").map_or(false, |v| v.split(',').any(|r| r.trim() == sr_ref));
-        let mut out = Reconnected::default();
-        let mut off: Vec<String> = vec![];
-        for (h, master) in &order {
-            said("PBD.unplug", &[json!(format!("{}-pbd-{}", sr_ref, h))]);
-            std::thread::sleep(Duration::from_millis(700));
-            let busy: Vec<String> = users.iter().filter(|u| &u.0 == h).map(|u| u.1.clone()).collect();
-            if !busy.is_empty() {
-                out.held = Some((names[h].clone(), ApiError { code: "VDI_IN_USE".into(), details: busy }));
-                break;
-            }
-            if held_here && *master {
-                std::thread::sleep(Duration::from_millis(1500));
-                out.held = Some((names[h].clone(), ApiError { code: HELD.into(), details: vec![] }));
-                break;
-            }
-            off.push(h.clone());
-        }
-        let mut d = self.data.lock().unwrap();
-        let Some(x) = d.srs.iter_mut().find(|x| x.rref == sr_ref) else { return Ok(out) };
-        if out.held.is_none() {
-            x.ops.clear();
-            if let Some(a) = address {
-                said("PBD.create", &[json!({ "SR": sr_ref, "device_config": { "server": a } })]);
-                x.location = with_host(&x.location, a);
-            }
-        }
-        let mut again: Vec<&String> = off.iter().collect();
-        again.sort_by_key(|h| !order.iter().any(|o| &o.0 == *h && o.1));
-        for h in again {
-            said("PBD.plug", &[json!(format!("{}-pbd-{}", sr_ref, h))]);
-            std::thread::sleep(Duration::from_millis(500));
-            out.mounts.push((names[h].clone(), Ok(())));
-        }
-        Ok(out)
+    /// on it holds it on its server (as the server would). The storage named in SVM_DEMO_HELD is
+    /// held by every server, as one whose mount still waits for the share's old address, until
+    /// its command is run on that server's console (the demo's pretend one), or Stop.
+    fn reconnect_sr(&self, sr_ref: &str, address: Option<&str>, lv: &ReconnectLive) -> Result<Reconnected, ApiError> {
+        let r = self.demo_reconnect(sr_ref, address, lv);
+        lv.lock().unwrap().stage = Stage::Ended;
+        r
     }
     fn reattach_sr(&self, sr_ref: &str, lib: &IsoLibrary) -> Result<(), ApiError> {
         said("PBD.create", &[json!({ "SR": sr_ref, "device_config": { "location": lib.location, "cifspassword": lib.password } })]);
@@ -7796,7 +8033,7 @@ mod tests {
     #[test]
     fn reconnect_unmounts_and_mounts_again() {
         let (c, pool) = fake_pool(&[]);
-        let r = c.reconnect_sr("sr", None).unwrap();
+        let r = c.reconnect_sr("sr", None, &Live::new()).unwrap();
         assert!(r.held.is_none() && r.address.is_none(), "{:?}", r);
         assert_eq!(r.mounts.iter().map(|m| (m.0.as_str(), m.1.is_ok())).collect::<Vec<_>>(), vec![("tico", true), ("godofredo", true)], "the coordinator first");
         let p = pool.lock().unwrap();
@@ -7807,9 +8044,64 @@ mod tests {
     }
 
     #[test]
+    fn reconnect_says_how_far_it_is() {
+        let (c, _pool) = fake_pool(&[]);
+        let lv = Live::new();
+        c.reconnect_sr("sr", None, &lv).unwrap();
+        let l = lv.lock().unwrap();
+        assert_eq!(l.stage, Stage::Ended);
+        let shown: Vec<(&str, bool, &Step)> = l.servers.iter().map(|x| (x.name.as_str(), x.coordinator, &x.step)).collect();
+        assert_eq!(shown, vec![("godofredo", false, &Step::Back), ("tico", true, &Step::Back)], "the order they let go in");
+    }
+
+    #[test]
+    fn reconnect_goes_on_once_a_server_is_freed() {
+        // the member's mount waits for the old address: freed on its console, its unmount (still
+        // stuck) is asked to stop and started again, and lets go
+        let (c, pool) = fake_pool(&["b"]);
+        let lv = Live::new();
+        let (p, l) = (pool.clone(), lv.clone());
+        let freer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1500));
+            p.lock().unwrap().held.clear();
+            let mut l = l.lock().unwrap();
+            assert_eq!(l.servers[0].step, Step::LettingGo, "still at it: {:?}", l.servers);
+            l.servers.iter_mut().find(|x| x.host == "b").unwrap().freed = Some(Instant::now());
+        });
+        let r = c.reconnect_sr("sr", None, &lv).unwrap();
+        freer.join().unwrap();
+        assert!(r.held.is_none(), "{:?}", r);
+        assert_eq!(r.mounts.len(), 2);
+        let p = pool.lock().unwrap();
+        assert!(p.pbds.iter().all(|x| x.2));
+        let unplugs = p.log.iter().filter(|l| l.as_str() == "Async.PBD.unplug pbd-b").count();
+        assert_eq!(unplugs, 2, "started again: {:?}", p.log);
+        assert_eq!(lv.lock().unwrap().servers[0].retries, 1);
+    }
+
+    #[test]
+    fn reconnect_stops_when_asked() {
+        let (c, pool) = fake_pool(&["b"]);
+        let lv = Live::new();
+        let l = lv.clone();
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1200));
+            l.lock().unwrap().stop = true;
+        });
+        let began = Instant::now();
+        let r = c.reconnect_sr("sr", None, &lv).unwrap();
+        stopper.join().unwrap();
+        assert!(began.elapsed() < Duration::from_secs(3), "before giving up by itself");
+        assert_eq!(r.held.as_ref().map(|h| (h.0.as_str(), h.1.code.as_str())), Some(("godofredo", STOPPED)));
+        assert!(r.mounts.is_empty(), "nothing was taken off");
+        assert!(pool.lock().unwrap().pbds.iter().all(|x| x.2));
+        assert_eq!(lv.lock().unwrap().servers.iter().map(|x| &x.step).collect::<Vec<_>>(), vec![&Step::Held, &Step::Mounted]);
+    }
+
+    #[test]
     fn reconnect_with_a_new_address() {
         let (c, pool) = fake_pool(&[]);
-        let r = c.reconnect_sr("sr", Some("10.0.0.9")).unwrap();
+        let r = c.reconnect_sr("sr", Some("10.0.0.9"), &Live::new()).unwrap();
         assert!(r.held.is_none() && r.address.is_none(), "{:?}", r);
         let p = pool.lock().unwrap();
         assert_eq!(p.pbds.len(), 2);
@@ -7824,7 +8116,7 @@ mod tests {
     fn reconnect_stops_at_a_server_that_holds_on() {
         // the coordinator's mount still waits for the old address: the member gets it back
         let (c, pool) = fake_pool(&["a"]);
-        let r = c.reconnect_sr("sr", Some("10.0.0.9")).unwrap();
+        let r = c.reconnect_sr("sr", Some("10.0.0.9"), &Live::new()).unwrap();
         let (host, e) = r.held.clone().unwrap();
         assert_eq!((host.as_str(), e.code.as_str()), ("tico", HELD));
         assert!(r.address.is_none(), "not tried");
@@ -7838,7 +8130,7 @@ mod tests {
     fn reconnect_to_an_address_that_fails() {
         // the new address doesn't answer: unmounted, with the new address, for another go
         let (c, pool) = fake_pool(&[]);
-        let r = c.reconnect_sr("sr", Some("gone")).unwrap();
+        let r = c.reconnect_sr("sr", Some("gone"), &Live::new()).unwrap();
         assert!(r.held.is_none() && r.address.is_none());
         assert_eq!(r.mounts.len(), 1, "the coordinator's failed: the members aren't tried");
         assert!(r.mounts[0].1.is_err());
@@ -7884,7 +8176,7 @@ mod tests {
         assert!(stuck());
         // the Web Server and Database run on demo-host-01 (the coordinator): it holds on to it, and
         // demo-host-02 gets it back
-        let r = c.reconnect_sr("sr-nfs", None).unwrap();
+        let r = c.reconnect_sr("sr-nfs", None, &Live::new()).unwrap();
         assert_eq!(r.held.as_ref().map(|h| (h.0.as_str(), h.1.code.as_str())), Some(("demo-host-01", "VDI_IN_USE")));
         assert_eq!(r.mounts.iter().map(|m| m.0.as_str()).collect::<Vec<_>>(), vec!["demo-host-02"]);
         assert!(stuck(), "still not answering");
@@ -7892,11 +8184,39 @@ mod tests {
         for v in c.data.lock().unwrap().vms.iter_mut().filter(|v| v.rref == "vm-web" || v.rref == "vm-db") {
             v.power = PowerState::Halted;
         }
-        let r = c.reconnect_sr("sr-nfs", Some("10.20.0.15")).unwrap();
+        let r = c.reconnect_sr("sr-nfs", Some("10.20.0.15"), &Live::new()).unwrap();
         assert!(r.held.is_none());
         assert_eq!(r.mounts.iter().map(|m| m.0.as_str()).collect::<Vec<_>>(), vec!["demo-host-01", "demo-host-02"]);
         assert!(!stuck());
         assert_eq!(c.fetch(0).unwrap().sr("sr-nfs").unwrap().location, "10.20.0.15:/mnt/tank/vms");
+        // every server still waiting for the share's old address: each holds it until the command
+        // is run on its console (a line typed at its login prompt doesn't count)
+        std::env::set_var("SVM_DEMO_HELD", "sr-nfs");
+        let uuid = c.fetch(0).unwrap().sr("sr-nfs").unwrap().uuid.clone();
+        let lv = Live::new();
+        std::thread::scope(|sc| {
+        let job = sc.spawn(|| c.reconnect_sr("sr-nfs", None, &lv));
+        let wait_for = |host: &str| {
+            let end = Instant::now() + Duration::from_secs(10);
+            while lv.lock().unwrap().server(host).map(|x| x.step.clone()) != Some(Step::LettingGo) {
+                assert!(Instant::now() < end, "{:?}", lv.lock().unwrap().servers);
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            std::thread::sleep(Duration::from_millis(1200));
+            assert_eq!(lv.lock().unwrap().server(host).unwrap().step, Step::LettingGo, "held");
+        };
+        wait_for("host-b");
+        demo_console_ran("dom0-host-b", &format!("umount -f -l /run/sr-mount/{}", uuid));
+        wait_for("host-a");
+        assert_eq!(lv.lock().unwrap().server("host-b").unwrap().step, Step::Unmounted);
+        demo_console_ran("dom0-host-a", &format!("umount -f -l /run/sr-mount/{}", uuid));
+        let r = job.join().unwrap().unwrap();
+        std::env::remove_var("SVM_DEMO_HELD");
+        assert!(r.held.is_none(), "{:?}", r);
+        });
+        let l = lv.lock().unwrap();
+        assert_eq!(l.stage, Stage::Ended);
+        assert!(l.servers.iter().all(|x| x.step == Step::Back), "{:?}", l.servers);
     }
 
     fn tools(pv: Value, detected: bool) -> (bool, String) {
