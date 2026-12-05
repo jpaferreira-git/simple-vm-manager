@@ -37,6 +37,7 @@ mod host_overview;
 mod overview;
 mod performance;
 mod advisor_page;
+mod citrix_page;
 mod helper_page;
 mod snapshots;
 mod convert_page;
@@ -153,6 +154,8 @@ enum Msg {
     CitrixChecked { connect: bool, account: crate::citrix::Account, secret: String, result: Result<crate::citrix::Checked, String> },
     /// Something to know about the Citrix Cloud secret (it couldn't be saved…).
     CitrixNote(String),
+    /// The Citrix DaaS site read (for this client ID): what it has, or why not.
+    CitrixRead { client: String, result: Result<crate::citrix::Snapshot, String> },
     IsoDone { sid: u32, lib: IsoLibrary, result: Result<(), ApiError> },
     /// New VM storage was made (its reference), or not; `log`: its entry in Activities.
     StorageDone { sid: u32, st: NfsStorage, log: usize, result: Result<String, ApiError> },
@@ -461,13 +464,16 @@ enum Tab {
     /// and the conversions under way.
     Convert,
     Conversions,
+    /// The Citrix DaaS site (the toolbar's Citrix Cloud, citrix_page.rs): its VDAs, Delivery
+    /// Groups, sessions and Cloud Connectors.
+    Citrix,
 }
 
 impl Tab {
     /// A page of All servers that a toolbar button opens: not a tab in its row too, the button
     /// shown pressed instead.
     fn on_toolbar(self) -> bool {
-        matches!(self, Tab::IsoLibrary | Tab::VmStorage | Tab::Templates | Tab::AllSnapshots | Tab::AllSchedules | Tab::Networks | Tab::Alerts | Tab::Logs | Tab::Convert | Tab::Conversions | Tab::Advisor)
+        matches!(self, Tab::IsoLibrary | Tab::VmStorage | Tab::Templates | Tab::AllSnapshots | Tab::AllSchedules | Tab::Networks | Tab::Alerts | Tab::Logs | Tab::Convert | Tab::Conversions | Tab::Advisor | Tab::Citrix)
     }
 
     fn label(self) -> &'static str {
@@ -497,6 +503,7 @@ impl Tab {
             // (under the VM Conversion page's name)
             Tab::Convert => "VMs",
             Tab::Conversions => "Conversions",
+            Tab::Citrix => "Citrix Cloud",
         }
     }
 }
@@ -617,6 +624,11 @@ enum Intent {
     ChangePassword(u32),
     /// The Alerts page (the toolbar's bell).
     Alerts,
+    /// The Citrix Cloud page (the toolbar's Citrix Cloud); its Connect (the Citrix Cloud dialog);
+    /// and the site read again now.
+    CitrixCloud,
+    CitrixConnect,
+    CitrixRefresh,
     /// Dismiss these alerts: each its pool and its message.
     DismissAlerts(Vec<(u32, String)>),
     /// The Alerts dialog for a VM, a server or a storage: its pool, XenAPI class, reference, name.
@@ -857,6 +869,8 @@ pub struct App {
     keychain: Option<bool>,
     /// The Citrix Cloud account (Settings), its secret and how it stands (citrix.rs).
     citrix: crate::citrix::Link,
+    /// Its DaaS site, as last read (the Citrix Cloud page, VMs' Citrix cards).
+    citrix_site: crate::citrix::Reading,
     /// Storage being rescanned, repaired or disconnected right now.
     sr_busy: HashSet<String>,
     /// Reconnect under way, by storage: its pool, how far it is, the new address asked for.
@@ -1037,6 +1051,7 @@ impl App {
             known_hosts: load_history(),
             keychain: None,
             citrix: crate::citrix::Link { account: if shot { None } else { crate::citrix::load_account() }, ..Default::default() },
+            citrix_site: Default::default(),
             saved: HashMap::new(),
             sr_busy: HashSet::new(),
             reconnects: HashMap::new(),
@@ -1767,6 +1782,7 @@ impl App {
         match result {
             Ok(c) => {
                 account.site = c.site.clone();
+                account.site_id = c.site_id.clone();
                 account.expires = c.expires;
                 let secret = c.renewed.clone().unwrap_or(secret);
                 if connect {
@@ -1786,13 +1802,18 @@ impl App {
                             }
                         }
                     });
-                    self.dialog = Dialog::Settings { startup: load_session() };
+                    // back to Settings when it was opened there; the page shows the site
+                    let back = matches!(&self.dialog, Dialog::Citrix(d) if d.from_settings);
+                    self.dialog = if back { Dialog::Settings { startup: load_session() } } else { Dialog::None };
+                    self.citrix_site = Default::default();
                 }
                 crate::citrix::save_account(Some(&account));
                 self.citrix.account = Some(account);
                 self.citrix.secret = Some(secret);
                 self.citrix.state = Some(Ok(()));
                 self.citrix.note = c.note;
+                // the site read at once
+                self.citrix_site.read_at = None;
             }
             Err(e) => {
                 if connect {
@@ -1814,6 +1835,36 @@ impl App {
         }
         crate::citrix::save_account(None);
         self.citrix = crate::citrix::Link { loaded: true, ..Default::default() };
+        self.citrix_site = Default::default();
+    }
+
+    /// Reads the Citrix DaaS site in the background, when one's connected and a read is due (see
+    /// `Reading::due`); `now`: whether or not one's due.
+    fn citrix_read(&mut self, now: bool, ctx: &egui::Context) {
+        let (Some(account), Some(secret)) = (self.citrix.account.clone(), self.citrix.secret.clone()) else { return };
+        if self.shot_path.is_some() || self.citrix_site.reading || account.site_id.is_empty() || !matches!(self.citrix.state, Some(Ok(()))) || !(now || self.citrix_site.due()) {
+            return;
+        }
+        self.citrix_site.reading = true;
+        let (tx, ctx, cache) = (self.tx.clone(), ctx.clone(), self.citrix_site.token.clone());
+        // the demo: a VDA on each Windows VM of the pools
+        let demo = std::env::var_os("SVM_DEMO_CITRIX").is_some().then(|| self.citrix_demo_vms());
+        std::thread::spawn(move || {
+            let result = match demo {
+                Some(vms) => {
+                    std::thread::sleep(Duration::from_millis(600));
+                    Ok(crate::citrix::demo_snapshot(&vms, unix_now()))
+                }
+                None => crate::citrix::Api::new(&account).and_then(|api| crate::citrix::read(&api, &account.client_id, &secret, &account.site_id, &cache, unix_now())).map_err(|e| e.text()),
+            };
+            let _ = tx.send(Msg::CitrixRead { client: account.client_id, result });
+            ctx.request_repaint();
+        });
+    }
+
+    /// The pools' Windows VMs (UUID, name, running), for the demo site's VDAs.
+    fn citrix_demo_vms(&self) -> Vec<(String, String, bool)> {
+        self.servers.iter().filter_map(|s| s.data.as_ref()).flat_map(|d| d.vms.iter()).filter(|v| v.os.contains("Windows")).map(|v| (v.uuid.clone(), v.name.clone(), v.power == PowerState::Running)).collect()
     }
 
     fn license_probe(&mut self, ctx: &egui::Context) {
@@ -4031,6 +4082,20 @@ impl App {
                 }
                 Msg::CitrixChecked { connect, account, secret, result } => self.citrix_checked(connect, account, secret, result, ctx),
                 Msg::CitrixNote(n) => self.citrix.note = Some(n),
+                Msg::CitrixRead { client, result } => {
+                    self.citrix_site.reading = false;
+                    // (an account changed or forgotten meanwhile: not its site)
+                    if self.citrix.account.as_ref().map_or(false, |a| a.client_id == client) {
+                        self.citrix_site.read_at = Some(Instant::now());
+                        match result {
+                            Ok(d) => {
+                                self.citrix_site.data = Some(d);
+                                self.citrix_site.error = None;
+                            }
+                            Err(e) => self.citrix_site.error = Some(e),
+                        }
+                    }
+                }
                 Msg::ActionDone { sid, vm, log, err, label, op, text } => {
                     if let Some(s) = self.server_mut(sid) {
                         s.busy.remove(&vm);
@@ -4920,6 +4985,21 @@ impl App {
                     self.select("root".into());
                     self.tab = Tab::Alerts;
                 }
+                Intent::CitrixCloud => {
+                    self.select("root".into());
+                    self.tab = Tab::Citrix;
+                }
+                Intent::CitrixConnect => self.dialog = Dialog::Citrix(Box::new(crate::citrix::CitrixDialog::new(&self.citrix))),
+                Intent::CitrixRefresh => {
+                    if self.citrix.state.is_some() && !matches!(self.citrix.state, Some(Ok(()))) {
+                        // a failed check first (the read follows it)
+                        if !self.citrix.checking {
+                            self.citrix_check(None, ctx);
+                        }
+                    } else {
+                        self.citrix_read(true, ctx);
+                    }
+                }
                 Intent::DismissAlerts(list) => self.dismiss_alerts(list, ctx),
                 Intent::AlertRules(sid, cls, obj, name, watched) => self.open_alert_rules(sid, cls, obj, name, watched, ctx),
                 Intent::NewTemplate => {
@@ -5090,11 +5170,12 @@ impl App {
         let pal = self.pal;
         // (A VM's power actions are next to its tabs: see tab_actions; the theme is in Settings.)
         // When the window is too narrow for every label, the app's name in the corner goes first;
-        // then buttons show only their icons (the label becomes a tooltip): Advisor first (rank
-        // 1), then New VM, ISO Library, VM Storage and the rest (rank 2), then Connect too.
+        // then buttons show only their icons (the label becomes a tooltip): Updates, Advisor and
+        // Citrix Cloud first (rank 1), then New VM, ISO Library, VM Storage and the rest (rank 2),
+        // then Connect too.
         let fits = |level: u8, name: bool| {
             let w = |l: &str, rank: u8| if level >= rank { 32.0 } else { tool_width(ui, l) } + 2.0;
-            let buttons: f32 = w("Connect", 3) + w("New VM", 2) + w("Convert", 2) + w("ISO Library", 2) + w("VM Storage", 2) + w("Templates", 2) + w("Snapshots", 2) + w("Networks", 2) + w("Updates", 2) + w("Advisor", 1) + w("Alerts", 2);
+            let buttons: f32 = w("Connect", 3) + w("New VM", 2) + w("Convert", 2) + w("ISO Library", 2) + w("VM Storage", 2) + w("Templates", 2) + w("Snapshots", 2) + w("Networks", 2) + w("Updates", 1) + w("Advisor", 1) + w("Citrix Cloud", 1) + w("Alerts", 2);
             36.0 + 40.0 + 10.0 + 16.0 + buttons + if name { 160.0 } else { 0.0 } <= ui.available_width() // 160: the app's name
         };
         let (level, with_name) = [(0, true), (0, false), (1, false), (2, true), (2, false), (3, true)].into_iter().find(|&(l, n)| fits(l, n)).unwrap_or((3, false));
@@ -5147,7 +5228,7 @@ impl App {
             // a pool's updates: a red dot when one has security updates waiting, a yellow one (the
             // network tiles' "out") when one has others, or a server to restart for them
             let worst = self.servers.iter().filter_map(|s| self.pool_update_status(s.id)).map(|st| st.1).filter(|st| matches!(st, Standing::Pending | Standing::Bad)).max();
-            let resp = tool_button(ui, "updates", "Updates", has_pool, false, compact(2), &pal);
+            let resp = tool_button(ui, "updates", "Updates", has_pool, false, compact(1), &pal);
             if let Some(st) = worst {
                 ui.painter().circle_filled(resp.rect.min + vec2(24.0, 6.0), 4.0, if st == Standing::Bad { pal.red } else { pal.orange });
             }
@@ -5173,6 +5254,16 @@ impl App {
             };
             if resp.on_hover_text(tip).clicked() {
                 out.push(Intent::Advisor);
+            }
+            // Citrix Cloud: a dot when something in the site needs attention (red), or it can't
+            // be read (orange)
+            let (dot, tip) = self.citrix_badge();
+            let resp = tool_button(ui, "citrix", "Citrix Cloud", true, on(Tab::Citrix), compact(1), &pal);
+            if let Some(col) = dot {
+                ui.painter().circle_filled(resp.rect.min + vec2(24.0, 6.0), 4.0, col);
+            }
+            if resp.on_hover_text(tip).clicked() {
+                out.push(Intent::CitrixCloud);
             }
             // alerts: a bell, with how many need attention (red when one's critical)
             let need: Vec<Severity> = self.alert_rows().into_iter().map(|r| r.sev).filter(|s| s.needs_attention()).collect();
@@ -6456,7 +6547,7 @@ impl App {
         let has_data = sel.sid.and_then(|id| self.server(id)).map_or(false, |s| s.data.is_some());
         match sel.kind {
             // (Logs, as History: the bell's page's second tab, and Activities' "All of it in History")
-            Kind::Root => vec![Tab::Home, Tab::IsoLibrary, Tab::VmStorage, Tab::Templates, Tab::AllSnapshots, Tab::AllSchedules, Tab::Networks, Tab::Logs, Tab::Alerts, Tab::Convert, Tab::Conversions, Tab::Advisor],
+            Kind::Root => vec![Tab::Home, Tab::IsoLibrary, Tab::VmStorage, Tab::Templates, Tab::AllSnapshots, Tab::AllSchedules, Tab::Networks, Tab::Logs, Tab::Alerts, Tab::Convert, Tab::Conversions, Tab::Advisor, Tab::Citrix],
             Kind::Category => vec![Tab::Home, Tab::Search, Tab::Logs],
             Kind::Sr if self.sr_of(sel).map_or(false, |(_, x)| x.is_iso()) => vec![Tab::General, Tab::IsoFiles, Tab::Logs],
             Kind::Folder if sel.rref.as_deref() == Some("nets") => vec![Tab::Networking],
@@ -9997,13 +10088,20 @@ impl App {
         }
         match citrix_settings {
             crate::citrix::SettingsAction::None => {}
-            crate::citrix::SettingsAction::Open => self.dialog = Dialog::Citrix(Box::new(crate::citrix::CitrixDialog::new(&self.citrix))),
+            crate::citrix::SettingsAction::Open => {
+                let mut d = crate::citrix::CitrixDialog::new(&self.citrix);
+                d.from_settings = true;
+                self.dialog = Dialog::Citrix(Box::new(d));
+            }
             crate::citrix::SettingsAction::Forget => self.citrix_forget(),
         }
         match citrix_action {
             crate::citrix::DialogAction::None => {}
-            // back to Settings, where it was opened
-            crate::citrix::DialogAction::Close => self.dialog = Dialog::Settings { startup: load_session() },
+            // back to Settings, when it was opened there
+            crate::citrix::DialogAction::Close => {
+                let back = matches!(&self.dialog, Dialog::Citrix(d) if d.from_settings);
+                self.dialog = if back { Dialog::Settings { startup: load_session() } } else { Dialog::None };
+            }
             crate::citrix::DialogAction::Connect(a, typed) => {
                 if let Some(secret) = typed.or_else(|| self.citrix.secret.clone()) {
                     if let Dialog::Citrix(d) = &mut self.dialog {
@@ -10351,6 +10449,8 @@ impl eframe::App for App {
         if self.shot_path.is_none() && !self.citrix.checking && self.citrix.secret.is_some() && self.citrix.checked_at.map_or(true, |t| t.elapsed() > Duration::from_secs(again)) {
             self.citrix_check(None, ctx);
         }
+        self.citrix_read(false, ctx);
+        self.citrix_relink();
         self.poll_messages(ctx);
         self.note_app_alerts();
         self.reconnect_needs_you(ctx);
@@ -10728,7 +10828,7 @@ impl eframe::App for App {
                     // Settings with a Citrix Cloud account connected; its dialog, how to make one,
                     // and a refused secret
                     self.keychain = Some(true);
-                    let a = crate::citrix::Account { customer: "a1b2c3d4e5f6".into(), client_id: "7d1e5a90-3c2b-4f6e-9a8d-1b2c3d4e5f60".into(), japan: false, site: "Home DaaS".into(), expires: Some(unix_now() + 150 * 86_400) };
+                    let a = crate::citrix::Account { customer: "a1b2c3d4e5f6".into(), client_id: "7d1e5a90-3c2b-4f6e-9a8d-1b2c3d4e5f60".into(), japan: false, site: "Home DaaS".into(), site_id: "demo".into(), expires: Some(unix_now() + 150 * 86_400) };
                     self.citrix = crate::citrix::Link { account: Some(a.clone()), secret: Some("kept".into()), loaded: true, state: Some(Ok(())), checked_at: Some(Instant::now()), ..Default::default() };
                     self.dialog = match self.shot_show.as_str() {
                         "citrix-settings" => Dialog::Settings { startup: vec![] },
@@ -10742,6 +10842,31 @@ impl eframe::App for App {
                             Dialog::Citrix(Box::new(d))
                         }
                     };
+                }
+                // the Citrix Cloud page: not connected; connected to the demo site (with a
+                // Delivery Group unfolded; with SVM_DEMO_MANY_VMS, a VDA on each desktop); and a
+                // VM's Overview with its VDA's card: someone on it (Desktop 003), or not
+                // registered though it runs (Desktop 002); without SVM_DEMO_MANY_VMS, Test Desktop
+                "citrix-page" | "citrix-page-group" | "citrix-page-off" | "citrix-vm" | "citrix-vm-trouble" => {
+                    if self.shot_show != "citrix-page-off" {
+                        let a = crate::citrix::Account { customer: "a1b2c3d4e5f6".into(), client_id: "7d1e5a90-3c2b-4f6e-9a8d-1b2c3d4e5f60".into(), japan: false, site: "Home DaaS".into(), site_id: "demo".into(), expires: Some(unix_now() + 150 * 86_400) };
+                        self.citrix = crate::citrix::Link { account: Some(a), secret: Some("kept".into()), loaded: true, state: Some(Ok(())), checked_at: Some(Instant::now()), ..Default::default() };
+                        let mut d = crate::citrix::demo_snapshot(&self.citrix_demo_vms(), unix_now());
+                        d.at -= 40;
+                        self.citrix_site.data = Some(d);
+                        self.citrix_site.read_at = Some(Instant::now());
+                    }
+                    if self.shot_show.starts_with("citrix-vm") {
+                        let want = if self.shot_show == "citrix-vm" { "vm-desk-003" } else { "vm-desk-002" };
+                        let vm = if self.servers.iter().filter_map(|s| s.data.as_ref()).any(|d| d.vm(want).is_some()) { want } else { "vm-desk" };
+                        out.extend(sel.sid.map(|sid| Intent::Select(format!("vm:{}:{}", sid, vm))));
+                        out.push(Intent::Tab(Tab::Overview));
+                    } else {
+                        out.push(Intent::CitrixCloud);
+                        if self.shot_show == "citrix-page-group" {
+                            ctx.data_mut(|d| d.insert_temp(egui::Id::new(("citrix-group", "Windows 11 Desktops")), true));
+                        }
+                    }
                 }
                 "settings" => {
                     // two made-up saved passwords, one connecting at startup
@@ -10978,6 +11103,8 @@ impl eframe::App for App {
                 self.tab_actions(ui, free, &sel, current, actions, &mut out);
             } else if sel.kind == Kind::Root && current == Tab::IsoLibrary {
                 self.iso_library_actions(ui, free, &mut out);
+            } else if sel.kind == Kind::Root && current == Tab::Citrix {
+                self.citrix_actions(ui, free, &mut out);
             } else if sel.kind == Kind::Root && matches!(current, Tab::VmStorage | Tab::Templates | Tab::Networks) {
                 // the page's one action: adding to it
                 let (label, tip, intent) = match current {
@@ -11121,6 +11248,7 @@ impl eframe::App for App {
                 Tab::Logs => self.logs(ui, &sel, &mut out),
                 Tab::Helper => self.helper_page(ui, &sel, &mut out),
                 Tab::Advisor => self.advisor_page(ui, &mut out),
+                Tab::Citrix => self.citrix_page(ui, &mut out),
                 Tab::Convert => self.convert_page(ui, &mut out),
                 Tab::Conversions => self.conversions_page(ui, &mut out),
             });
@@ -12067,6 +12195,7 @@ fn root_page(tab: Tab) -> Option<(&'static str, &'static str)> {
         Tab::Networks => Some(("Networks", "networks")),
         Tab::Convert | Tab::Conversions => Some(("VM Conversion", "convert")),
         Tab::Advisor => Some(("Advisor", "advisor")),
+        Tab::Citrix => Some(("Citrix Cloud", "citrix")),
         Tab::Alerts | Tab::Logs => Some(("Notifications", "alerts")),
         _ => None,
     }

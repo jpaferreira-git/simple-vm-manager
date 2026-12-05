@@ -1,5 +1,7 @@
-//! Citrix Cloud: the account this computer reads a Citrix DaaS site with. This is the first part
-//! of the Citrix page (the connection, kept safe); what it reads comes next.
+//! Citrix Cloud: the account this computer reads a Citrix DaaS site with, and what it reads there
+//! (its VDAs, sessions, Delivery Groups and Cloud Connectors), for the Citrix Cloud page and each
+//! VM's Citrix card (app/citrix_page.rs). A VDA is matched to its XenServer VM by the UUID the
+//! site's hypervisor connection gives for it, else by name, else by address (`link`).
 //!
 //! The account is a Citrix Cloud "service principal" of its own for each computer, with DaaS's
 //! Read-only Administrator role: Customer ID, client ID and secret. Only the secret is secret: it
@@ -10,7 +12,9 @@
 //! keychain, checks it works, and only then has the old one deleted. So nobody has to.
 //!
 //! Citrix's documentation: "Get started with Citrix Cloud APIs" (tokens, service principals and
-//! their secrets) and the Citrix DaaS REST APIs (/cvad/manage).
+//! their secrets), the Citrix DaaS REST APIs (/cvad/manage: Machines, Sessions, DeliveryGroups,
+//! a page of at most 1000 at a time with a ContinuationToken), and "Managing Connectors"
+//! (/connectors, /resourcelocations).
 
 use crate::app::{dialog_button, dialog_buttons, dialog_window, field_label, flat_button, text_field, Look};
 use crate::model::{fmt_date, parse_xen_time, Standing};
@@ -38,8 +42,9 @@ pub struct Account {
     pub client_id: String,
     /// Citrix Cloud Japan (api.citrixcloud.jp) rather than the rest of the world's.
     pub japan: bool,
-    /// The DaaS site's name, when last connected.
+    /// The DaaS site's name and id, when last connected.
     pub site: String,
+    pub site_id: String,
     /// When the secret in use expires, when known (seconds since 1970).
     pub expires: Option<i64>,
 }
@@ -60,6 +65,9 @@ pub fn account_text(a: &Account) -> String {
     if !a.site.is_empty() {
         t.push_str(&format!("site={}\n", a.site.replace('\n', " ")));
     }
+    if !a.site_id.is_empty() {
+        t.push_str(&format!("site_id={}\n", a.site_id.trim()));
+    }
     if let Some(e) = a.expires {
         t.push_str(&format!("expires={}\n", e));
     }
@@ -76,6 +84,7 @@ pub fn parse_account(text: &str) -> Option<Account> {
                 "client" => a.client_id = v,
                 "region" => a.japan = v == "japan",
                 "site" => a.site = v,
+                "site_id" => a.site_id = v,
                 "expires" => a.expires = v.parse().ok(),
                 _ => {}
             }
@@ -352,6 +361,614 @@ pub fn check(api: &Api, client_id: &str, secret: &str, now: i64, wait: Duration,
     Ok(out)
 }
 
+// ------------------------------------------------------------------ what the site has
+
+/// A machine with Citrix's VDA on it, as the DaaS site has it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Vda {
+    pub id: String,
+    /// "DOMAIN\NAME", as Citrix shows it.
+    pub name: String,
+    pub dns: String,
+    pub ip: String,
+    /// Its hypervisor's id and name for it (a XenServer VM's UUID and name), when the site
+    /// manages its power.
+    pub hosted_id: String,
+    pub hosted_name: String,
+    pub group: String,
+    pub catalog: String,
+    /// "Registered", "Unregistered", "Initializing"…
+    pub registration: String,
+    /// "On", "Off", "Unmanaged"…
+    pub power: String,
+    /// "Available", "InUse", "Disconnected", "Off", "Unregistered", "Preparing"…
+    pub summary: String,
+    pub maintenance: bool,
+    pub sessions: i64,
+    pub agent: String,
+    pub os: String,
+    /// A multi-session machine's load (0–10000).
+    pub load: Option<i64>,
+    pub multi: bool,
+    /// Why it last stopped being registered, and when.
+    pub deregistered: String,
+    pub deregistered_at: Option<i64>,
+    pub fault: String,
+}
+
+impl Vda {
+    pub fn registered(&self) -> bool {
+        self.registration.eq_ignore_ascii_case("Registered")
+    }
+
+    /// Its power, as the site has it: on, off, or not known (a machine whose power the site
+    /// doesn't manage).
+    pub fn powered(&self) -> Option<bool> {
+        match self.power.to_ascii_lowercase().as_str() {
+            "on" | "resuming" => Some(true),
+            "off" | "suspended" | "suspending" | "turningoff" => Some(false),
+            _ if self.summary.eq_ignore_ascii_case("Off") => Some(false),
+            _ => None,
+        }
+    }
+
+    /// The machine's own name: "VDA01" of "AD\VDA01" or of "vda01.ad.example.net".
+    pub fn short(&self) -> String {
+        let n = self.name.rsplit('\\').next().unwrap_or("").trim();
+        if !n.is_empty() {
+            return n.to_string();
+        }
+        let d = self.dns.split('.').next().unwrap_or("").trim();
+        if !d.is_empty() {
+            return d.to_uppercase();
+        }
+        if !self.hosted_name.is_empty() {
+            return self.hosted_name.clone();
+        }
+        self.id.clone()
+    }
+
+    /// How it stands, in a few words: "Registered", "Not registered: the VDA can't be
+    /// contacted", "Off".
+    pub fn state_text(&self) -> String {
+        if self.registered() {
+            return "Registered".into();
+        }
+        if self.registration.eq_ignore_ascii_case("Initializing") {
+            return "Registering…".into();
+        }
+        if self.powered() == Some(false) {
+            return "Off".into();
+        }
+        match reason_text(&self.deregistered) {
+            Some(r) => format!("Not registered: {}", r),
+            None => "Not registered".into(),
+        }
+    }
+}
+
+/// Why a VDA stopped being registered, in words (None: not said).
+pub fn reason_text(r: &str) -> Option<String> {
+    let known = match r {
+        "" | "Unknown" => return None,
+        "AgentShutdown" => "the VDA was shut down",
+        "AgentSuspended" => "the machine was suspended",
+        "AgentRequested" => "the VDA asked to",
+        "AgentNotContactable" => "the VDA can't be contacted",
+        "AgentAddressResolutionFailed" => "its address couldn't be resolved",
+        "AgentWrongActiveDirectoryOU" => "it's in the wrong Active Directory OU",
+        "ContactLost" => "contact with it was lost",
+        "UnexpectedAgentShutdown" => "the VDA stopped unexpectedly",
+        "PowerOff" => "it was turned off",
+        "DesktopRestart" => "it restarted",
+        "DesktopRemoved" => "it was removed from its Delivery Group",
+        "IncompatibleVersion" => "its VDA's version isn't compatible",
+        "NotLicensedForFeature" => "it isn't licensed for this",
+        "SingleMultiSessionMismatch" => "its catalog's session type doesn't match the VDA's",
+        _ => "",
+    };
+    if !known.is_empty() {
+        return Some(known.into());
+    }
+    // "SessionPrepareFailure": "session prepare failure"
+    let mut w = String::new();
+    for (i, c) in r.chars().enumerate() {
+        if c.is_ascii_uppercase() && i > 0 {
+            w.push(' ');
+        }
+        w.push(c.to_ascii_lowercase());
+    }
+    Some(w)
+}
+
+/// A user's session on a VDA.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Session {
+    pub id: String,
+    /// Who: the user's display name, or account.
+    pub user: String,
+    pub account: String,
+    /// Its machine: its id and name ("DOMAIN\NAME").
+    pub machine_id: String,
+    pub machine: String,
+    /// "Active", "Disconnected", "Connected" (still connecting).
+    pub state: String,
+    /// "Desktop" or "Application", and the applications in use.
+    pub kind: String,
+    pub apps: Vec<String>,
+    pub start: Option<i64>,
+    /// When its state last changed (when it was disconnected, for one that is).
+    pub since: Option<i64>,
+    /// The device it's from: its name, and its address.
+    pub client: String,
+    pub client_ip: String,
+    pub protocol: String,
+}
+
+impl Session {
+    pub fn disconnected(&self) -> bool {
+        self.state.eq_ignore_ascii_case("Disconnected")
+    }
+
+    /// The machine's own name ("VDA01" of "AD\VDA01").
+    pub fn machine_short(&self) -> &str {
+        self.machine.rsplit('\\').next().unwrap_or("")
+    }
+}
+
+/// A Delivery Group: its machines' counts, as the site has them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Group {
+    pub id: String,
+    pub name: String,
+    pub total: i64,
+    pub available: i64,
+    pub unregistered: i64,
+    pub faulted: i64,
+    pub disconnected: i64,
+    pub sessions: i64,
+    pub apps: i64,
+    pub maintenance: bool,
+    pub enabled: bool,
+    pub broken: bool,
+    pub multi: bool,
+}
+
+/// A Cloud Connector.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Connector {
+    pub name: String,
+    /// Its resource location's name (or id).
+    pub location: String,
+    /// "Connected", "Disconnected", "Unknown".
+    pub status: String,
+    pub version: String,
+    pub last_contact: Option<i64>,
+    pub maintenance: bool,
+}
+
+impl Connector {
+    /// Whether it's in touch with Citrix Cloud (None: can't tell). One whose status isn't known
+    /// counts as in touch when it was heard from in the last quarter of an hour.
+    pub fn ok(&self, now: i64) -> Option<bool> {
+        match self.status.to_ascii_lowercase().as_str() {
+            "connected" | "ok" | "online" | "healthy" | "available" => Some(true),
+            "disconnected" | "offline" | "unavailable" | "error" | "failed" | "down" => Some(false),
+            _ => self.last_contact.map(|t| now - t < 15 * 60),
+        }
+    }
+}
+
+/// What was read of the DaaS site.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Snapshot {
+    pub at: i64,
+    pub vdas: Vec<Vda>,
+    /// What couldn't be read is said instead.
+    pub sessions: Result<Vec<Session>, String>,
+    pub groups: Result<Vec<Group>, String>,
+    pub connectors: Result<Vec<Connector>, String>,
+}
+
+impl Snapshot {
+    /// The sessions on a VDA.
+    pub fn sessions_on<'a>(&'a self, vda: &'a Vda) -> impl Iterator<Item = &'a Session> + 'a {
+        self.sessions.iter().flatten().filter(move |s| if s.machine_id.is_empty() { s.machine.eq_ignore_ascii_case(&vda.name) } else { s.machine_id == vda.id })
+    }
+
+    pub fn session_count(&self) -> usize {
+        match &self.sessions {
+            Ok(s) => s.len(),
+            Err(_) => self.vdas.iter().map(|v| v.sessions.max(0) as usize).sum(),
+        }
+    }
+}
+
+/// A time as Citrix writes them ("2026-12-05T13:02:11.5714338Z", "…-03:00"), in seconds since
+/// 1970 (UTC).
+pub fn parse_time(t: &str) -> Option<i64> {
+    let t = t.trim();
+    let (_, time) = t.split_once('T')?;
+    // an offset at its end, as "+03:00" or "-0300"
+    let off = time.rfind(['+', '-']).and_then(|i| {
+        let (sign, rest) = (if &time[i..=i] == "-" { -1 } else { 1 }, time[i + 1..].replace(':', ""));
+        (rest.len() == 4 && rest.chars().all(|c| c.is_ascii_digit())).then(|| sign * (rest[..2].parse::<i64>().unwrap_or(0) * 3600 + rest[2..].parse::<i64>().unwrap_or(0) * 60))
+    });
+    let base = match time.rfind(['+', '-']).filter(|_| off.is_some()) {
+        Some(i) => &t[..t.len() - (time.len() - i)],
+        None => t,
+    };
+    parse_xen_time(base).map(|s| s - off.unwrap_or(0))
+}
+
+/// A field as words: a string, or a number or a flag written out (Citrix's enums are strings,
+/// but older APIs give numbers).
+fn word(v: &Value, name: &str) -> String {
+    match field(v, name) {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Number(n)) => n.to_string(),
+        Some(Value::Bool(b)) => b.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn number(v: &Value, name: &str) -> Option<i64> {
+    field(v, name).and_then(|x| x.as_i64().or_else(|| x.as_str()?.trim().parse().ok()))
+}
+
+fn flag(v: &Value, name: &str) -> bool {
+    field(v, name).and_then(Value::as_bool).unwrap_or(false)
+}
+
+/// A time, from its "Formatted…" field (RFC 3339) or the plain one.
+fn time_of(v: &Value, name: &str) -> Option<i64> {
+    text_field_of(v, &format!("Formatted{}", name)).or_else(|| text_field_of(v, name)).and_then(|t| parse_time(&t))
+}
+
+/// The name of an object it refers to ({"Id": …, "Name": …}).
+fn ref_name(v: &Value, name: &str) -> String {
+    field(v, name).and_then(|r| text_field_of(r, "Name")).unwrap_or_default()
+}
+
+pub fn vda_of(v: &Value) -> Vda {
+    let hosting = field(v, "Hosting").cloned().unwrap_or(Value::Null);
+    Vda {
+        id: word(v, "Id"),
+        name: word(v, "Name"),
+        dns: word(v, "DnsName"),
+        ip: word(v, "IPAddress"),
+        hosted_id: word(&hosting, "HostedMachineId"),
+        hosted_name: word(&hosting, "HostedMachineName"),
+        group: ref_name(v, "DeliveryGroup"),
+        catalog: ref_name(v, "MachineCatalog"),
+        registration: word(v, "RegistrationState"),
+        power: word(v, "PowerState"),
+        summary: word(v, "SummaryState"),
+        maintenance: flag(v, "InMaintenanceMode"),
+        sessions: number(v, "SessionCount").unwrap_or(0),
+        agent: word(v, "AgentVersion"),
+        os: word(v, "OSType"),
+        load: number(v, "LoadIndex"),
+        multi: word(v, "SessionSupport").eq_ignore_ascii_case("MultiSession"),
+        deregistered: word(v, "LastDeregistrationReason"),
+        deregistered_at: time_of(v, "LastDeregistrationTime"),
+        fault: word(v, "FaultState"),
+    }
+}
+
+pub fn session_of(v: &Value) -> Session {
+    let user = field(v, "User").cloned().unwrap_or(Value::Null);
+    let machine = field(v, "Machine").cloned().unwrap_or(Value::Null);
+    let client = field(v, "Client").cloned().unwrap_or(Value::Null);
+    let account = text_field_of(&user, "SamName").or_else(|| text_field_of(&user, "PrincipalName")).or_else(|| text_field_of(v, "UntrustedUserName")).unwrap_or_default();
+    Session {
+        id: word(v, "Id"),
+        user: text_field_of(&user, "DisplayName").unwrap_or_else(|| account.rsplit('\\').next().unwrap_or("").to_string()),
+        account,
+        machine_id: word(&machine, "Id"),
+        machine: text_field_of(&machine, "Name").or_else(|| text_field_of(&machine, "DnsName")).unwrap_or_default(),
+        state: word(v, "State"),
+        kind: word(v, "SessionType"),
+        apps: field(v, "ApplicationsInUse").and_then(Value::as_array).map(|a| a.iter().filter_map(|x| text_field_of(x, "Name")).collect()).unwrap_or_default(),
+        start: time_of(v, "StartTime"),
+        since: time_of(v, "StateChangeTime"),
+        client: word(&client, "Name"),
+        client_ip: word(&client, "IPAddress"),
+        protocol: field(v, "Connection").map(|c| word(c, "Protocol")).unwrap_or_default(),
+    }
+}
+
+pub fn group_of(v: &Value) -> Group {
+    Group {
+        id: word(v, "Id"),
+        name: word(v, "Name"),
+        total: number(v, "TotalDesktops").unwrap_or(0),
+        available: number(v, "DesktopsAvailable").unwrap_or(0),
+        unregistered: number(v, "DesktopsUnregistered").unwrap_or(0),
+        faulted: number(v, "DesktopsFaulted").unwrap_or(0),
+        disconnected: number(v, "DesktopsDisconnected").unwrap_or(0),
+        sessions: number(v, "SessionCount").unwrap_or(0),
+        apps: number(v, "TotalApplications").unwrap_or(0),
+        maintenance: flag(v, "InMaintenanceMode"),
+        enabled: field(v, "Enabled").and_then(Value::as_bool).unwrap_or(true),
+        broken: flag(v, "IsBroken"),
+        multi: word(v, "SessionSupport").eq_ignore_ascii_case("MultiSession"),
+    }
+}
+
+pub fn connector_of(v: &Value, places: &[(String, String)]) -> Connector {
+    let location = word(v, "location");
+    Connector {
+        name: text_field_of(v, "fqdn").unwrap_or_else(|| word(v, "id")),
+        location: places.iter().find(|(id, _)| id.eq_ignore_ascii_case(&location)).map(|(_, n)| n.clone()).unwrap_or(location),
+        status: word(v, "status"),
+        version: word(v, "currentVersion"),
+        last_contact: text_field_of(v, "lastContactDate").and_then(|t| parse_time(&t)),
+        maintenance: flag(v, "inMaintenance"),
+    }
+}
+
+/// A token kept between reads (they last an hour): for which client ID, and when it was had.
+#[derive(Clone)]
+pub struct Token {
+    pub client_id: String,
+    pub token: String,
+    pub at: std::time::Instant,
+}
+
+/// The most items a page of a DaaS list has, and the most pages read (a site of 20 000).
+const PAGE: usize = 1000;
+const PAGES: usize = 20;
+
+impl Api {
+    /// Every item of a DaaS list, page after page.
+    fn all(&self, path: &str, token: &str, site: &str, what: &'static str) -> Result<Vec<Value>, Fault> {
+        let mut items = vec![];
+        let mut next: Option<String> = None;
+        for _ in 0..PAGES {
+            let mut req = self.call("GET", path, token, Some(site)).query("limit", &PAGE.to_string());
+            if let Some(c) = &next {
+                req = req.query("continuationToken", c);
+            }
+            let v = Api::answer(req.call(), what)?;
+            match field(&v, "Items").and_then(Value::as_array) {
+                Some(a) => items.extend(a.iter().cloned()),
+                None => {
+                    if let Value::Array(a) = v {
+                        items.extend(a);
+                    }
+                    break;
+                }
+            }
+            next = text_field_of(&v, "ContinuationToken");
+            if next.is_none() {
+                break;
+            }
+        }
+        Ok(items)
+    }
+
+    /// The Cloud Connectors, their resource locations named (when those can be read).
+    pub fn connectors(&self, token: &str) -> Result<Vec<Connector>, Fault> {
+        let v = Api::answer(self.call("GET", "/connectors", token, None).call(), "read the Cloud Connectors")?;
+        let places: Vec<(String, String)> = Api::answer(self.call("GET", "/resourcelocations", token, None).call(), "read the resource locations")
+            .ok()
+            .and_then(|v| {
+                let list = field(&v, "items").cloned().unwrap_or(v);
+                Some(list.as_array()?.iter().filter_map(|p| Some((text_field_of(p, "id")?, text_field_of(p, "name")?))).collect())
+            })
+            .unwrap_or_default();
+        let list = field(&v, "items").cloned().unwrap_or(v);
+        Ok(list.as_array().map(|a| a.iter().map(|c| connector_of(c, &places)).collect()).unwrap_or_default())
+    }
+
+    /// What the site has: its VDAs (or why they can't be read), its sessions, Delivery Groups and
+    /// Cloud Connectors (each, or why not).
+    pub fn snapshot(&self, token: &str, site: &str, now: i64) -> Result<Snapshot, Fault> {
+        let vdas = self.all("/cvad/manage/Machines", token, site, "read the site's machines")?.iter().map(vda_of).collect();
+        let sessions = self.all("/cvad/manage/Sessions", token, site, "read the site's sessions").map(|l| l.iter().map(session_of).collect());
+        let groups = self.all("/cvad/manage/DeliveryGroups", token, site, "read the Delivery Groups").map(|l| l.iter().map(group_of).collect());
+        let connectors = self.connectors(token);
+        // a token that stopped working halfway: the whole read again, with a new one
+        for r in [sessions.as_ref().err(), groups.as_ref().err(), connectors.as_ref().err()] {
+            if r == Some(&Fault::Refused) {
+                return Err(Fault::Refused);
+            }
+        }
+        let mut groups: Result<Vec<Group>, String> = groups.map_err(|e| e.text());
+        if let Ok(g) = groups.as_mut() {
+            g.sort_by_key(|g| g.name.to_lowercase());
+        }
+        let connectors = connectors.map_err(|e| match e {
+            Fault::NotAllowed(_) => "This access can't read the Cloud Connectors.".to_string(),
+            e => e.text(),
+        });
+        Ok(Snapshot { at: now, vdas, sessions: sessions.map_err(|e| e.text()), groups, connectors })
+    }
+}
+
+/// Reads the site, with the token kept in `cache` while it's good (50 minutes of its hour), or a
+/// new one; one refused halfway is replaced once.
+pub fn read(api: &Api, client_id: &str, secret: &str, site: &str, cache: &std::sync::Mutex<Option<Token>>, now: i64) -> Result<Snapshot, Fault> {
+    let kept = cache.lock().ok().and_then(|c| c.clone()).filter(|t| t.client_id == client_id && t.at.elapsed() < Duration::from_secs(50 * 60));
+    let fresh = || -> Result<String, Fault> {
+        let token = api.token(client_id, secret)?;
+        if let Ok(mut c) = cache.lock() {
+            *c = Some(Token { client_id: client_id.to_string(), token: token.clone(), at: std::time::Instant::now() });
+        }
+        Ok(token)
+    };
+    let token = match kept {
+        Some(t) => t.token,
+        None => fresh()?,
+    };
+    match api.snapshot(&token, site, now) {
+        Err(Fault::Refused) => api.snapshot(&fresh()?, site, now),
+        r => r,
+    }
+}
+
+/// The site as last read, kept by the app: read in the background every few minutes (every
+/// minute while it's looked at), the token kept between reads.
+#[derive(Default)]
+pub struct Reading {
+    pub data: Option<Snapshot>,
+    pub reading: bool,
+    pub read_at: Option<std::time::Instant>,
+    /// Why the last read failed.
+    pub error: Option<String>,
+    pub token: std::sync::Arc<std::sync::Mutex<Option<Token>>>,
+    /// When the Citrix Cloud page, or a VM's Citrix card, was last on the screen.
+    pub watched: Option<std::time::Instant>,
+    /// Each VDA's VM in the pools (as `data.vdas`), and when that was worked out (for which read).
+    pub links: Vec<Option<VmRef>>,
+    pub linked_at: Option<(i64, std::time::Instant)>,
+}
+
+/// A VM of the app's pools: its pool, reference and name, and whether it's running.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VmRef {
+    pub sid: u32,
+    pub vm: String,
+    pub name: String,
+    pub running: bool,
+}
+
+impl Reading {
+    /// A read is due: every minute while it's looked at (or was a moment ago), else every five.
+    pub fn due(&self) -> bool {
+        let looked = self.watched.map_or(false, |w| w.elapsed() < Duration::from_secs(5));
+        let every = Duration::from_secs(if looked { 60 } else { 300 });
+        !self.reading && self.read_at.map_or(true, |t| t.elapsed() >= every)
+    }
+}
+
+/// What a VM is known by, to find its VDA: its UUID, name and addresses.
+pub struct VmKey<'a> {
+    pub uuid: &'a str,
+    pub name: &'a str,
+    pub ips: Vec<&'a str>,
+}
+
+/// A name as compared: lower case, letters and digits only ("Desktop 001" and "DESKTOP001" are
+/// the same).
+fn plain(s: &str) -> String {
+    s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
+/// Each VDA's VM, by its place in `vms`: the one whose UUID the site's hypervisor connection
+/// gives for it; else the only one with its hypervisor name; else the only one named as the
+/// machine; else the only one with its address.
+pub fn link(vdas: &[Vda], vms: &[VmKey]) -> Vec<Option<usize>> {
+    use std::collections::HashMap;
+    let mut by_uuid: HashMap<String, usize> = HashMap::new();
+    let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut by_ip: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, v) in vms.iter().enumerate() {
+        by_uuid.insert(v.uuid.to_ascii_lowercase(), i);
+        by_name.entry(plain(v.name)).or_default().push(i);
+        for ip in &v.ips {
+            if !ip.trim().is_empty() {
+                let l = by_ip.entry(ip.trim().to_string()).or_default();
+                if !l.contains(&i) {
+                    l.push(i);
+                }
+            }
+        }
+    }
+    let only = |l: Option<&Vec<usize>>| l.filter(|l| l.len() == 1).map(|l| l[0]);
+    vdas.iter()
+        .map(|d| {
+            let named = |n: &str| (!plain(n).is_empty()).then(|| only(by_name.get(&plain(n)))).flatten();
+            (!d.hosted_id.is_empty()).then(|| by_uuid.get(&d.hosted_id.to_ascii_lowercase()).copied()).flatten()
+                .or_else(|| named(&d.hosted_name))
+                .or_else(|| named(d.name.rsplit('\\').next().unwrap_or("")))
+                .or_else(|| named(d.dns.split('.').next().unwrap_or("")))
+                .or_else(|| (!d.ip.is_empty()).then(|| only(by_ip.get(d.ip.trim()))).flatten())
+        })
+        .collect()
+}
+
+/// A demo site (SVM_DEMO_CITRIX): a VDA on each of `vms` (Windows ones, their UUIDs and names,
+/// and whether each runs), in two Delivery Groups, some with sessions; one not registered though
+/// it runs; two Cloud Connectors, one not heard from.
+pub fn demo_snapshot(vms: &[(String, String, bool)], now: i64) -> Snapshot {
+    let people = ["Ana Souza", "Bruno Lima", "Carla Dias", "Diego Rocha", "Elisa Prado", "Fábio Nunes"];
+    let mut vdas = vec![];
+    let mut sessions = vec![];
+    let mut on = 0;
+    for (i, (uuid, name, running)) in vms.iter().enumerate() {
+        let host: String = name.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_uppercase();
+        let group = if i % 3 == 2 { "Office Apps" } else { "Windows 11 Desktops" };
+        // the second running one isn't registered: its VDA can't be contacted
+        on += usize::from(*running);
+        let trouble = *running && on == 2;
+        let mut v = Vda {
+            id: format!("vda-{}", i),
+            name: format!("DEMO\\{}", host),
+            dns: format!("{}.demo.local", host.to_lowercase()),
+            hosted_id: uuid.clone(),
+            hosted_name: name.clone(),
+            group: group.into(),
+            catalog: if group == "Office Apps" { "Office Apps (MCS)".into() } else { "Windows 11 (MCS)".into() },
+            registration: if *running && !trouble { "Registered".into() } else { "Unregistered".into() },
+            power: if *running { "On".into() } else { "Off".into() },
+            summary: if *running && !trouble { "Available".into() } else if *running { "Unregistered".into() } else { "Off".into() },
+            agent: "2411.0.0.1234".into(),
+            os: "Windows 11".into(),
+            multi: group == "Office Apps",
+            ..Default::default()
+        };
+        if trouble {
+            v.deregistered = "AgentNotContactable".into();
+            v.deregistered_at = Some(now - 47 * 60);
+        }
+        if v.registered() && i % 2 == 0 {
+            let who = people[(i / 2) % people.len()];
+            let disc = i % 4 == 2;
+            sessions.push(Session {
+                id: format!("s-{}", i),
+                user: who.into(),
+                account: format!("DEMO\\{}", who.split(' ').next().unwrap_or("").to_lowercase()),
+                machine_id: v.id.clone(),
+                machine: v.name.clone(),
+                state: if disc { "Disconnected".into() } else { "Active".into() },
+                kind: if v.multi { "Application".into() } else { "Desktop".into() },
+                apps: if v.multi { vec!["Microsoft Excel".into(), "Notepad".into()] } else { vec![] },
+                start: Some(now - (40 + 35 * i as i64) * 60),
+                since: Some(now - if disc { 12 * 60 } else { (40 + 35 * i as i64) * 60 }),
+                client: format!("LAPTOP-{}", who.split(' ').nth(1).unwrap_or("").to_uppercase()),
+                client_ip: format!("192.168.60.{}", 100 + i),
+                protocol: "HDX".into(),
+            });
+            v.sessions = 1;
+            v.summary = if disc { "Disconnected".into() } else { "InUse".into() };
+        }
+        vdas.push(v);
+    }
+    let group = |name: &str, multi: bool| {
+        let mine: Vec<&Vda> = vdas.iter().filter(|v| v.group == name).collect();
+        Group {
+            id: name.to_lowercase().replace(' ', "-"),
+            name: name.into(),
+            total: mine.len() as i64,
+            available: mine.iter().filter(|v| v.registered() && v.sessions == 0).count() as i64,
+            unregistered: mine.iter().filter(|v| !v.registered() && v.powered() != Some(false)).count() as i64,
+            sessions: mine.iter().map(|v| v.sessions).sum(),
+            apps: if multi { 6 } else { 0 },
+            enabled: true,
+            multi,
+            ..Default::default()
+        }
+    };
+    let groups = vec![group("Office Apps", true), group("Windows 11 Desktops", false)];
+    let connectors = vec![
+        Connector { name: "cc01.demo.local".into(), location: "Home".into(), status: "Connected".into(), version: "7.42.0.123".into(), last_contact: Some(now - 40), maintenance: false },
+        Connector { name: "cc02.demo.local".into(), location: "Home".into(), status: "Disconnected".into(), version: "7.42.0.123".into(), last_contact: Some(now - 3 * 3600), maintenance: false },
+    ];
+    Snapshot { at: now, vdas, sessions: Ok(sessions), groups: Ok(groups), connectors: Ok(connectors) }
+}
+
 /// The account in use and how it stands (the app's own state, beside Settings).
 #[derive(Clone, Default)]
 pub struct Link {
@@ -465,13 +1082,15 @@ pub struct CitrixDialog {
     pub busy: bool,
     /// Why the last try failed.
     pub error: Option<String>,
+    /// Opened from Settings (and back to it after): else from the Citrix Cloud page.
+    pub from_settings: bool,
 }
 
 impl CitrixDialog {
     pub fn new(link: &Link) -> CitrixDialog {
         let a = link.account.clone().unwrap_or_default();
         let kept_for = link.secret.as_ref().map(|_| a.client_id.clone());
-        CitrixDialog { help: false, customer: a.customer, client_id: a.client_id, secret: String::new(), japan: a.japan, kept_for, busy: false, error: None }
+        CitrixDialog { help: false, customer: a.customer, client_id: a.client_id, secret: String::new(), japan: a.japan, kept_for, busy: false, error: None, from_settings: false }
     }
 
     /// The secret kept can stand in for one typed: same client ID, nothing typed.
@@ -562,7 +1181,7 @@ impl CitrixDialog {
                 let resp = ui.add_enabled_ui(can, |ui| dialog_button(ui, pal, "check", label, Look::Primary, can));
                 if resp.inner {
                     self.error = None;
-                    let a = Account { customer: self.customer.trim().to_string(), client_id: self.client_id.trim().to_string(), japan: self.japan, site: String::new(), expires: None };
+                    let a = Account { customer: self.customer.trim().to_string(), client_id: self.client_id.trim().to_string(), japan: self.japan, site: String::new(), site_id: String::new(), expires: None };
                     let typed = (!self.secret.trim().is_empty()).then(|| self.secret.trim().to_string());
                     action = DialogAction::Connect(a, typed);
                 }
@@ -598,7 +1217,7 @@ mod tests {
 
     #[test]
     fn the_account_file_keeps_nothing_secret_and_reads_back() {
-        let a = Account { customer: "abc123".into(), client_id: "11111111-2222".into(), japan: true, site: "Home site".into(), expires: Some(NOW) };
+        let a = Account { customer: "abc123".into(), client_id: "11111111-2222".into(), japan: true, site: "Home site".into(), site_id: "8f1c-site".into(), expires: Some(NOW) };
         let t = account_text(&a);
         assert!(!t.to_lowercase().contains("secret"));
         assert_eq!(parse_account(&t), Some(a));
@@ -688,6 +1307,10 @@ mod tests {
                     } else {
                         (401, json!({ "error": "invalid_client" }))
                     }
+                } else if auth.ends_with("=stale") {
+                    // a token that's no longer good
+                    log.lock().unwrap().push(format!("{} {} [{}]", method, path, auth));
+                    (401, json!({}))
                 } else {
                     log.lock().unwrap().push(format!("{} {} [{}]", method, path, auth));
                     match (method.as_str(), path.as_str()) {
@@ -695,10 +1318,18 @@ mod tests {
                         ("GET", p) if p.starts_with("/cvad/manage/Machines") => {
                             if forbid_machines {
                                 (403, json!({}))
+                            } else if p.contains("continuationToken=p2") {
+                                // the second page
+                                (200, json!({ "Items": [{ "Id": "m2", "Name": "DEMO\\VDA02", "DnsName": "vda02.demo.local", "IPAddress": "10.0.0.12", "RegistrationState": "Unregistered", "PowerState": "On", "SummaryState": "Unregistered", "LastDeregistrationReason": "AgentNotContactable", "FormattedLastDeregistrationTime": "2026-12-04T21:00:00-03:00", "DeliveryGroup": { "Id": "g1", "Name": "Desktops" } }], "ContinuationToken": null }))
                             } else {
-                                (200, json!({ "Items": [] }))
+                                (200, json!({ "Items": [{ "Id": "m1", "Name": "DEMO\\VDA01", "DnsName": "vda01.demo.local", "IPAddress": "10.0.0.11", "Hosting": { "HostedMachineId": "5F0E2C1A-UUID-1", "HostedMachineName": "vda01" }, "DeliveryGroup": { "Id": "g1", "Name": "Desktops" }, "MachineCatalog": { "Name": "Win 11 (MCS)" }, "RegistrationState": "Registered", "PowerState": "On", "SummaryState": "InUse", "InMaintenanceMode": false, "SessionCount": 1, "AgentVersion": "2411.0.0.1", "SessionSupport": "SingleSession" }], "ContinuationToken": "p2" }))
                             }
                         }
+                        ("GET", p) if p.starts_with("/cvad/manage/Sessions") => (200, json!({ "Items": [{ "Id": "s1", "User": { "DisplayName": "Ana Souza", "SamName": "DEMO\\ana" }, "Machine": { "Id": "m1", "Name": "DEMO\\VDA01" }, "State": "Active", "SessionType": "Desktop", "FormattedStartTime": "2026-12-05T00:00:00Z", "StartTime": "12/05/2026 00:00:00", "Client": { "Name": "LAPTOP-ANA", "IPAddress": "192.168.0.5" }, "Connection": { "Protocol": "HDX" }, "ApplicationsInUse": [] }] })),
+                        ("GET", p) if p.starts_with("/cvad/manage/DeliveryGroups") => (200, json!({ "Items": [{ "Id": "g1", "Name": "Desktops", "TotalDesktops": 2, "DesktopsAvailable": 0, "DesktopsUnregistered": 1, "SessionCount": 1, "InMaintenanceMode": false, "Enabled": true, "IsBroken": false, "SessionSupport": "SingleSession" }] })),
+                        ("GET", "/connectors") if auth.ends_with("=t-noconn") => (403, json!({})),
+                        ("GET", "/connectors") => (200, json!([{ "id": "c1", "fqdn": "cc01.demo.local", "location": "loc-1", "status": "Connected", "currentVersion": "7.42.0.123", "lastContactDate": "2026-12-05T00:00:00.5714338Z", "inMaintenance": false }])),
+                        ("GET", "/resourcelocations") => (200, json!({ "items": [{ "id": "loc-1", "name": "Home" }] })),
                         ("GET", "/serviceprincipals/client-1") => (200, json!({ "clientId": "client-1", "primary": { "creationDate": "2026-06-08T00:00:00Z", "expirationDate": expires } })),
                         ("POST", "/serviceprincipals/client-1/$rotate") => {
                             assert!(body.contains("expirationDate"), "{}", body);
@@ -775,6 +1406,122 @@ mod tests {
         let e = check(&api(&f), "client-1", "old", NOW, Duration::ZERO, &|_| Ok(())).unwrap_err();
         assert_eq!(e, Fault::NotAllowed("read the site's machines"));
         assert!(e.text().contains("Read-only Administrator"));
+    }
+
+    #[test]
+    fn the_site_is_read_page_by_page_with_its_sessions_groups_and_connectors() {
+        let f = fake(&["old"], "2027-06-05T00:00:00Z", false);
+        let cache = Mutex::new(None);
+        let d = read(&api(&f), "client-1", "old", "site-1", &cache, NOW).unwrap();
+        assert_eq!(d.vdas.len(), 2, "both pages");
+        let (a, b) = (&d.vdas[0], &d.vdas[1]);
+        assert_eq!((a.short().as_str(), a.hosted_id.as_str(), a.group.as_str(), a.catalog.as_str()), ("VDA01", "5F0E2C1A-UUID-1", "Desktops", "Win 11 (MCS)"));
+        assert!(a.registered() && a.powered() == Some(true) && a.sessions == 1 && !a.multi);
+        assert_eq!(b.state_text(), "Not registered: the VDA can't be contacted");
+        assert_eq!(b.deregistered_at, Some(NOW), "21:00 at -03:00 is midnight UTC");
+        let s = &d.sessions.as_ref().unwrap()[0];
+        assert_eq!((s.user.as_str(), s.account.as_str(), s.machine_id.as_str(), s.client.as_str(), s.protocol.as_str()), ("Ana Souza", "DEMO\\ana", "m1", "LAPTOP-ANA", "HDX"));
+        assert_eq!(s.start, Some(NOW));
+        assert_eq!(d.sessions_on(a).count(), 1);
+        assert_eq!(d.sessions_on(b).count(), 0);
+        let g = &d.groups.as_ref().unwrap()[0];
+        assert_eq!((g.name.as_str(), g.total, g.unregistered, g.enabled), ("Desktops", 2, 1, true));
+        let c = &d.connectors.as_ref().unwrap()[0];
+        assert_eq!((c.name.as_str(), c.location.as_str(), c.version.as_str()), ("cc01.demo.local", "Home", "7.42.0.123"));
+        assert_eq!(c.ok(NOW + 60), Some(true));
+        let seen = f.seen.lock().unwrap();
+        assert!(seen.iter().any(|x| x.starts_with("GET /cvad/manage/Machines?limit=1000&continuationToken=p2 [CwsAuth Bearer=t-old]")), "{:?}", seen);
+        assert!(seen.iter().any(|x| x.starts_with("GET /connectors [CwsAuth Bearer=t-old]")), "{:?}", seen);
+    }
+
+    #[test]
+    fn a_kept_token_is_used_and_one_refused_is_replaced() {
+        let f = fake(&["old"], "2027-06-05T00:00:00Z", false);
+        let cache = Mutex::new(None);
+        read(&api(&f), "client-1", "old", "site-1", &cache, NOW).unwrap();
+        read(&api(&f), "client-1", "old", "site-1", &cache, NOW).unwrap();
+        let tokens = |f: &Fake| f.seen.lock().unwrap().iter().filter(|x| x.starts_with("token ")).count();
+        assert_eq!(tokens(&f), 1, "the hour's token is kept");
+        // another client ID's token isn't used
+        read(&api(&f), "client-2", "old", "site-1", &cache, NOW).unwrap();
+        assert_eq!(tokens(&f), 2);
+        // one Citrix Cloud no longer takes: a new one, and the read again
+        cache.lock().unwrap().as_mut().unwrap().token = "stale".into();
+        let d = read(&api(&f), "client-2", "old", "site-1", &cache, NOW).unwrap();
+        assert_eq!(d.vdas.len(), 2);
+        assert_eq!(tokens(&f), 3);
+        assert_eq!(cache.lock().unwrap().as_ref().unwrap().token, "t-old");
+    }
+
+    #[test]
+    fn what_cant_be_read_is_said_and_the_rest_shown() {
+        let f = fake(&["noconn"], "2027-06-05T00:00:00Z", false);
+        let d = read(&api(&f), "client-1", "noconn", "site-1", &Mutex::new(None), NOW).unwrap();
+        assert_eq!(d.vdas.len(), 2);
+        assert_eq!(d.connectors, Err("This access can't read the Cloud Connectors.".into()));
+        // without the machines, nothing
+        let f = fake(&["old"], "2027-06-05T00:00:00Z", true);
+        assert_eq!(read(&api(&f), "client-1", "old", "site-1", &Mutex::new(None), NOW), Err(Fault::NotAllowed("read the site's machines")));
+        assert_eq!(read(&api(&f), "client-1", "typo", "site-1", &Mutex::new(None), NOW), Err(Fault::Refused));
+    }
+
+    #[test]
+    fn times_with_offsets_are_read_in_utc() {
+        assert_eq!(parse_time("2026-12-05T00:00:00Z"), Some(NOW));
+        assert_eq!(parse_time("2026-12-05T00:00:00.5714338Z"), Some(NOW));
+        assert_eq!(parse_time("2026-12-04T21:00:00-03:00"), Some(NOW));
+        assert_eq!(parse_time("2026-12-05T01:30:00+01:30"), Some(NOW));
+        assert_eq!(parse_time("2026-12-05T00:00:00"), Some(NOW));
+        assert_eq!(parse_time("12/05/2026 00:00:00"), None);
+    }
+
+    #[test]
+    fn each_vda_finds_its_vm() {
+        let vda = |name: &str, dns: &str, id: &str, hosted: &str, ip: &str| Vda { name: name.into(), dns: dns.into(), hosted_id: id.into(), hosted_name: hosted.into(), ip: ip.into(), ..Default::default() };
+        let vms = [
+            VmKey { uuid: "5f0e2c1a-uuid-1", name: "Win11 Pool 01", ips: vec![] },
+            VmKey { uuid: "u-2", name: "VDA02", ips: vec!["10.0.0.12"] },
+            VmKey { uuid: "u-3", name: "Desktop 003", ips: vec!["10.0.0.13"] },
+            VmKey { uuid: "u-4", name: "Twin", ips: vec!["10.0.0.14"] },
+            VmKey { uuid: "u-5", name: "twin", ips: vec!["10.0.0.14"] },
+        ];
+        let vdas = [
+            // by its UUID (case aside), whatever its names
+            vda("DEMO\\VDA01", "vda01.demo.local", "5F0E2C1A-UUID-1", "something else", ""),
+            // by its machine name
+            vda("DEMO\\VDA02", "", "", "", ""),
+            // by its DNS name, spaces and case aside
+            vda("", "desktop003.demo.local", "", "", ""),
+            // two VMs share the name and the address: neither
+            vda("DEMO\\TWIN", "", "", "", "10.0.0.14"),
+            // by its address alone
+            vda("DEMO\\OTHER", "", "", "", "10.0.0.13"),
+            // nothing here
+            vda("DEMO\\AZURE01", "azure01.demo.local", "/subscriptions/x/vm", "azure01", "172.16.0.4"),
+        ];
+        assert_eq!(link(&vdas, &vms), vec![Some(0), Some(1), Some(2), None, Some(2), None]);
+    }
+
+    #[test]
+    fn deregistration_reasons_read_as_words() {
+        assert_eq!(reason_text("AgentNotContactable").as_deref(), Some("the VDA can't be contacted"));
+        assert_eq!(reason_text("SessionPrepareFailure").as_deref(), Some("session prepare failure"));
+        assert_eq!(reason_text("Unknown"), None);
+        let off = Vda { registration: "Unregistered".into(), power: "Off".into(), deregistered: "PowerOff".into(), ..Default::default() };
+        assert_eq!(off.state_text(), "Off");
+        assert_eq!(Vda { name: "AD\\VDA9".into(), ..Default::default() }.short(), "VDA9");
+        assert_eq!(Vda { dns: "vda9.ad.local".into(), ..Default::default() }.short(), "VDA9");
+    }
+
+    #[test]
+    fn the_demo_site_links_to_the_demo_vms() {
+        let vms: Vec<(String, String, bool)> = (1..=5).map(|i| (format!("u-{}", i), format!("Desktop {:03}", i), i != 4)).collect();
+        let d = demo_snapshot(&vms, NOW);
+        assert_eq!(d.vdas.len(), 5);
+        let keys: Vec<VmKey> = vms.iter().map(|(u, n, _)| VmKey { uuid: u, name: n, ips: vec![] }).collect();
+        assert!(link(&d.vdas, &keys).iter().enumerate().all(|(i, l)| *l == Some(i)));
+        assert_eq!(d.vdas.iter().filter(|v| !v.registered() && v.powered() == Some(true)).count(), 1, "one on and not registered");
+        assert!(d.connectors.as_ref().unwrap().iter().any(|c| c.ok(NOW) == Some(false)));
     }
 
     #[test]
