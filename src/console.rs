@@ -32,8 +32,13 @@ pub fn screen_id() -> egui::Id {
     egui::Id::new("vm-console-screen")
 }
 
+/// The screen shown in a dialog (Reconnect's, of a server being freed), beside the Console tab's.
+pub fn dialog_screen_id() -> egui::Id {
+    screen_id().with("dialog")
+}
+
 pub fn has_focus(ctx: &egui::Context) -> bool {
-    ctx.memory(|m| m.has_focus(screen_id()))
+    ctx.memory(|m| m.focused().map_or(false, |id| id == screen_id() || id == dialog_screen_id()))
 }
 
 const RETRY_AFTER: Duration = Duration::from_secs(3); // a VM's screen goes away for a moment while it reboots
@@ -677,7 +682,7 @@ fn shrink(rgba: &[u8], w: usize, h: usize, max_w: usize) -> (usize, usize, Vec<u
 /// The demo server's VMs' screen in small (their pretend text console, waiting for a login), in
 /// `r`.
 pub fn paint_demo_screen(p: &egui::Painter, r: Rect, vm_name: &str, os: &str) {
-    let demo = DemoTerm::new(vm_name, os);
+    let demo = DemoTerm::new("", vm_name, os);
     let size = vec2(720.0, 400.0);
     let s = (r.width() / size.x).min(r.height() / size.y);
     let img = Rect::from_center_size(r.center(), size * s);
@@ -1457,25 +1462,25 @@ fn scancode(k: Key) -> Option<u32> {
 fn follow_pointer(ui: &Ui, resp: &egui::Response, focused: bool, allow: bool) {
     if !allow {
         if focused {
-            ui.memory_mut(|m| m.surrender_focus(screen_id()));
+            ui.memory_mut(|m| m.surrender_focus(resp.id));
         }
         return;
     }
-    let typing_elsewhere = ui.memory(|m| m.focused().map_or(false, |id| id != screen_id()));
+    let typing_elsewhere = ui.memory(|m| m.focused().map_or(false, |id| id != resp.id));
     if resp.clicked() || resp.drag_started() || (!focused && !typing_elsewhere && resp.hovered()) {
         resp.request_focus();
     }
     if focused {
-        keep_keys(ui);
+        keep_keys(ui, resp.id);
         if !resp.hovered() && !resp.dragged() {
-            ui.memory_mut(|m| m.surrender_focus(screen_id()));
+            ui.memory_mut(|m| m.surrender_focus(resp.id));
         }
     }
 }
 
 /// Tab, arrows and Escape belong to the VM while it has the keyboard.
-fn keep_keys(ui: &Ui) {
-    ui.memory_mut(|m| m.set_focus_lock_filter(screen_id(), egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true }));
+fn keep_keys(ui: &Ui, id: egui::Id) {
+    ui.memory_mut(|m| m.set_focus_lock_filter(id, egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true }));
 }
 
 /// How the window holds the mouse while the screen has it: locked in place, its moves still
@@ -1504,6 +1509,8 @@ enum DemoStage {
 
 /// A text console with a login prompt, so the demo VMs have something to type into.
 struct DemoTerm {
+    /// Its VM (a server's control domain, for a server's console).
+    vm: String,
     host: String,
     banner: String,
     lines: Vec<String>,
@@ -1513,10 +1520,10 @@ struct DemoTerm {
 }
 
 impl DemoTerm {
-    fn new(vm_name: &str, os: &str) -> DemoTerm {
+    fn new(vm: &str, vm_name: &str, os: &str) -> DemoTerm {
         let host: String = vm_name.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
         let banner = format!("{} {} tty1", if os.is_empty() { "Linux" } else { os }, host);
-        DemoTerm { host, lines: vec![banner.clone(), String::new()], banner, input: String::new(), user: String::new(), stage: DemoStage::Login }
+        DemoTerm { vm: vm.to_string(), host, lines: vec![banner.clone(), String::new()], banner, input: String::new(), user: String::new(), stage: DemoStage::Login }
     }
 
     fn prompt(&self) -> String {
@@ -1550,11 +1557,13 @@ impl DemoTerm {
             }
             DemoStage::Shell => match input.trim() {
                 "" => {}
-                "help" => self.lines.push("help  uptime  ls  whoami  clear  logout".into()),
+                "help" => self.lines.push("help  uptime  ls  whoami  umount  clear  logout".into()),
                 "uptime" => self.lines.push(" 10:21:03 up 12 days,  3:04,  1 user,  load average: 0.08, 0.05, 0.01".into()),
                 "ls" => self.lines.push("backups  notes.txt  www".into()),
                 "whoami" => self.lines.push(self.user.clone()),
                 "clear" => self.lines.clear(),
+                // (frees storage the demo's Reconnect is waiting for, as on a real server)
+                cmd if cmd.starts_with("umount ") => crate::conn::demo_console_ran(&self.vm, cmd),
                 "logout" | "exit" => {
                     self.lines = vec![String::new(), self.banner.clone(), String::new()];
                     self.stage = DemoStage::Login;
@@ -1570,6 +1579,8 @@ impl DemoTerm {
 pub struct ConsoleView {
     pub sid: u32,
     pub vm: String,
+    /// Its screen widget's id (`screen_id`, or `dialog_screen_id` for one in a dialog).
+    id: egui::Id,
     conn: Arc<dyn Connection>,
     ctx: egui::Context,
     remote: Option<Remote>,
@@ -1652,11 +1663,12 @@ impl ConsoleView {
         let demo = conn.is_demo() && crate::conn::debug_console_address().is_none();
         let mut v = ConsoleView {
             sid,
+            id: screen_id(),
+            demo: if demo { Some(DemoTerm::new(&vm, vm_name, os)) } else { None },
             vm,
             conn,
             ctx,
             remote: None,
-            demo: if demo { Some(DemoTerm::new(vm_name, os)) } else { None },
             texture: None,
             tex_size: [0, 0],
             sent_mods: Modifiers::NONE,
@@ -1747,7 +1759,7 @@ impl ConsoleView {
         if status != Status::Connected {
             self.release_mouse(); // its screen went away (a restart): the mouse comes back
         }
-        let focused = ui.memory(|m| m.has_focus(screen_id()));
+        let focused = ui.memory(|m| m.has_focus(self.id));
         self.clipboard(ui, &status);
 
         ui.add_space(8.0);
@@ -1757,7 +1769,7 @@ impl ConsoleView {
         ui.painter().rect_filled(area, Rounding::same(4.0), SCREEN_BG);
 
         if let Some(demo) = self.demo.as_mut() {
-            Self::demo_screen(ui, area, demo, focused, allow_keyboard);
+            Self::demo_screen(ui, self.id, area, demo, focused, allow_keyboard);
             ui.allocate_rect(area, Sense::hover());
             self.overlays(ui, pal, area, &status);
             return;
@@ -1797,7 +1809,7 @@ impl ConsoleView {
         // always scaled to fit the room there is
         let s = (area.width() / size.x).min(area.height() / size.y);
         let img = Rect::from_center_size(area.center(), size * s);
-        let resp = ui.interact(img, screen_id(), Sense::click_and_drag());
+        let resp = ui.interact(img, self.id, Sense::click_and_drag());
         let shown = self.history_texture(ui.ctx()).unwrap_or(tex);
         ui.painter().image(shown, img, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
         self.history_bar(ui, img);
@@ -2000,6 +2012,18 @@ impl ConsoleView {
         if odd > 0 {
             self.show_note(&format!("{} character{} came as \"?\": the console passes only Western European letters.", odd, if odd == 1 { "" } else { "s" }));
         }
+    }
+
+    /// For a screen shown in a dialog, beside the Console tab's.
+    pub fn in_dialog(mut self) -> ConsoleView {
+        self.id = dialog_screen_id();
+        self
+    }
+
+    /// Types `text` on its keyboard, as it is (a new line presses Enter), without the clipboard.
+    pub fn type_text(&mut self, text: &str) {
+        self.back = 0;
+        self.type_text_later(text.to_string());
     }
 
     /// Presses Ctrl+Alt+Del on the VM (the desktop keeps those keys for itself).
@@ -2208,7 +2232,7 @@ impl ConsoleView {
         if self.captured {
             // the keyboard stays with the VM while it has the mouse
             resp.request_focus();
-            keep_keys(ui);
+            keep_keys(ui, resp.id);
         } else {
             follow_pointer(ui, resp, focused, allow);
         }
@@ -2351,11 +2375,11 @@ impl ConsoleView {
     }
 
     /// The demo console: an 80x25 text screen.
-    fn demo_screen(ui: &mut Ui, area: Rect, demo: &mut DemoTerm, focused: bool, allow: bool) {
+    fn demo_screen(ui: &mut Ui, id: egui::Id, area: Rect, demo: &mut DemoTerm, focused: bool, allow: bool) {
         let size = vec2(720.0, 400.0);
         let s = (area.width() / size.x).min(area.height() / size.y);
         let img = Rect::from_center_size(area.center(), size * s);
-        let resp = ui.interact(img, screen_id(), Sense::click());
+        let resp = ui.interact(img, id, Sense::click());
         follow_pointer(ui, &resp, focused, allow);
         if focused {
             for e in ui.input(|i| i.events.clone()) {

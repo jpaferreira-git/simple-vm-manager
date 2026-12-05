@@ -553,11 +553,7 @@ impl App {
                     }
                     for (i, x) in stores.iter().enumerate() {
                         let aside = x.host.as_deref().and_then(|h| d.host(h)).map_or("", |h| h.name.as_str());
-                        let trouble = match d.sr_trouble(x) {
-                            Some(t) if t.nowhere => Some("Not mounted"),
-                            Some(_) => Some("Not mounted everywhere"),
-                            None => None,
-                        };
+                        let trouble = d.sr_trouble_words(x, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_secs() as i64));
                         if store_row(ui, &pal, d, x, aside, trouble, i + 1 == stores.len()).clicked() {
                             out.push(Intent::Select(format!("sr:{}:{}", sid, x.rref)));
                         }
