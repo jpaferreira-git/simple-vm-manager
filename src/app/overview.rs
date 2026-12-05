@@ -339,7 +339,9 @@ pub(super) fn panel(ui: &mut Ui, pal: &Pal, add: impl FnOnce(&mut Ui)) {
         };
         ui.data_mut(|d| d.insert_temp(egui::Id::new(PANEL_ENDS), ends + PANEL_EDGE));
         let shown = ui.min_rect().max.y;
-        let least = fit.map_or(0.0, |f| f.least - PANEL_EDGE);
+        // (`least` is a place on the screen: a panel not in a row of cards has none, or one
+        // scrolled up past the window's top would be padded down to it, and grow as it scrolls)
+        let least = fit.map_or(f32::NEG_INFINITY, |f| f.least - PANEL_EDGE);
         if shown < least {
             // (set_min_height would count from below the rows)
             ui.add_space(least - shown);
