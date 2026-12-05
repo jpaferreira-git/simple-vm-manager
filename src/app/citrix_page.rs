@@ -435,7 +435,18 @@ impl App {
 
     /// The Delivery Groups, each unfolding to its machines (and the machines in none, at the end).
     fn citrix_groups(&self, ui: &mut Ui, pal: &Pal, d: &Snapshot, now: i64, out: &mut Vec<Intent>) {
-        section(ui, pal, "Delivery Groups");
+        // the title, and a box to filter them by: a group's name, or a machine's (its VM's, its
+        // DNS name, someone on it)
+        let fid = egui::Id::new("citrix-groups-filter");
+        let mut filter: String = ui.data(|m| m.get_temp(fid)).unwrap_or_default();
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("DELIVERY GROUPS").size(11.0).color(pal.ink_faint));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                search_box(ui, pal, &mut filter, "Filter groups or machines", 240.0).on_hover_text("A Delivery Group's name, or a machine's (its VM's, or someone on it): only those are shown");
+            });
+        });
+        ui.data_mut(|m| m.insert_temp(fid, filter.clone()));
+        ui.add_space(8.0);
         // the groups as the site has them, else as the machines name them
         let mut names: Vec<String> = match &d.groups {
             Ok(g) => g.iter().map(|g| g.name.clone()).collect(),
@@ -457,9 +468,33 @@ impl App {
             soft(ui, pal, "This site has no Delivery Groups yet.");
             return;
         }
-        panel(ui, pal, |ui| {
-            for (gi, name) in names.iter().enumerate() {
+        // what the filter keeps: each group, and its machines (None: all of them, as it's
+        // folded or not; Some: those that match, unfolded)
+        let q = filter.trim().to_lowercase();
+        let matches = |i: usize| {
+            let v = &d.vdas[i];
+            let vm = self.citrix_vm_of(i).map(|m| m.name.to_lowercase()).unwrap_or_default();
+            v.short().to_lowercase().contains(&q) || v.dns.to_lowercase().contains(&q) || vm.contains(&q) || d.sessions_on(v).any(|s| s.user.to_lowercase().contains(&q) || s.account.to_lowercase().contains(&q))
+        };
+        let shown: Vec<(&String, Vec<usize>, Option<Vec<usize>>)> = names
+            .iter()
+            .filter_map(|name| {
                 let mine: Vec<usize> = (0..d.vdas.len()).filter(|&i| d.vdas[i].group.eq_ignore_ascii_case(name)).collect();
+                let label = if name.is_empty() { "not in a delivery group".to_string() } else { name.to_lowercase() };
+                if q.is_empty() || label.contains(&q) {
+                    return Some((name, mine, None));
+                }
+                let hits: Vec<usize> = mine.iter().copied().filter(|&i| matches(i)).collect();
+                (!hits.is_empty()).then_some((name, mine, Some(hits)))
+            })
+            .collect();
+        if shown.is_empty() {
+            soft(ui, pal, &format!("No Delivery Group or machine matches \u{201c}{}\u{201d}.", filter.trim()));
+            return;
+        }
+        panel(ui, pal, |ui| {
+            for (gi, (name, mine, hits)) in shown.iter().enumerate() {
+                let end_group = gi + 1 == shown.len();
                 let g = d.groups.as_ref().ok().and_then(|g| g.iter().find(|g| g.name.eq_ignore_ascii_case(name)));
                 let bad = mine.iter().filter(|&&i| trouble(&d.vdas[i], self.citrix_vm_of(i))).count();
                 let sessions: usize = mine.iter().map(|&i| d.sessions_on(&d.vdas[i]).count()).sum();
@@ -471,7 +506,8 @@ impl App {
                     value = format!("{}  ·  {} not registered", value, bad);
                 }
                 let id = egui::Id::new(("citrix-group", name.as_str()));
-                let open = ui.data(|m| m.get_temp::<bool>(id)).unwrap_or(false);
+                // (one kept for its machines is shown unfolded, with those alone)
+                let open = hits.is_some() || ui.data(|m| m.get_temp::<bool>(id)).unwrap_or(false);
                 let multi = g.map_or(mine.iter().any(|&i| d.vdas[i].multi), |g| g.multi);
                 let label = if name.is_empty() { "Not in a Delivery Group" } else { name.as_str() };
                 let aside = match g {
@@ -480,28 +516,27 @@ impl App {
                     _ if multi => Some(("Multi-session", pal.ink_faint)),
                     _ => None,
                 };
-                let last = gi + 1 == names.len() && !open;
                 let mut l = Line::new(pal, label, &value);
                 l.dot = Some(if bad > 0 { pal.red } else if mine.iter().any(|&i| d.vdas[i].registered()) { pal.green } else { pal.grey });
                 l.aside = aside;
                 l.fold = Some(open);
-                l.last = last;
-                if line(ui, pal, l).clicked() {
+                l.last = end_group && !open;
+                if line(ui, pal, l).clicked() && hits.is_none() {
                     ui.data_mut(|m| m.insert_temp(id, !open));
                 }
                 if open {
-                    let mut sorted = mine.clone();
+                    let mut sorted = hits.clone().unwrap_or_else(|| mine.clone());
                     sorted.sort_by_key(|&i| d.vdas[i].short().to_lowercase());
-                    let shown = sorted.len().min(MOST_MACHINES);
-                    for (k, &i) in sorted[..shown].iter().enumerate() {
-                        let end = k + 1 == shown && gi + 1 == names.len() && sorted.len() <= MOST_MACHINES;
+                    let n = sorted.len().min(MOST_MACHINES);
+                    for (k, &i) in sorted[..n].iter().enumerate() {
+                        let end = k + 1 == n && end_group && sorted.len() <= MOST_MACHINES;
                         machine_row(ui, pal, d, &d.vdas[i], self.citrix_vm_of(i), now, end, out);
                     }
-                    if sorted.len() > shown {
-                        let more = format!("and {} more", sorted.len() - shown);
+                    if sorted.len() > n {
+                        let more = format!("and {} more (filter to find one)", sorted.len() - n);
                         let mut l = Line::new(pal, &more, "");
                         l.indent = 28.0;
-                        l.last = gi + 1 == names.len();
+                        l.last = end_group;
                         line(ui, pal, l);
                     }
                 }
