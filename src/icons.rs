@@ -112,23 +112,6 @@ fn camera(p: &Painter, c: Pos2, s: Stroke) {
     p.circle_stroke(c + vec2(0.0, 1.0), 2.4, s);
 }
 
-/// A cloud around `c`, `k` times the toolbar's size (16 points wide): three bumps on a flat
-/// bottom.
-fn cloud(p: &Painter, c: Pos2, k: f32, s: Stroke) {
-    let at = |x: f32, y: f32| c + vec2((x - 11.5) * k, (y - 12.0) * k);
-    let bump = |x: f32, y: f32, r: f32, from: f32, to: f32| -> Vec<Pos2> {
-        (0..=14).map(|i| {
-            let a = (from + (to - from) * i as f32 / 14.0).to_radians();
-            at(x + r * a.cos(), y + r * a.sin())
-        }).collect()
-    };
-    // (each bump a line of its own: joined, their sharp corners would spike)
-    p.add(Shape::line(bump(7.0, 12.6, 3.4, 90.0, 273.7), s));
-    p.add(Shape::line(bump(11.8, 9.6, 4.6, 184.9, 360.3), s));
-    p.add(Shape::line(bump(16.0, 12.8, 3.2, 277.2, 450.0), s));
-    p.add(Shape::line(vec![at(7.0, 16.0), at(16.0, 16.0)], s));
-}
-
 fn line(p: &Painter, o: Pos2, pts: &[(f32, f32)], s: Stroke) {
     let v: Vec<Pos2> = pts.iter().map(|(x, y)| pos2(o.x + x, o.y + y)).collect();
     p.add(Shape::line(v, s));
@@ -272,7 +255,6 @@ pub fn tool_color(op: &str, pal: &Pal) -> Color32 {
         "networks" => Color32::from_rgb(205, 160, 40),
         "convert" => Color32::from_rgb(40, 180, 196),
         "advisor" => Color32::from_rgb(64, 168, 108),
-        "citrix" => Color32::from_rgb(52, 136, 214),
         _ => pal.icon,
     }
 }
@@ -373,11 +355,6 @@ pub fn paint_tool_glyph(p: &Painter, rect: Rect, op: &str, enabled: bool, pal: &
             line(p, o, &[(12.2, 10.6), (15.4, 10.6)], t);
             line(p, o, &[(6.8, 15.4), (8.2, 16.8), (10.6, 14.2)], t);
             line(p, o, &[(12.2, 15.6), (15.4, 15.6)], t);
-        }
-        "citrix" => {
-            // a cloud (Citrix Cloud), a screen in it
-            cloud(p, c + vec2(0.0, -0.5), 1.0, Stroke::new(1.8_f32, col));
-            p.rect_stroke(Rect::from_center_size(c + vec2(0.3, 2.2), vec2(5.6, 3.8)), Rounding::same(0.8), Stroke::new(1.3_f32, col));
         }
         "convert" => {
             // a VM coming in: an arrow into a machine's box
@@ -742,12 +719,6 @@ pub fn paint_glyph_on(p: &Painter, rect: Rect, name: &str, col: Color32, bg: Col
             line(p, c, &[(-2.8, 0.2), (2.8, 0.2)], s);
             line(p, c, &[(-2.8, 3.4), (1.2, 3.4)], s);
         }
-        "user" => {
-            // a person: a head, and shoulders
-            p.circle_stroke(c + vec2(0.0, -3.4), 2.8, s);
-            arc(p, c + vec2(0.0, 7.2), 5.8, 200.0, 340.0, s);
-        }
-        "cloud" => cloud(p, c, 0.78, s),
         "usb" => {
             // a USB plug: its metal end with two holes, its grip, the cable out of it
             p.rect_stroke(Rect::from_min_max(c + vec2(-3.2, -7.5), c + vec2(3.2, -3.0)), Rounding::same(0.6), s);

@@ -37,7 +37,6 @@ mod host_overview;
 mod overview;
 mod performance;
 mod advisor_page;
-mod citrix_page;
 mod helper_page;
 mod snapshots;
 mod convert_page;
@@ -147,15 +146,8 @@ enum Msg {
     DetailsSaved { sid: u32, server: String, title: String, path: PathBuf, result: Result<(), String> },
     /// At startup: whether there's a keychain, the passwords saved in it for earlier servers, and
     /// the servers to reconnect to.
-    Keychain { available: bool, saved: Vec<(String, String, String)>, session: Vec<(String, String)>, citrix: Option<String> },
+    Keychain { available: bool, saved: Vec<(String, String, String)>, session: Vec<(String, String)> },
     KeychainError(String),
-    /// Citrix Cloud checked with this account and secret (`connect`: from its dialog's Connect):
-    /// what was found, or why not.
-    CitrixChecked { connect: bool, account: crate::citrix::Account, secret: String, result: Result<crate::citrix::Checked, String> },
-    /// Something to know about the Citrix Cloud secret (it couldn't be saved…).
-    CitrixNote(String),
-    /// The Citrix DaaS site read (for this client ID): what it has, or why not.
-    CitrixRead { client: String, result: Result<crate::citrix::Snapshot, String> },
     IsoDone { sid: u32, lib: IsoLibrary, result: Result<(), ApiError> },
     /// New VM storage was made (its reference), or not; `log`: its entry in Activities.
     StorageDone { sid: u32, st: NfsStorage, log: usize, result: Result<String, ApiError> },
@@ -493,16 +485,13 @@ enum Tab {
     /// and the conversions under way.
     Convert,
     Conversions,
-    /// The Citrix DaaS site (the toolbar's Citrix Cloud, citrix_page.rs): its VDAs, Delivery
-    /// Groups, sessions and Cloud Connectors.
-    Citrix,
 }
 
 impl Tab {
     /// A page of All servers that a toolbar button opens: not a tab in its row too, the button
     /// shown pressed instead.
     fn on_toolbar(self) -> bool {
-        matches!(self, Tab::IsoLibrary | Tab::VmStorage | Tab::Templates | Tab::AllSnapshots | Tab::AllSchedules | Tab::Networks | Tab::Alerts | Tab::Logs | Tab::Convert | Tab::Conversions | Tab::Advisor | Tab::Citrix)
+        matches!(self, Tab::IsoLibrary | Tab::VmStorage | Tab::Templates | Tab::AllSnapshots | Tab::AllSchedules | Tab::Networks | Tab::Alerts | Tab::Logs | Tab::Convert | Tab::Conversions | Tab::Advisor)
     }
 
     fn label(self) -> &'static str {
@@ -532,7 +521,6 @@ impl Tab {
             // (under the VM Conversion page's name)
             Tab::Convert => "VMs",
             Tab::Conversions => "Conversions",
-            Tab::Citrix => "Citrix Cloud",
         }
     }
 }
@@ -563,8 +551,6 @@ enum Dialog {
     PoolUpdate(Box<PoolUpdateDialog>),
     /// A pool's license, looked at closely (license.rs).
     License(Box<LicenseDialog>),
-    /// The Citrix Cloud account: Customer ID, client ID, secret (citrix.rs).
-    Citrix(Box<crate::citrix::CitrixDialog>),
     /// Moving a VM to another server or storage.
     MoveVm(Box<MoveDialog>),
     NewVm(Box<NewVmDialog>),
@@ -653,11 +639,6 @@ enum Intent {
     ChangePassword(u32),
     /// The Alerts page (the toolbar's bell).
     Alerts,
-    /// The Citrix Cloud page (the toolbar's Citrix Cloud); its Connect (the Citrix Cloud dialog);
-    /// and the site read again now.
-    CitrixCloud,
-    CitrixConnect,
-    CitrixRefresh,
     /// Dismiss these alerts: each its pool and its message.
     DismissAlerts(Vec<(u32, String)>),
     /// The Alerts dialog for a VM, a server or a storage: its pool, XenAPI class, reference, name.
@@ -897,10 +878,6 @@ pub struct App {
     known_hosts: Vec<(String, String)>,
     /// None while still asking the system whether it has a keychain.
     keychain: Option<bool>,
-    /// The Citrix Cloud account (Settings), its secret and how it stands (citrix.rs).
-    citrix: crate::citrix::Link,
-    /// Its DaaS site, as last read (the Citrix Cloud page, VMs' Citrix cards).
-    citrix_site: crate::citrix::Reading,
     /// Storage being rescanned, repaired or disconnected right now.
     sr_busy: HashSet<String>,
     /// Reconnect under way, by storage: its pool, how far it is, the new address asked for.
@@ -1080,8 +1057,6 @@ impl App {
             console: None,
             known_hosts: load_history(),
             keychain: None,
-            citrix: crate::citrix::Link { account: if shot { None } else { crate::citrix::load_account() }, ..Default::default() },
-            citrix_site: Default::default(),
             saved: HashMap::new(),
             sr_busy: HashSet::new(),
             reconnects: HashMap::new(),
@@ -1143,12 +1118,9 @@ impl App {
             // The keychain may take a moment (or ask to be unlocked): read it in the background.
             let (tx, ctx) = (app.tx.clone(), cc.egui_ctx.clone());
             let (hosts, session) = (app.known_hosts.clone(), load_session());
-            let citrix_client = app.citrix.account.as_ref().map(|a| a.client_id.clone());
             std::thread::spawn(move || {
                 let available = secrets::available();
                 let mut saved = vec![];
-                // the Citrix Cloud account's secret (citrix.rs)
-                let citrix = citrix_client.filter(|_| available).and_then(|c| secrets::load_citrix(&c));
                 if available {
                     let mut wanted: Vec<(String, String)> = hosts.into_iter().chain(session.iter().cloned()).collect();
                     wanted.sort();
@@ -1159,7 +1131,7 @@ impl App {
                         }
                     }
                 }
-                let _ = tx.send(Msg::Keychain { available, saved, session, citrix });
+                let _ = tx.send(Msg::Keychain { available, saved, session });
                 ctx.request_repaint();
             });
         }
@@ -1764,139 +1736,6 @@ impl App {
     }
 
     /// The License dialog's license server, tried from this computer in the background.
-    /// Checks Citrix Cloud in the background: with the account kept (None), or with one from its
-    /// dialog's Connect. The secret is renewed there when it's due (citrix.rs).
-    fn citrix_check(&mut self, connect: Option<(crate::citrix::Account, String)>, ctx: &egui::Context) {
-        let (account, secret, connect) = match connect {
-            Some((a, s)) => (a, s, true),
-            None => match (&self.citrix.account, &self.citrix.secret) {
-                (Some(a), Some(s)) => (a.clone(), s.clone(), false),
-                _ => return,
-            },
-        };
-        self.citrix.checking = true;
-        let (tx, ctx) = (self.tx.clone(), ctx.clone());
-        let can_save = self.keychain == Some(true);
-        std::thread::spawn(move || {
-            let result = if std::env::var_os("SVM_DEMO_CITRIX").is_some() {
-                // the demo: no Citrix Cloud; the secret "wrong" is refused
-                std::thread::sleep(Duration::from_millis(800));
-                match secret.as_str() {
-                    "wrong" => Err(crate::citrix::Fault::Refused.text()),
-                    _ => Ok(crate::citrix::Checked { site: "Demo DaaS site".into(), site_id: "demo".into(), expires: Some(unix_now() + 150 * 86_400), renewed: None, note: None }),
-                }
-            } else {
-                let id = account.client_id.clone();
-                let save = |new: &str| if can_save { secrets::save_citrix(&id, new) } else { Err("this system has no keychain".to_string()) };
-                crate::citrix::Api::new(&account).and_then(|api| crate::citrix::check(&api, &account.client_id, &secret, unix_now(), Duration::from_secs(5), &save)).map_err(|e| e.text())
-            };
-            let _ = tx.send(Msg::CitrixChecked { connect, account, secret, result });
-            ctx.request_repaint();
-        });
-    }
-
-    /// What a Citrix Cloud check found: kept (the account in citrix.txt, a secret typed in the
-    /// keychain), or said (in the dialog, or in Settings).
-    fn citrix_checked(&mut self, connect: bool, mut account: crate::citrix::Account, secret: String, result: Result<crate::citrix::Checked, String>, _ctx: &egui::Context) {
-        // the dialog was cancelled meanwhile, or the account forgotten: nothing to keep
-        let open = matches!(self.dialog, Dialog::Citrix(_));
-        let current = self.citrix.account.as_ref().map_or(false, |a| a.client_id == account.client_id && a.customer == account.customer);
-        self.citrix.checking = false;
-        if connect && !open {
-            return;
-        }
-        if !connect && !current {
-            return;
-        }
-        self.citrix.checked_at = Some(Instant::now());
-        match result {
-            Ok(c) => {
-                account.site = c.site.clone();
-                account.site_id = c.site_id.clone();
-                account.expires = c.expires;
-                let secret = c.renewed.clone().unwrap_or(secret);
-                if connect {
-                    // the secret typed goes to the keychain (a renewed one is there already); an
-                    // earlier account's, for another client ID, is deleted
-                    let before = self.citrix.account.as_ref().map(|a| a.client_id.clone()).filter(|b| !b.eq_ignore_ascii_case(&account.client_id));
-                    let (id, s, tx, keychain) = (account.client_id.clone(), secret.clone(), self.tx.clone(), self.keychain);
-                    let fresh = c.renewed.is_none();
-                    std::thread::spawn(move || {
-                        if let Some(b) = before {
-                            secrets::forget_citrix(&b);
-                        }
-                        if fresh {
-                            let saved = if keychain == Some(false) { Err("this system has no keychain (such as GNOME Keyring, KWallet or KeePassXC)".to_string()) } else { secrets::save_citrix(&id, &s) };
-                            if let Err(e) = saved {
-                                let _ = tx.send(Msg::CitrixNote(format!("Connected, but the secret couldn't be saved in the keychain, so it's asked again when the app starts: {}", e)));
-                            }
-                        }
-                    });
-                    // back to Settings when it was opened there; the page shows the site
-                    let back = matches!(&self.dialog, Dialog::Citrix(d) if d.from_settings);
-                    self.dialog = if back { Dialog::Settings { startup: load_session() } } else { Dialog::None };
-                    self.citrix_site = Default::default();
-                }
-                crate::citrix::save_account(Some(&account));
-                self.citrix.account = Some(account);
-                self.citrix.secret = Some(secret);
-                self.citrix.state = Some(Ok(()));
-                self.citrix.note = c.note;
-                // the site read at once
-                self.citrix_site.read_at = None;
-            }
-            Err(e) => {
-                if connect {
-                    if let Dialog::Citrix(d) = &mut self.dialog {
-                        d.busy = false;
-                        d.error = Some(e);
-                    }
-                } else {
-                    self.citrix.state = Some(Err(e));
-                }
-            }
-        }
-    }
-
-    /// Forgets the Citrix Cloud account: its secret out of the keychain, citrix.txt gone.
-    fn citrix_forget(&mut self) {
-        if let Some(a) = self.citrix.account.take() {
-            std::thread::spawn(move || secrets::forget_citrix(&a.client_id));
-        }
-        crate::citrix::save_account(None);
-        self.citrix = crate::citrix::Link { loaded: true, ..Default::default() };
-        self.citrix_site = Default::default();
-    }
-
-    /// Reads the Citrix DaaS site in the background, when one's connected and a read is due (see
-    /// `Reading::due`); `now`: whether or not one's due.
-    fn citrix_read(&mut self, now: bool, ctx: &egui::Context) {
-        let (Some(account), Some(secret)) = (self.citrix.account.clone(), self.citrix.secret.clone()) else { return };
-        if self.shot_path.is_some() || self.citrix_site.reading || account.site_id.is_empty() || !matches!(self.citrix.state, Some(Ok(()))) || !(now || self.citrix_site.due()) {
-            return;
-        }
-        self.citrix_site.reading = true;
-        let (tx, ctx, cache) = (self.tx.clone(), ctx.clone(), self.citrix_site.token.clone());
-        // the demo: a VDA on each Windows VM of the pools
-        let demo = std::env::var_os("SVM_DEMO_CITRIX").is_some().then(|| self.citrix_demo_vms());
-        std::thread::spawn(move || {
-            let result = match demo {
-                Some(vms) => {
-                    std::thread::sleep(Duration::from_millis(600));
-                    Ok(crate::citrix::demo_snapshot(&vms, unix_now()))
-                }
-                None => crate::citrix::Api::new(&account).and_then(|api| crate::citrix::read(&api, &account.client_id, &secret, &account.site_id, &cache, unix_now())).map_err(|e| e.text()),
-            };
-            let _ = tx.send(Msg::CitrixRead { client: account.client_id, result });
-            ctx.request_repaint();
-        });
-    }
-
-    /// The pools' Windows VMs (UUID, name, running), for the demo site's VDAs.
-    fn citrix_demo_vms(&self) -> Vec<(String, String, bool)> {
-        self.servers.iter().filter_map(|s| s.data.as_ref()).flat_map(|d| d.vms.iter()).filter(|v| v.os.contains("Windows")).map(|v| (v.uuid.clone(), v.name.clone(), v.power == PowerState::Running)).collect()
-    }
-
     fn license_probe(&mut self, ctx: &egui::Context) {
         let Dialog::License(d) = &self.dialog else { return };
         let (sid, (address, port)) = (d.sid, d.target());
@@ -3048,10 +2887,8 @@ impl App {
                         self.dialog = Dialog::Message { title: "Export Details".into(), text: format!("Couldn't save {}.\n\n{}", path.display(), why) };
                     }
                 },
-                Msg::Keychain { available, saved, session, citrix } => {
+                Msg::Keychain { available, saved, session } => {
                     self.keychain = Some(available);
-                    self.citrix.secret = citrix;
-                    self.citrix.loaded = true;
                     self.saved = saved.into_iter().map(|(h, u, p)| ((h, u), p)).collect();
                     // reconnect to the servers left connected last time, without moving the selection
                     let selected = self.selected.clone();
@@ -4129,22 +3966,6 @@ impl App {
                 Msg::KeychainError(e) => {
                     self.dialog = Dialog::Message { title: "Remember password".into(), text: format!("Couldn't save the password in the system's keychain.\n\n{}", e) };
                 }
-                Msg::CitrixChecked { connect, account, secret, result } => self.citrix_checked(connect, account, secret, result, ctx),
-                Msg::CitrixNote(n) => self.citrix.note = Some(n),
-                Msg::CitrixRead { client, result } => {
-                    self.citrix_site.reading = false;
-                    // (an account changed or forgotten meanwhile: not its site)
-                    if self.citrix.account.as_ref().map_or(false, |a| a.client_id == client) {
-                        self.citrix_site.read_at = Some(Instant::now());
-                        match result {
-                            Ok(d) => {
-                                self.citrix_site.data = Some(d);
-                                self.citrix_site.error = None;
-                            }
-                            Err(e) => self.citrix_site.error = Some(e),
-                        }
-                    }
-                }
                 Msg::ActionDone { sid, vm, log, err, label, op, text } => {
                     if let Some(s) = self.server_mut(sid) {
                         s.busy.remove(&vm);
@@ -5034,21 +4855,6 @@ impl App {
                     self.select("root".into());
                     self.tab = Tab::Alerts;
                 }
-                Intent::CitrixCloud => {
-                    self.select("root".into());
-                    self.tab = Tab::Citrix;
-                }
-                Intent::CitrixConnect => self.dialog = Dialog::Citrix(Box::new(crate::citrix::CitrixDialog::new(&self.citrix))),
-                Intent::CitrixRefresh => {
-                    if self.citrix.state.is_some() && !matches!(self.citrix.state, Some(Ok(()))) {
-                        // a failed check first (the read follows it)
-                        if !self.citrix.checking {
-                            self.citrix_check(None, ctx);
-                        }
-                    } else {
-                        self.citrix_read(true, ctx);
-                    }
-                }
                 Intent::DismissAlerts(list) => self.dismiss_alerts(list, ctx),
                 Intent::AlertRules(sid, cls, obj, name, watched) => self.open_alert_rules(sid, cls, obj, name, watched, ctx),
                 Intent::NewTemplate => {
@@ -5219,12 +5025,11 @@ impl App {
         let pal = self.pal;
         // (A VM's power actions are next to its tabs: see tab_actions; the theme is in Settings.)
         // When the window is too narrow for every label, the app's name in the corner goes first;
-        // then buttons show only their icons (the label becomes a tooltip): Updates, Advisor and
-        // Citrix Cloud first (rank 1), then New VM, ISO Library, VM Storage and the rest (rank 2),
-        // then Connect too.
+        // then buttons show only their icons (the label becomes a tooltip): Advisor first (rank
+        // 1), then New VM, ISO Library, VM Storage and the rest (rank 2), then Connect too.
         let fits = |level: u8, name: bool| {
             let w = |l: &str, rank: u8| if level >= rank { 32.0 } else { tool_width(ui, l) } + 2.0;
-            let buttons: f32 = w("Connect", 3) + w("New VM", 2) + w("Convert", 2) + w("ISO Library", 2) + w("VM Storage", 2) + w("Templates", 2) + w("Snapshots", 2) + w("Networks", 2) + w("Updates", 1) + w("Advisor", 1) + w("Citrix Cloud", 1) + w("Alerts", 2);
+            let buttons: f32 = w("Connect", 3) + w("New VM", 2) + w("Convert", 2) + w("ISO Library", 2) + w("VM Storage", 2) + w("Templates", 2) + w("Snapshots", 2) + w("Networks", 2) + w("Updates", 2) + w("Advisor", 1) + w("Alerts", 2);
             36.0 + 40.0 + 10.0 + 16.0 + buttons + if name { 160.0 } else { 0.0 } <= ui.available_width() // 160: the app's name
         };
         let (level, with_name) = [(0, true), (0, false), (1, false), (2, true), (2, false), (3, true)].into_iter().find(|&(l, n)| fits(l, n)).unwrap_or((3, false));
@@ -5277,7 +5082,7 @@ impl App {
             // a pool's updates: a red dot when one has security updates waiting, a yellow one (the
             // network tiles' "out") when one has others, or a server to restart for them
             let worst = self.servers.iter().filter_map(|s| self.pool_update_status(s.id)).map(|st| st.1).filter(|st| matches!(st, Standing::Pending | Standing::Bad)).max();
-            let resp = tool_button(ui, "updates", "Updates", has_pool, false, compact(1), &pal);
+            let resp = tool_button(ui, "updates", "Updates", has_pool, false, compact(2), &pal);
             if let Some(st) = worst {
                 ui.painter().circle_filled(resp.rect.min + vec2(24.0, 6.0), 4.0, if st == Standing::Bad { pal.red } else { pal.orange });
             }
@@ -5303,16 +5108,6 @@ impl App {
             };
             if resp.on_hover_text(tip).clicked() {
                 out.push(Intent::Advisor);
-            }
-            // Citrix Cloud: a dot when something in the site needs attention (red), or it can't
-            // be read (orange)
-            let (dot, tip) = self.citrix_badge();
-            let resp = tool_button(ui, "citrix", "Citrix Cloud", true, on(Tab::Citrix), compact(1), &pal);
-            if let Some(col) = dot {
-                ui.painter().circle_filled(resp.rect.min + vec2(24.0, 6.0), 4.0, col);
-            }
-            if resp.on_hover_text(tip).clicked() {
-                out.push(Intent::CitrixCloud);
             }
             // alerts: a bell, with how many need attention (red when one's critical)
             let need: Vec<Severity> = self.alert_rows().into_iter().map(|r| r.sev).filter(|s| s.needs_attention()).collect();
@@ -6596,7 +6391,7 @@ impl App {
         let has_data = sel.sid.and_then(|id| self.server(id)).map_or(false, |s| s.data.is_some());
         match sel.kind {
             // (Logs, as History: the bell's page's second tab, and Activities' "All of it in History")
-            Kind::Root => vec![Tab::Home, Tab::IsoLibrary, Tab::VmStorage, Tab::Templates, Tab::AllSnapshots, Tab::AllSchedules, Tab::Networks, Tab::Logs, Tab::Alerts, Tab::Convert, Tab::Conversions, Tab::Advisor, Tab::Citrix],
+            Kind::Root => vec![Tab::Home, Tab::IsoLibrary, Tab::VmStorage, Tab::Templates, Tab::AllSnapshots, Tab::AllSchedules, Tab::Networks, Tab::Logs, Tab::Alerts, Tab::Convert, Tab::Conversions, Tab::Advisor],
             Kind::Category => vec![Tab::Home, Tab::Search, Tab::Logs],
             Kind::Sr if self.sr_of(sel).map_or(false, |(_, x)| x.is_iso()) => vec![Tab::General, Tab::IsoFiles, Tab::Logs],
             Kind::Folder if sel.rref.as_deref() == Some("nets") => vec![Tab::Networking],
@@ -8914,10 +8709,6 @@ impl App {
             _ => None,
         };
         let mut reconnect_action = ReconnectAction::None;
-        // Settings' Citrix Cloud: how it stands; and what's asked of it, or of its dialog
-        let citrix_link = self.citrix.clone();
-        let mut citrix_settings = crate::citrix::SettingsAction::None;
-        let mut citrix_action = crate::citrix::DialogAction::None;
         let mut move_action: Option<(u32, MoveAction)> = None;
         // Move: the servers' load, read every few seconds while it's open, for its CPU bar
         let move_load = match &self.dialog {
@@ -9022,7 +8813,6 @@ impl App {
                     reconnect_action = d.ui(ctx, &pal, v);
                 }
             }
-            Dialog::Citrix(d) => citrix_action = d.ui(ctx, &pal),
             Dialog::None => {}
             Dialog::AddServer { server, user, password, error, remember } => {
                 dialog_window(ctx, "Connect to Server").show(ctx, |ui| {
@@ -9783,136 +9573,127 @@ impl App {
                             ui.add(egui::Label::new(egui::RichText::new(text).size(12.0).color(pal.ink_soft)).wrap());
                         });
                     };
-                    // the window can be shorter than all of it: it scrolls, its Close button stays in sight
-                    let max_h = (ctx.screen_rect().height() - 150.0).max(240.0);
-                    egui::ScrollArea::vertical().id_salt("settings-scroll").max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
-                        // room on the right for the scroll bar, which floats over what's under it
-                        ui.set_max_width(ui.available_width() - 12.0);
-                        heading(ui, "Appearance");
-                        ui.horizontal(|ui| {
-                            field_label(ui, "Theme:", label_w);
-                            let modes = [ThemeMode::Light, ThemeMode::Dark, ThemeMode::System];
-                            let mut chosen = modes.iter().position(|m| *m == theme_mode).unwrap_or(2);
-                            if crate::isolib::segmented(ui, &pal, &["Light", "Dark", "System"], &mut chosen, ui.available_width()) {
-                                theme = Some(modes[chosen]);
-                            }
-                        });
-                        ui.add_space(2.0);
-                        note(ui, "System follows your desktop's light or dark setting.");
-                        ui.add_space(10.0);
-                        ui.horizontal(|ui| {
-                            field_label(ui, "Size:", label_w);
-                            let mut chosen = ZOOMS.iter().enumerate().min_by(|a, b| (a.1 - zoom_now).abs().total_cmp(&(b.1 - zoom_now).abs())).map_or(1, |(i, _)| i);
-                            let names: Vec<String> = ZOOMS.iter().map(|z| format!("{:.0}%", z * 100.0)).collect();
-                            let names: Vec<&str> = names.iter().map(String::as_str).collect();
-                            if crate::isolib::segmented(ui, &pal, &names, &mut chosen, ui.available_width()) {
-                                zoom = Some(ZOOMS[chosen]);
-                            }
-                        });
-                        ui.add_space(2.0);
-                        note(ui, "How big everything is drawn. Ctrl + and Ctrl - change it too.");
-                        ui.add_space(18.0);
+                    heading(ui, "Appearance");
+                    ui.horizontal(|ui| {
+                        field_label(ui, "Theme:", label_w);
+                        let modes = [ThemeMode::Light, ThemeMode::Dark, ThemeMode::System];
+                        let mut chosen = modes.iter().position(|m| *m == theme_mode).unwrap_or(2);
+                        if crate::isolib::segmented(ui, &pal, &["Light", "Dark", "System"], &mut chosen, ui.available_width()) {
+                            theme = Some(modes[chosen]);
+                        }
+                    });
+                    ui.add_space(2.0);
+                    note(ui, "System follows your desktop's light or dark setting.");
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        field_label(ui, "Size:", label_w);
+                        let mut chosen = ZOOMS.iter().enumerate().min_by(|a, b| (a.1 - zoom_now).abs().total_cmp(&(b.1 - zoom_now).abs())).map_or(1, |(i, _)| i);
+                        let names: Vec<String> = ZOOMS.iter().map(|z| format!("{:.0}%", z * 100.0)).collect();
+                        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+                        if crate::isolib::segmented(ui, &pal, &names, &mut chosen, ui.available_width()) {
+                            zoom = Some(ZOOMS[chosen]);
+                        }
+                    });
+                    ui.add_space(2.0);
+                    note(ui, "How big everything is drawn. Ctrl + and Ctrl - change it too.");
+                    ui.add_space(18.0);
 
-                        heading(ui, "Saved passwords");
-                        let mut rows: Vec<&(String, String)> = saved_keys.iter().collect();
-                        rows.sort();
-                        match keychain {
-                            None => note_left(ui, &pal, "Looking at the system's keychain…"),
-                            Some(false) => note_left(ui, &pal, "This system has no keychain (Secret Service), so passwords can't be saved."),
-                            Some(true) if rows.is_empty() => note_left(ui, &pal, "None yet. Tick Remember password when you connect to keep one."),
-                            Some(true) => {
-                                egui::Frame::none().stroke(Stroke::new(1.0_f32, pal.border)).rounding(Rounding::same(8.0)).show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.spacing_mut().item_spacing.y = 0.0;
-                                    for (n, (h, u)) in rows.iter().map(|k| (&k.0, &k.1)).enumerate() {
-                                        if n > 0 {
-                                            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
-                                            ui.painter().line_segment([r.left_center(), r.right_center()], Stroke::new(1.0_f32, pal.border));
-                                        }
-                                        let w = ui.available_width();
-                                        ui.allocate_ui_with_layout(vec2(w, 40.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                            ui.add_space(12.0);
-                                            let at_start = startup.iter().any(|(sh, su)| sh.eq_ignore_ascii_case(h) && su == u);
-                                            // one line or two, in the middle of the row
-                                            let (big, small) = ui.fonts(|f| (f.row_height(&egui::TextStyle::Body.resolve(ui.style())), f.row_height(&FontId::proportional(11.5))));
-                                            let tall = big + if at_start { small + 1.0 } else { 0.0 };
-                                            ui.vertical(|ui| {
-                                                ui.spacing_mut().item_spacing.y = 1.0;
-                                                ui.add_space(((40.0 - tall) / 2.0).max(0.0));
-                                                ui.label(egui::RichText::new(format!("{}  ·  {}", h, u)).color(pal.ink));
-                                                if at_start {
-                                                    ui.label(egui::RichText::new("Connects when the app starts").size(11.5).color(pal.ink_soft));
-                                                }
-                                            });
-                                            let rest = ui.available_width();
-                                            ui.allocate_ui_with_layout(vec2(rest, 40.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                ui.add_space(6.0);
-                                                let tip = "Delete this password from the keychain; the app stops connecting here when it starts";
-                                                if flat_button(ui, "trash", "Forget", Some(pal.red), true, false, &pal).on_hover_text(tip).clicked() {
-                                                    forget = Some(((*h).clone(), (*u).clone()));
-                                                }
-                                            });
+                    heading(ui, "Saved passwords");
+                    let mut rows: Vec<&(String, String)> = saved_keys.iter().collect();
+                    rows.sort();
+                    match keychain {
+                        None => note_left(ui, &pal, "Looking at the system's keychain…"),
+                        Some(false) => note_left(ui, &pal, "This system has no keychain (Secret Service), so passwords can't be saved."),
+                        Some(true) if rows.is_empty() => note_left(ui, &pal, "None yet. Tick Remember password when you connect to keep one."),
+                        Some(true) => {
+                            egui::Frame::none().stroke(Stroke::new(1.0_f32, pal.border)).rounding(Rounding::same(8.0)).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                for (n, (h, u)) in rows.iter().map(|k| (&k.0, &k.1)).enumerate() {
+                                    if n > 0 {
+                                        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+                                        ui.painter().line_segment([r.left_center(), r.right_center()], Stroke::new(1.0_f32, pal.border));
+                                    }
+                                    let w = ui.available_width();
+                                    ui.allocate_ui_with_layout(vec2(w, 40.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                        ui.add_space(12.0);
+                                        let at_start = startup.iter().any(|(sh, su)| sh.eq_ignore_ascii_case(h) && su == u);
+                                        // one line or two, in the middle of the row
+                                        let (big, small) = ui.fonts(|f| (f.row_height(&egui::TextStyle::Body.resolve(ui.style())), f.row_height(&FontId::proportional(11.5))));
+                                        let tall = big + if at_start { small + 1.0 } else { 0.0 };
+                                        ui.vertical(|ui| {
+                                            ui.spacing_mut().item_spacing.y = 1.0;
+                                            ui.add_space(((40.0 - tall) / 2.0).max(0.0));
+                                            ui.label(egui::RichText::new(format!("{}  ·  {}", h, u)).color(pal.ink));
+                                            if at_start {
+                                                ui.label(egui::RichText::new("Connects when the app starts").size(11.5).color(pal.ink_soft));
+                                            }
                                         });
+                                        let rest = ui.available_width();
+                                        ui.allocate_ui_with_layout(vec2(rest, 40.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            ui.add_space(6.0);
+                                            let tip = "Delete this password from the keychain; the app stops connecting here when it starts";
+                                            if flat_button(ui, "trash", "Forget", Some(pal.red), true, false, &pal).on_hover_text(tip).clicked() {
+                                                forget = Some(((*h).clone(), (*u).clone()));
+                                            }
+                                        });
+                                    });
+                                }
+                            });
+                        }
+                    }
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new("Passwords are kept in your system's keychain, never in the app's own files.").size(12.0).color(pal.ink_soft));
+                    ui.add_space(18.0);
+
+                    heading(ui, "Storage");
+                    tick(ui, &pal, &mut repair_on, "Mount storage again when it's found unmounted");
+                    ui.add_space(2.0);
+                    ui.add(egui::Label::new(egui::RichText::new("As after a server started while the share was off. Each is tried once while it stays so; History says how it went.").size(12.0).color(pal.ink_soft)).wrap());
+                    ui.add_space(18.0);
+
+                    heading(ui, "Console");
+                    tick(ui, &pal, &mut clipboard_on, "Put what's copied in a console on this computer's clipboard");
+                    ui.add_space(2.0);
+                    ui.add(egui::Label::new(egui::RichText::new("Text copied in a console (a Windows VM with XenServer VM Tools, or text selected on a server's) comes onto this computer's clipboard. No key pastes this computer's clipboard into a console: Type the clipboard, in Actions, types it there.").size(12.0).color(pal.ink_soft)).wrap());
+                    ui.add_space(18.0);
+
+                    // each connected pool's license: a click looks into it
+                    if !licenses.is_empty() {
+                        heading(ui, "XenServer licenses");
+                        // its name and a way in on one line, how it stands under it
+                        for (sid, name, text, st) in &licenses {
+                            ui.horizontal(|ui| {
+                                let (r, _) = ui.allocate_exact_size(vec2(12.0, 18.0), Sense::hover());
+                                ui.painter().circle_filled(r.center(), 4.0, crate::pool_update::tone(&pal, *st));
+                                ui.label(egui::RichText::new(name.as_str()).color(pal.ink));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui.add(egui::Label::new(egui::RichText::new("Look into it  ›").size(13.0).color(pal.link)).sense(Sense::click())).on_hover_text("What each server has, its license server, why it stands so, and what to do; and changing the license server").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                        look_license = Some(*sid);
                                     }
                                 });
-                            }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.add_space(12.0 + ui.spacing().item_spacing.x);
+                                ui.add(egui::Label::new(egui::RichText::new(text.as_str()).size(12.5).color(pal.ink_soft)).wrap());
+                            });
                         }
-                        ui.add_space(6.0);
-                        ui.label(egui::RichText::new("Passwords are kept in your system's keychain, never in the app's own files.").size(12.0).color(pal.ink_soft));
                         ui.add_space(18.0);
+                    }
 
-                        citrix_settings = crate::citrix::settings_section(ui, &pal, &citrix_link, now_secs);
-                        ui.add_space(18.0);
-
-                        heading(ui, "Storage");
-                        tick(ui, &pal, &mut repair_on, "Mount storage again when it's found unmounted");
-                        ui.add_space(2.0);
-                        ui.add(egui::Label::new(egui::RichText::new("As after a server started while the share was off. Each is tried once while it stays so; History says how it went.").size(12.0).color(pal.ink_soft)).wrap());
-                        ui.add_space(18.0);
-
-                        heading(ui, "Console");
-                        tick(ui, &pal, &mut clipboard_on, "Put what's copied in a console on this computer's clipboard");
-                        ui.add_space(2.0);
-                        ui.add(egui::Label::new(egui::RichText::new("Text copied in a console (a Windows VM with XenServer VM Tools, or text selected on a server's) comes onto this computer's clipboard. No key pastes this computer's clipboard into a console: Type the clipboard, in Actions, types it there.").size(12.0).color(pal.ink_soft)).wrap());
-                        ui.add_space(18.0);
-
-                        // each connected pool's license: a click looks into it
-                        if !licenses.is_empty() {
-                            heading(ui, "XenServer licenses");
-                            // its name and a way in on one line, how it stands under it
-                            for (sid, name, text, st) in &licenses {
-                                ui.horizontal(|ui| {
-                                    let (r, _) = ui.allocate_exact_size(vec2(12.0, 18.0), Sense::hover());
-                                    ui.painter().circle_filled(r.center(), 4.0, crate::pool_update::tone(&pal, *st));
-                                    ui.label(egui::RichText::new(name.as_str()).color(pal.ink));
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        if ui.add(egui::Label::new(egui::RichText::new("Look into it  ›").size(13.0).color(pal.link)).sense(Sense::click())).on_hover_text("What each server has, its license server, why it stands so, and what to do; and changing the license server").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                                            look_license = Some(*sid);
-                                        }
-                                    });
-                                });
-                                ui.horizontal(|ui| {
-                                    ui.add_space(12.0 + ui.spacing().item_spacing.x);
-                                    ui.add(egui::Label::new(egui::RichText::new(text.as_str()).size(12.5).color(pal.ink_soft)).wrap());
-                                });
-                            }
-                            ui.add_space(18.0);
+                    heading(ui, "Updates");
+                    tick(ui, &pal, &mut updates_on, "Look for a new version when the app starts");
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        let label = if update_checking { "Looking…" } else { "Check now" };
+                        if flat_button(ui, "rescan", label, None, !update_checking, false, &pal).on_hover_text("Ask GitHub for the latest version").clicked() {
+                            check_now = true;
                         }
-
-                        heading(ui, "Updates");
-                        tick(ui, &pal, &mut updates_on, "Look for a new version when the app starts");
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            let label = if update_checking { "Looking…" } else { "Check now" };
-                            if flat_button(ui, "rescan", label, None, !update_checking, false, &pal).on_hover_text("Ask GitHub for the latest version").clicked() {
-                                check_now = true;
-                            }
-                            if let Some(n) = &update_note {
-                                ui.add(egui::Label::new(egui::RichText::new(n.as_str()).size(12.5).color(pal.ink_soft)).wrap());
-                            } else {
-                                ui.label(egui::RichText::new(format!("This is version {}.", env!("CARGO_PKG_VERSION"))).size(12.5).color(pal.ink_soft));
-                            }
-                        });
+                        if let Some(n) = &update_note {
+                            ui.add(egui::Label::new(egui::RichText::new(n.as_str()).size(12.5).color(pal.ink_soft)).wrap());
+                        } else {
+                            ui.label(egui::RichText::new(format!("This is version {}.", env!("CARGO_PKG_VERSION"))).size(12.5).color(pal.ink_soft));
+                        }
                     });
                     ui.add_space(14.0);
                     dialog_buttons(ui, |ui| {
@@ -10134,31 +9915,6 @@ impl App {
         }
         if close {
             self.dialog = Dialog::None;
-        }
-        match citrix_settings {
-            crate::citrix::SettingsAction::None => {}
-            crate::citrix::SettingsAction::Open => {
-                let mut d = crate::citrix::CitrixDialog::new(&self.citrix);
-                d.from_settings = true;
-                self.dialog = Dialog::Citrix(Box::new(d));
-            }
-            crate::citrix::SettingsAction::Forget => self.citrix_forget(),
-        }
-        match citrix_action {
-            crate::citrix::DialogAction::None => {}
-            // back to Settings, when it was opened there
-            crate::citrix::DialogAction::Close => {
-                let back = matches!(&self.dialog, Dialog::Citrix(d) if d.from_settings);
-                self.dialog = if back { Dialog::Settings { startup: load_session() } } else { Dialog::None };
-            }
-            crate::citrix::DialogAction::Connect(a, typed) => {
-                if let Some(secret) = typed.or_else(|| self.citrix.secret.clone()) {
-                    if let Dialog::Citrix(d) = &mut self.dialog {
-                        d.busy = true;
-                    }
-                    self.citrix_check(Some((a, secret)), ctx);
-                }
-            }
         }
         match tool_step {
             crate::hosttools::ToolAction::None => {}
@@ -10492,14 +10248,6 @@ impl eframe::App for App {
         let pal = self.pal;
         self.tick(ctx);
         self.poll_pool_updates(ctx);
-        // Citrix Cloud: checked once its secret's read from the keychain, then twice a day (its
-        // secret renewed when due); after a failure, again in a quarter of an hour
-        let again = if matches!(self.citrix.state, Some(Err(_))) { 15 * 60 } else { 12 * 3600 };
-        if self.shot_path.is_none() && !self.citrix.checking && self.citrix.secret.is_some() && self.citrix.checked_at.map_or(true, |t| t.elapsed() > Duration::from_secs(again)) {
-            self.citrix_check(None, ctx);
-        }
-        self.citrix_read(false, ctx);
-        self.citrix_relink();
         self.poll_messages(ctx);
         self.note_app_alerts();
         self.reconnect_needs_you(ctx);
@@ -10873,50 +10621,6 @@ impl eframe::App for App {
                     });
                     self.dialog = Dialog::Update(Box::new(UpdateDialog { release, exe: Some(PathBuf::from("/tmp/simple-vm-manager")), transfer, error: None }));
                 }
-                "citrix-settings" | "citrix-connect" | "citrix-connect-help" | "citrix-connect-error" => {
-                    // Settings with a Citrix Cloud account connected; its dialog, how to make one,
-                    // and a refused secret
-                    self.keychain = Some(true);
-                    let a = crate::citrix::Account { customer: "a1b2c3d4e5f6".into(), client_id: "7d1e5a90-3c2b-4f6e-9a8d-1b2c3d4e5f60".into(), japan: false, site: "Home DaaS".into(), site_id: "demo".into(), expires: Some(unix_now() + 150 * 86_400) };
-                    self.citrix = crate::citrix::Link { account: Some(a.clone()), secret: Some("kept".into()), loaded: true, state: Some(Ok(())), checked_at: Some(Instant::now()), ..Default::default() };
-                    self.dialog = match self.shot_show.as_str() {
-                        "citrix-settings" => Dialog::Settings { startup: vec![] },
-                        _ => {
-                            let mut d = crate::citrix::CitrixDialog::new(&crate::citrix::Link::default());
-                            d.help = self.shot_show == "citrix-connect-help";
-                            if self.shot_show == "citrix-connect-error" {
-                                d = crate::citrix::CitrixDialog::new(&self.citrix);
-                                d.error = Some(crate::citrix::Fault::Refused.text());
-                            }
-                            Dialog::Citrix(Box::new(d))
-                        }
-                    };
-                }
-                // the Citrix Cloud page: not connected; connected to the demo site (with a
-                // Delivery Group unfolded; with SVM_DEMO_MANY_VMS, a VDA on each desktop); and a
-                // VM's Overview with its VDA's card: someone on it (Desktop 003), or not
-                // registered though it runs (Desktop 002); without SVM_DEMO_MANY_VMS, Test Desktop
-                "citrix-page" | "citrix-page-group" | "citrix-page-off" | "citrix-vm" | "citrix-vm-trouble" => {
-                    if self.shot_show != "citrix-page-off" {
-                        let a = crate::citrix::Account { customer: "a1b2c3d4e5f6".into(), client_id: "7d1e5a90-3c2b-4f6e-9a8d-1b2c3d4e5f60".into(), japan: false, site: "Home DaaS".into(), site_id: "demo".into(), expires: Some(unix_now() + 150 * 86_400) };
-                        self.citrix = crate::citrix::Link { account: Some(a), secret: Some("kept".into()), loaded: true, state: Some(Ok(())), checked_at: Some(Instant::now()), ..Default::default() };
-                        let mut d = crate::citrix::demo_snapshot(&self.citrix_demo_vms(), unix_now());
-                        d.at -= 40;
-                        self.citrix_site.data = Some(d);
-                        self.citrix_site.read_at = Some(Instant::now());
-                    }
-                    if self.shot_show.starts_with("citrix-vm") {
-                        let want = if self.shot_show == "citrix-vm" { "vm-desk-003" } else { "vm-desk-002" };
-                        let vm = if self.servers.iter().filter_map(|s| s.data.as_ref()).any(|d| d.vm(want).is_some()) { want } else { "vm-desk" };
-                        out.extend(sel.sid.map(|sid| Intent::Select(format!("vm:{}:{}", sid, vm))));
-                        out.push(Intent::Tab(Tab::Overview));
-                    } else {
-                        out.push(Intent::CitrixCloud);
-                        if self.shot_show == "citrix-page-group" {
-                            ctx.data_mut(|d| d.insert_temp(egui::Id::new(("citrix-group", "Windows 11 Desktops")), true));
-                        }
-                    }
-                }
                 "settings" => {
                     // two made-up saved passwords, one connecting at startup
                     self.keychain = Some(true);
@@ -11152,8 +10856,6 @@ impl eframe::App for App {
                 self.tab_actions(ui, free, &sel, current, actions, &mut out);
             } else if sel.kind == Kind::Root && current == Tab::IsoLibrary {
                 self.iso_library_actions(ui, free, &mut out);
-            } else if sel.kind == Kind::Root && current == Tab::Citrix {
-                self.citrix_actions(ui, free, &mut out);
             } else if sel.kind == Kind::Root && matches!(current, Tab::VmStorage | Tab::Templates | Tab::Networks) {
                 // the page's one action: adding to it
                 let (label, tip, intent) = match current {
@@ -11297,7 +10999,6 @@ impl eframe::App for App {
                 Tab::Logs => self.logs(ui, &sel, &mut out),
                 Tab::Helper => self.helper_page(ui, &sel, &mut out),
                 Tab::Advisor => self.advisor_page(ui, &mut out),
-                Tab::Citrix => self.citrix_page(ui, &mut out),
                 Tab::Convert => self.convert_page(ui, &mut out),
                 Tab::Conversions => self.conversions_page(ui, &mut out),
             });
@@ -12244,7 +11945,6 @@ fn root_page(tab: Tab) -> Option<(&'static str, &'static str)> {
         Tab::Networks => Some(("Networks", "networks")),
         Tab::Convert | Tab::Conversions => Some(("VM Conversion", "convert")),
         Tab::Advisor => Some(("Advisor", "advisor")),
-        Tab::Citrix => Some(("Citrix Cloud", "citrix")),
         Tab::Alerts | Tab::Logs => Some(("Notifications", "alerts")),
         _ => None,
     }

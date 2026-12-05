@@ -95,8 +95,6 @@ struct Around {
 impl App {
     pub(super) fn overview(&mut self, ui: &mut Ui, sel: &Node, out: &mut Vec<Intent>) {
         let pal = self.pal;
-        // (its VDA, when Citrix Cloud has one on it)
-        self.citrix_relink();
         // (the Helper VM's start order, to say so on Startup)
         if let Some(sid) = sel.sid {
             let ctx = ui.ctx().clone();
@@ -105,8 +103,6 @@ impl App {
         }
         let Some((s, d, v)) = self.vm_of(sel) else { return };
         let v = v.clone();
-        let citrix = self.citrix_vm(s.id, &v.rref);
-        let now = unix_now();
         let home = v.home().map(String::from);
         // a server's own storage only when the VM belongs with that server
         let seen = |h: &Option<String>| h.is_none() || *h == home;
@@ -234,12 +230,6 @@ impl App {
                         section(ui, &pal, "USB");
                         usb_devices(ui, &pal, &v, &at, out);
                     };
-                    // its VDA, beside USB (none when it has none)
-                    let cx: Card = &|ui, _, out| {
-                        if let Some(c) = &citrix {
-                            super::citrix_page::vm_card(ui, &pal, c, now, out);
-                        }
-                    };
                     if w >= 720.0 {
                         // two by two: Resources and Disks, then Startup and Network, the two
                         // panels of a row as tall as each other; then USB under Startup
@@ -248,17 +238,12 @@ impl App {
                         ui.add_space(24.0);
                         pair(ui, "startup-network", half, ov, out, start, net);
                         ui.add_space(24.0);
-                        if citrix.is_some() {
-                            pair(ui, "usb-citrix", half, ov, out, usb, cx);
-                        } else {
-                            ui.vertical(|ui| {
-                                ui.set_width(half);
-                                usb(ui, ov, out);
-                            });
-                        }
+                        ui.vertical(|ui| {
+                            ui.set_width(half);
+                            usb(ui, ov, out);
+                        });
                     } else {
-                        let cards: &[Card] = if citrix.is_some() { &[res, start, dsk, net, usb, cx] } else { &[res, start, dsk, net, usb] };
-                        for (i, card) in cards.iter().enumerate() {
+                        for (i, card) in [res, start, dsk, net, usb].into_iter().enumerate() {
                             if i > 0 {
                                 ui.add_space(24.0);
                             }
@@ -269,10 +254,6 @@ impl App {
                 });
             });
         });
-        // (its VDA read every minute while it's shown)
-        if citrix.is_some() {
-            self.citrix_site.watched = Some(Instant::now());
-        }
     }
 }
 
@@ -358,9 +339,7 @@ pub(super) fn panel(ui: &mut Ui, pal: &Pal, add: impl FnOnce(&mut Ui)) {
         };
         ui.data_mut(|d| d.insert_temp(egui::Id::new(PANEL_ENDS), ends + PANEL_EDGE));
         let shown = ui.min_rect().max.y;
-        // (`least` is a place on the screen: a panel not in a row of cards has none, or one
-        // scrolled up past the window's top would be padded down to it, and grow as it scrolls)
-        let least = fit.map_or(f32::NEG_INFINITY, |f| f.least - PANEL_EDGE);
+        let least = fit.map_or(0.0, |f| f.least - PANEL_EDGE);
         if shown < least {
             // (set_min_height would count from below the rows)
             ui.add_space(least - shown);
