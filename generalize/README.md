@@ -36,6 +36,18 @@ u=https://raw.githubusercontent.com/jpaferreira-git/simple-vm-manager/main/gener
 As root, leave out `sudo`. [linux.sh](linux.sh), for Debian, Ubuntu, Rocky/Alma/RHEL, Fedora,
 openSUSE and Arch (with systemd):
 
+- installs or updates **XenServer's guest agent** (xe-guest-utilities, what tells XenServer the
+  VM's IP addresses, memory in use and system) to the newest XenServer offers, so every VM made
+  from the template has it. XenServer publishes it only as a download, not in a package
+  repository, so `apt upgrade` doesn't update it (Ubuntu's own package is an old version). The
+  script reads the newest one's link off [XenServer's downloads page](https://www.xenserver.com/downloads)
+  (there's no fixed "latest" address), or uses the one known when it was written (10.0.0-1,
+  checked against its SHA-256) when the page can't be read, and installs it only when what's
+  there is older or missing: the .deb (with a systemd unit for it, as its init script no longer
+  runs on newer systemd) or the .rpm. Only on a XenServer VM with an Intel/AMD processor, and a
+  system with dpkg or rpm (not Arch). Downloading it means accepting XenServer's download terms.
+  The drivers themselves (disks, network) are in the kernel, which the system's updates keep up
+  to date;
 - clears the **machine ID** (`/etc/machine-id`, and D-Bus's copy): each VM makes its own when it
   first starts, and its DHCP client ID with it;
 - removes the **SSH host keys**: each VM makes its own. Debian's and Ubuntu's SSH doesn't do that
@@ -48,7 +60,8 @@ openSUSE and Arch (with systemd):
 - shuts the VM down.
 
 It waits 5 seconds first (Ctrl+C stops it). Options, after `sudo bash -s --`: `--dry-run` only
-says what it would do, `--no-poweroff` leaves the VM on. If something doesn't go through it says
+says what it would do, `--no-poweroff` leaves the VM on, `--no-agent` leaves XenServer's agent
+as it is. If something doesn't go through it says
 what, and leaves the VM on.
 
 What it leaves to you: the **hostname** (the VMs start with the template's: `sudo hostnamectl
