@@ -160,8 +160,9 @@ pub fn paint_icon(p: &Painter, rect: Rect, kind: IconKind, pal: &Pal, bg: Color3
             }
         }
         IconKind::Busy(tone) => {
-            // a faint ring, and an arc going round it
-            let col = tone.color(pal);
+            // a faint ring, and an arc going round it; white on a selected row (the accent
+            // colour), where a coloured one is lost
+            let col = if bg == pal.accent { pal.on_accent } else { tone.color(pal) };
             let turn = (p.ctx().input(|i| i.time) * 300.0 % 360.0) as f32;
             p.circle_stroke(o + vec2(8.0, 8.0), 5.8, Stroke::new(1.8_f32, col.gamma_multiply(0.22)));
             arc(p, o + vec2(8.0, 8.0), 5.8, turn, turn + 110.0, Stroke::new(1.9_f32, col));
