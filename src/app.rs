@@ -9327,8 +9327,7 @@ impl App {
                         if *power_cut {
                             crate::newvm::alert(ui, &pal, false, "Taken while the VM was running.", "VMs made from it start as after a power cut: they check their disks, and programs that were busy may need to recover.", None);
                         }
-                        let tip = "Windows: run  sysprep /generalize /oobe /shutdown  first.\nLinux: empty the machine ID (truncate -s 0 /etc/machine-id) and delete the SSH host keys (/etc/ssh/ssh_host_*), then shut it down; on Debian and Ubuntu, run  ssh-keygen -A  on each new VM.";
-                        crate::newvm::alert(ui, &pal, false, "Generalize it first, so its copies don't clash.", tip, None);
+                        generalize_steps(ui, &pal);
                     }
                     ui.add_space(4.0);
                     dialog_buttons(ui, |ui| {
@@ -11021,7 +11020,7 @@ impl eframe::App for App {
                 if flat_button(&mut child, "copy", "Copy", None, !busy, compact, &pal).on_hover_text("Make another template just like this one, to change without touching it").clicked() {
                     out.push(Intent::CopyVm(sid, tref.clone()));
                 }
-                if flat_button(&mut child, "start", "Instant VM", Some(pal.green), !busy, compact, &pal).on_hover_text(INSTANT_TIP).clicked() {
+                if flat_button(&mut child, "instant", "Instant VM", Some(pal.accent), !busy, compact, &pal).on_hover_text(INSTANT_TIP).clicked() {
                     out.push(Intent::InstantVm(sid, tref.clone()));
                 }
                 if flat_button(&mut child, "newvm", "New VM", Some(pal.accent), !busy, compact, &pal).on_hover_text("Make a VM from this template, choosing its settings").clicked() {
@@ -11921,8 +11920,80 @@ fn force_of(op: &str) -> Option<usize> {
 /// Why Copy VM and Make Template wait for a VM to be off.
 const SHUT_DOWN_FIRST: &str = "Shut it down first: a copy of a running VM is like one after a power cut";
 
+/// Run in a VM before it's made a template, so the VMs made from it don't share its identity:
+/// Windows' (sysprep, which shuts it down), Linux's (its machine ID and SSH host keys, then off),
+/// and what a Debian or Ubuntu VM made from it then needs for SSH (new host keys).
+const GENERALIZE_WINDOWS: &str = r"C:\Windows\System32\Sysprep\sysprep.exe /generalize /oobe /shutdown";
+const GENERALIZE_LINUX: &str = "sudo truncate -s 0 /etc/machine-id && sudo rm -f /etc/ssh/ssh_host_* && sudo poweroff";
+const NEW_SSH_KEYS: &str = "sudo ssh-keygen -A && sudo reboot";
+
+/// Make Template's caution: generalize the VM first (one line in the caution colours), then a
+/// bullet for Windows and one for Linux, each command in a box with Copy beside it.
+fn generalize_steps(ui: &mut Ui, pal: &Pal) {
+    crate::newvm::alert(ui, pal, false, "Generalize it first, so its copies don't clash.", "Run this in the VM: it shuts down by itself when done.", None);
+    ui.add_space(2.0);
+    // "•  Windows, in a command prompt…": the system's name in bold
+    let bullet = |ui: &mut Ui, os: &str, text: &str| {
+        let mut job = egui::text::LayoutJob::default();
+        let fmt = |family: FontFamily, color: Color32| egui::TextFormat { font_id: FontId::new(13.0, family), color, ..Default::default() };
+        job.append(&format!("•  {}", os), 0.0, fmt(FontFamily::Name("bold".into()), pal.ink));
+        job.append(&format!(", {}", text), 0.0, fmt(FontFamily::Proportional, pal.ink_soft));
+        ui.label(job);
+    };
+    let indented = |ui: &mut Ui, command: &str| {
+        ui.horizontal(|ui| {
+            ui.add_space(12.0);
+            ui.vertical(|ui| copy_command(ui, pal, command));
+        });
+    };
+    ui.spacing_mut().item_spacing.y = 4.0;
+    bullet(ui, "Windows", "in a command prompt as administrator:");
+    indented(ui, GENERALIZE_WINDOWS);
+    ui.add_space(2.0);
+    bullet(ui, "Linux", "in a terminal:");
+    indented(ui, GENERALIZE_LINUX);
+    ui.horizontal(|ui| {
+        ui.add_space(12.0);
+        ui.label(egui::RichText::new("Then, on each VM made from it (Debian and Ubuntu), so SSH works:").size(12.0).color(pal.ink_faint));
+    });
+    indented(ui, NEW_SSH_KEYS);
+    ui.add_space(6.0);
+}
+
+/// A command in a box (all of it, wrapped), with Copy beside it ("Copied" for a moment after).
+fn copy_command(ui: &mut Ui, pal: &Pal, command: &str) {
+    let id = egui::Id::new(("copied", command));
+    let now = ui.input(|i| i.time);
+    let copied = ui.ctx().data(|d| d.get_temp::<f64>(id)).map_or(false, |t| now - t < 2.0);
+    if copied {
+        ui.ctx().request_repaint_after(Duration::from_millis(300));
+    }
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        // (room for "Copied" too, so the dialog doesn't widen when it shows)
+        let button_w = 92.0;
+        let w = (ui.available_width() - button_w - 6.0).max(120.0);
+        egui::Frame::none()
+            .fill(if pal.dark { Color32::from_rgb(15, 16, 19) } else { Color32::from_rgb(250, 250, 251) })
+            .stroke(Stroke::new(1.0_f32, pal.border))
+            .rounding(Rounding::same(5.0))
+            .inner_margin(egui::Margin::symmetric(8.0, 5.0))
+            .show(ui, |ui| {
+                ui.set_width(w - 16.0);
+                ui.add(egui::Label::new(egui::RichText::new(command).font(FontId::monospace(12.0)).color(pal.ink)).wrap());
+            });
+        let (glyph, label) = if copied { ("check", "Copied") } else { ("copy", "Copy") };
+        ui.allocate_ui_with_layout(vec2(button_w, 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            if flat_button(ui, glyph, label, Some(if copied { pal.green } else { pal.link }), true, false, pal).on_hover_text("Copy the command, to paste it in the VM").clicked() {
+                ui.ctx().copy_text(command.to_string());
+                ui.ctx().data_mut(|d| d.insert_temp(id, now));
+            }
+        });
+    });
+}
+
 /// What Instant VM from Template does.
-const INSTANT_TIP: &str = "Make a VM from it as it is (its CPUs, memory, disks and cards) and start it, in one click";
+const INSTANT_TIP: &str = "Instant VM: make a new VM from it as it is (its CPUs, memory, disks and cards) and start that VM, in one click. The template itself never runs";
 
 /// Why Export waits: the VM is busy, its server is down, or it's in a state it can't be saved in.
 const CANT_EXPORT: &str = "It can't be exported right now (busy, or its server isn't answering)";
