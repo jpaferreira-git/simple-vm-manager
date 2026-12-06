@@ -931,6 +931,17 @@ fn facts(ui: &mut Ui, pal: &Pal, v: &VmInfo, at: &Around, ov: &mut OverviewEdit,
         return;
     }
 
+    // while it runs: the command that generalizes it before it's made a template, for its system
+    // (both while that isn't known; none for a BSD), always at hand
+    let os = v.os.to_lowercase();
+    let generalize: &[(bool, &str)] = match () {
+        _ if os.contains("windows") => &[(true, "Copy the Windows command")],
+        _ if os.contains("bsd") => &[],
+        _ if os.is_empty() => &[(true, "Windows command"), (false, "Linux command")],
+        _ => &[(false, "Copy the Linux command")],
+    };
+    let generalize = if v.power == PowerState::Running && at.down.is_none() { generalize } else { &[] };
+
     let r = line(ui, "IP address");
     if v.ip.is_empty() {
         value(ui, r, if v.power == PowerState::Running { "None yet" } else { "None while it's off" }, pal.ink_faint, r.width(), "ip");
@@ -944,6 +955,15 @@ fn facts(ui: &mut Ui, pal: &Pal, v: &VmInfo, at: &Around, ov: &mut OverviewEdit,
         paint_glyph(ui.painter(), Rect::from_center_size(b.center(), vec2(14.0, 14.0)), "copy", pal.ink_soft);
         if resp.clicked() {
             ui.ctx().copy_text(v.ip.clone());
+        }
+    }
+
+    if !generalize.is_empty() {
+        let r = line(ui, "Generalize");
+        let mut x = r.min.x;
+        for &(windows, label) in generalize {
+            copy_link_at(ui, pal, Rect::from_min_max(pos2(x, r.min.y), r.max), label, &generalize_command(windows), GENERALIZE_TIP);
+            x += copy_link_width(ui, label) + 16.0;
         }
     }
 }

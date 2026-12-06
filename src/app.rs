@@ -353,6 +353,9 @@ struct LogEntry {
     /// plain Shut Down or Reboot, everyday and over in moments; a change to a VM's settings (its
     /// name, its description...), seen on its own page.
     quiet: bool,
+    /// Opens Activities as soon as it begins, not after `WAITED`: what the user started with one
+    /// click, with no dialog to show it, and that always takes a while (Instant VM).
+    at_once: bool,
     /// For a job the app takes through several steps: what closing the app now would leave
     /// half done (the step under way finishes on the server, the rest doesn't happen).
     if_closed: Option<String>,
@@ -936,6 +939,11 @@ pub struct App {
     iso_deleting: HashSet<String>,
     /// VMs being deleted right now.
     vm_deleting: HashSet<String>,
+    /// VMs being made (New VM, Instant VM), by pool and name, till they're made and, when asked,
+    /// started: the next one made meanwhile can't take that name (the pool's list doesn't have
+    /// them yet, and a job is known by its VM's name). Some: the template an Instant VM comes
+    /// from, busy (its buttons greyed) till then, so one click makes one VM.
+    making: HashMap<(u32, String), Option<String>>,
     /// Servers being shut down (or restarted) right now.
     host_busy: HashSet<String>,
     /// Servers restarted from here that aren't back yet.
@@ -1089,6 +1097,7 @@ impl App {
             snap_deleting: HashSet::new(),
             iso_deleting: HashSet::new(),
             vm_deleting: HashSet::new(),
+            making: HashMap::new(),
             host_busy: HashSet::new(),
             host_rebooting: HashMap::new(),
             host_waking: HashMap::new(),
@@ -1436,16 +1445,23 @@ impl App {
     }
 
     /// Makes a VM in the background (the dialog waits, showing each call in `trace`).
-    fn create_vm(&mut self, sid: u32, spec: NewVm, trace: Arc<Trace>, ctx: &egui::Context) {
+    fn create_vm(&mut self, sid: u32, mut spec: NewVm, trace: Arc<Trace>, ctx: &egui::Context) -> Option<String> {
         let Some(s) = self.server(sid) else {
             if let Dialog::NewVm(d) = &mut self.dialog {
                 d.failed("This pool isn't connected any more. Connect to it again, then try again.".into());
             }
-            return;
+            return None;
         };
+        // one with this name is still being made (not in the pool's list yet): this one gets its own
+        if self.making.contains_key(&(sid, spec.name.clone())) {
+            let taken: Vec<String> = self.making.keys().filter(|(m, _)| *m == sid).map(|(_, n)| n.clone())
+                .chain(s.data.iter().flat_map(|d| d.vms.iter().map(|v| v.name.clone()))).collect();
+            spec.name = unique_name(&spec.name, &taken);
+        }
         let (conn, tx, ctx, server) = (s.conn.clone(), self.tx.clone(), ctx.clone(), s.name());
         let snapshot = s.data.as_ref().map_or(false, |d| d.vms.iter().any(|v| v.snapshot(&spec.template).is_some()));
         self.creating += 1;
+        self.making.insert((sid, spec.name.clone()), None);
         let what = match (spec.from_template, snapshot) {
             (true, true) => format!("Creating VM '{}' from a snapshot", spec.name),
             (true, false) => format!("Creating VM '{}' from a template", spec.name),
@@ -1459,6 +1475,7 @@ impl App {
             self.if_closed(log, format!("'{}' is left half made: when the app opens again, it asks whether to delete it.", spec.name));
         }
         self.remember_unfinished(sid, &spec.name);
+        let name = spec.name.clone();
         std::thread::spawn(move || {
             crate::conn::watch(&prog);
             let result = conn.create_vm(&spec, &trace);
@@ -1472,6 +1489,17 @@ impl App {
                 ctx.request_repaint();
             }
         });
+        Some(name)
+    }
+
+    /// The VM `name` is made and started (or that failed): its name is free again, and the
+    /// template an Instant VM came from isn't busy any more.
+    fn made_vm(&mut self, sid: u32, name: &str) {
+        if let Some(Some(tpl)) = self.making.remove(&(sid, name.to_string())) {
+            if let Some(s) = self.server_mut(sid) {
+                s.busy.remove(&tpl);
+            }
+        }
     }
 
     /// Asks GitHub for the latest release in the background (`asked`: from Settings' Check now).
@@ -2666,6 +2694,7 @@ impl App {
             progress: (status == "In progress").then(Progress::new),
             activity: status == "In progress",
             quiet: false,
+            at_once: false,
             if_closed: None,
         });
         self.log.len() - 1
@@ -2806,7 +2835,7 @@ impl App {
     fn activities_due(&mut self, ctx: &egui::Context) -> Option<usize> {
         let from = self.show_activities?;
         let mine = || self.log.iter().skip(from).filter(|e| e.activity && !e.quiet);
-        let ran = mine().filter(|e| e.status == "In progress").map(|e| e.started.elapsed()).max();
+        let ran = mine().filter(|e| e.status == "In progress").map(|e| if e.at_once { e.started.elapsed().max(WAITED) } else { e.started.elapsed() }).max();
         let failed = mine().any(|e| e.status == "Failed");
         let dialog = !matches!(self.dialog, Dialog::None) || self.conv.dialog.is_some();
         match activities_wait(ran, failed, dialog) {
@@ -3264,6 +3293,7 @@ impl App {
                     let server = self.server(sid).map(|s| s.name()).unwrap_or_default();
                     if result.is_err() || !start {
                         self.creating = self.creating.saturating_sub(1);
+                        self.made_vm(sid, &name);
                     }
                     match result {
                         Ok(vm) => {
@@ -3313,6 +3343,7 @@ impl App {
                 }
                 Msg::VmStarted { sid, vm, name, result } => {
                     self.creating = self.creating.saturating_sub(1);
+                    self.made_vm(sid, &name);
                     let server = self.server(sid).map(|s| s.name()).unwrap_or_default();
                     // still watching it in the dialog?
                     let watching = matches!(&self.dialog, Dialog::NewVm(d) if d.made_vm() == Some(vm.as_str()));
@@ -4736,9 +4767,23 @@ impl App {
                     }
                 }
                 Intent::InstantVm(sid, tpl) => {
+                    // one VM a click: the template is busy till the last one's made and started
+                    if self.server(sid).map_or(true, |s| s.busy.contains_key(&tpl)) {
+                        continue;
+                    }
                     let Some(d) = self.server(sid).and_then(|s| s.data.as_ref()) else { continue };
                     match NewVmDialog::instant(sid, d, &tpl) {
-                        Ok(spec) => self.create_vm(sid, spec, Arc::new(Trace::default()), ctx),
+                        Ok(spec) => {
+                            let Some(name) = self.create_vm(sid, spec, Arc::new(Trace::default()), ctx) else { continue };
+                            self.making.insert((sid, name.clone()), Some(tpl.clone()));
+                            if let Some(s) = self.server_mut(sid) {
+                                s.busy.insert(tpl.clone(), (format!("Making VM '{}'…", name), "instant"));
+                            }
+                            // no dialog shows it going: Activities, at once
+                            if let Some(&log) = self.jobs.get(&format!("newvm:{}:{}", sid, name)) {
+                                self.log[log].at_once = true;
+                            }
+                        }
                         Err(why) => {
                             let name = d.user_template(&tpl).map(|t| t.name.clone()).unwrap_or_default();
                             self.dialog = Dialog::Message { title: "Instant VM".into(), text: format!("A VM can't be made from '{}' as it is.\n\n{}\n\nNew VM from Template… lets you choose its settings.", name, why) };
@@ -8277,6 +8322,13 @@ impl App {
         ui.add_space(10.0);
         ui.label(egui::RichText::new(format!("{} template{}", tpls.len(), if tpls.len() == 1 { "" } else { "s" })).color(pal.ink_soft));
         ui.label(egui::RichText::new("Made from your VMs, to make new VMs from: New Template picks the VM.").size(12.0).color(pal.ink_faint));
+        // the commands that generalize a VM before (Make Template shows them too), always at hand
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            ui.label(egui::RichText::new("Generalize the VM first, in it:").size(12.0).color(pal.ink_faint));
+            copy_link(ui, &pal, "Windows command", &generalize_command(true), GENERALIZE_TIP);
+            copy_link(ui, &pal, "Linux command", &generalize_command(false), GENERALIZE_TIP);
+        });
         let wide = ui.available_width() >= 640.0;
         let mut headers = vec!["Name"];
         if all && pools > 1 {
@@ -11020,7 +11072,8 @@ impl eframe::App for App {
                 if flat_button(&mut child, "copy", "Copy", None, !busy, compact, &pal).on_hover_text("Make another template just like this one, to change without touching it").clicked() {
                     out.push(Intent::CopyVm(sid, tref.clone()));
                 }
-                if flat_button(&mut child, "instant", "Instant VM", Some(pal.accent), !busy, compact, &pal).on_hover_text(INSTANT_TIP).clicked() {
+                let doing = s.busy.get(&tref).map(|b| format!("{}: see Activities", b.0)).unwrap_or_else(|| "Busy right now".into());
+                if flat_button(&mut child, "instant", "Instant VM", Some(pal.accent), !busy, compact, &pal).on_hover_text(INSTANT_TIP).on_disabled_hover_text(doing).clicked() {
                     out.push(Intent::InstantVm(sid, tref.clone()));
                 }
                 if flat_button(&mut child, "newvm", "New VM", Some(pal.accent), !busy, compact, &pal).on_hover_text("Make a VM from this template, choosing its settings").clicked() {
@@ -12011,6 +12064,46 @@ fn copy_command(ui: &mut Ui, pal: &Pal, command: &str) {
             }
         });
     });
+}
+
+/// Said beside the generalize commands' Copy links (a VM's Overview, the Templates page).
+const GENERALIZE_TIP: &str = "Paste it in the VM before Make Template: each VM made from the template then gets its own identity. It shuts the VM down when done";
+
+/// The width of a Copy link (`copy_link_at`): its glyph and its label, or "Copied" if longer.
+fn copy_link_width(ui: &Ui, label: &str) -> f32 {
+    let w = |t: &str| ui.painter().layout_no_wrap(t.to_string(), FontId::proportional(13.5), Color32::WHITE).size().x;
+    20.0 + w(label).max(w("Copied"))
+}
+
+/// A link that copies `command`: the copy glyph and `label` ("Copied" with a tick for a moment
+/// after), from `at`'s left, at its mid-height; the command and `tip` on hover.
+fn copy_link_at(ui: &mut Ui, pal: &Pal, at: Rect, label: &str, command: &str, tip: &str) {
+    let id = egui::Id::new(("copied", command));
+    let now = ui.input(|i| i.time);
+    let copied = ui.ctx().data(|d| d.get_temp::<f64>(id)).map_or(false, |t| now - t < 2.0);
+    if copied {
+        ui.ctx().request_repaint_after(Duration::from_millis(300));
+    }
+    let (glyph, text, col) = if copied { ("check", "Copied", pal.green) } else { ("copy", label, pal.link) };
+    let g = ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(13.5), col);
+    let y = at.center().y;
+    let hit = Rect::from_min_size(pos2(at.min.x - 2.0, y - 11.0), vec2(copy_link_width(ui, label) + 4.0, 22.0));
+    let resp = ui.interact(hit, ui.id().with(("copy-link", command)), Sense::click()).on_hover_text(format!("{}.\n\n{}", tip, command)).on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.hovered() {
+        ui.painter().rect_filled(hit, Rounding::same(5.0), pal.hover);
+    }
+    paint_glyph(ui.painter(), Rect::from_center_size(pos2(at.min.x + 7.0, y), vec2(14.0, 14.0)), glyph, col);
+    ui.painter().galley(pos2(at.min.x + 20.0, y - g.size().y / 2.0), g, col);
+    if resp.clicked() {
+        ui.ctx().copy_text(command.to_string());
+        ui.ctx().data_mut(|d| d.insert_temp(id, now));
+    }
+}
+
+/// `copy_link_at` in the room it takes, where the layout puts it.
+fn copy_link(ui: &mut Ui, pal: &Pal, label: &str, command: &str, tip: &str) {
+    let (r, _) = ui.allocate_exact_size(vec2(copy_link_width(ui, label), 24.0), Sense::hover());
+    copy_link_at(ui, pal, r, label, command, tip);
 }
 
 /// `text` in at most `max` characters: its start and its end, with "…" in between when it's longer
