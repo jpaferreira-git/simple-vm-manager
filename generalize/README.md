@@ -44,8 +44,11 @@ openSUSE and Arch (with systemd):
   (there's no fixed "latest" address), or uses the one known when it was written (10.0.0-1,
   checked against its SHA-256) when the page can't be read, and installs it only when what's
   there is older or missing: the .deb (with a systemd unit for it, as its init script no longer
-  runs on newer systemd) or the .rpm. Only on a XenServer VM with an Intel/AMD processor, and a
-  system with dpkg or rpm (not Arch). Downloading it means accepting XenServer's download terms.
+  runs on newer systemd) or the .rpm. Files of it that the system already has from another
+  package (the xenstore commands, in Debian's and Ubuntu's `xenstore-utils` or openSUSE's
+  `xen-tools-domU`) are left out, so the system's own stay: dpkg and rpm won't install over them.
+  Only on a XenServer VM with an Intel/AMD processor, and a system with dpkg or rpm (not Arch).
+  Downloading it means accepting XenServer's download terms.
   The drivers themselves (disks, network) are in the kernel, which the system's updates keep up
   to date;
 - clears the **machine ID** (`/etc/machine-id`, and D-Bus's copy): each VM makes its own when it
@@ -61,8 +64,14 @@ openSUSE and Arch (with systemd):
 
 It waits 5 seconds first (Ctrl+C stops it). Options, after `sudo bash -s --`: `--dry-run` only
 says what it would do, `--no-poweroff` leaves the VM on, `--no-agent` leaves XenServer's agent
-as it is. If something doesn't go through it says
-what, and leaves the VM on.
+as it is, and `--agent-only` only installs or updates the agent, on any VM (no generalizing, and
+it stays on):
+
+```
+u=https://raw.githubusercontent.com/jpaferreira-git/simple-vm-manager/main/generalize/linux.sh; (curl -fsSL $u || wget -qO- $u) | sudo bash -s -- --agent-only
+```
+
+If something doesn't go through (the agent included) it says what, and leaves the VM on.
 
 What it leaves to you: the **hostname** (the VMs start with the template's: `sudo hostnamectl
 set-hostname NEW-NAME`), and cloud-init's state (a VM made with *Cloud-init* in New VM is set up as

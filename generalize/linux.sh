@@ -12,6 +12,8 @@
 # Options, after "sudo bash -s --":  --dry-run  only says what it would do
 #                                    --no-poweroff  leaves the VM on at the end
 #                                    --no-agent  leaves XenServer's agent as it is
+#                                    --agent-only  only installs or updates XenServer's agent:
+#                                                  no generalizing, and the VM stays on
 # For Debian, Ubuntu, Rocky/Alma/RHEL, Fedora, openSUSE and Arch (with systemd). Run it as root.
 #
 # Free software under the MIT license, given as it is, with no warranty: read it before you run it.
@@ -23,7 +25,9 @@
 DRY=
 POWEROFF=1
 AGENT=1
+ONLY_AGENT=
 FAILED=
+AGENT_FAILED=
 UNIT=svm-ssh-host-keys.service
 DOCS="https://github.com/jpaferreira-git/simple-vm-manager/tree/main/generalize"
 
@@ -124,14 +128,82 @@ WantedBy=multi-user.target
 EOF
 }
 
+# The files in package $1 ($2: deb or rpm) that another package here has too, each as its path
+# and that package's name. Debian's and Ubuntu's xenstore-utils (openSUSE's xen-tools-domU...)
+# have the same xenstore commands XenServer's package brings, and neither dpkg nor rpm installs
+# over another package's files: those are left out, and the system's own kept (the agent itself
+# doesn't use them).
+taken() {
+    local f out owner
+    if [[ $2 == deb ]]; then
+        dpkg-deb --fsys-tarfile "$1" | tar -t
+    else
+        rpm -qlp "$1"
+    fi 2>/dev/null | while read -r f; do
+        f=${f#.}
+        [[ -z $f || $f == */ ]] && continue
+        [[ -d $f && ! -L $f ]] && continue
+        if [[ $2 == deb ]]; then
+            owner=$(dpkg-query -S "$f" 2>/dev/null | grep -v '^diversion' | sed 's/: \/.*//; s/, /\n/g' \
+                | sed 's/:.*//' | grep -vx xe-guest-utilities | head -n 1)
+        elif out=$(rpm -qf --qf '%{NAME}\n' "$f" 2>/dev/null); then
+            owner=$(grep -v '^xe-guest-utilities' <<<"$out" | head -n 1)
+        else
+            owner=
+        fi
+        [[ -n $owner ]] && printf '%s\t%s\n' "$f" "$owner"
+    done
+}
+
+# Says which files were kept from the system's own packages: $1 the first one's path, $2 how many,
+# $3 the package
+kept_note() {
+    local more=
+    (( $2 == 2 )) && more=" and 1 more file"
+    (( $2 > 2 )) && more=" and $(($2 - 1)) more files"
+    echo "      (kept this system's own $1$more, from $3)"
+}
+
+# Makes .deb $1 again as $2, in folder $3, without the files after it (dpkg's --path-exclude
+# would still refuse them)
+deb_without() {
+    local in=$1 out=$2 root=$3 f
+    shift 3
+    dpkg-deb -R "$in" "$root" || return 1
+    for f in "$@"; do
+        rm -f "$root$f"
+        if [[ -f $root/DEBIAN/md5sums ]]; then
+            awk -v f="${f#/}" '$2 != f' "$root/DEBIAN/md5sums" >"$root/md5sums" && mv "$root/md5sums" "$root/DEBIAN/md5sums"
+        fi
+    done
+    dpkg-deb -b "$root" "$out" >/dev/null
+}
+
 # Installs the agent from its unpacked download $1, for this system's packages ($2: deb or rpm)
 # and processor ($3: x86_64 or i386), as XenServer's install.sh does (without its guess at the
 # distribution, which misses some: Mint, openSUSE, Debian testing...)
 agent_install() {
-    local dir=$1 family=$2 arch=$3 pkg
+    local dir=$1 family=$2 arch=$3 pkg p f owner
+    local -a skip=() owners=()
     if [[ $family == deb ]]; then
         pkg=("$dir"/xe-guest-utilities_*_"${arch/x86_64/amd64}".deb)
         [[ -f ${pkg[0]} ]] || return 1
+    else
+        pkg=("$dir"/xe-guest-utilities-[0-9]*."$arch".rpm "$dir"/xe-guest-utilities-xenstore-[0-9]*."$arch".rpm)
+        [[ -f ${pkg[0]} && -f ${pkg[1]} ]] || return 1
+    fi
+    for p in "${pkg[@]}"; do
+        while IFS=$'\t' read -r f owner; do
+            skip+=("$f")
+            owners+=("$owner")
+        done < <(taken "$p" "$family")
+    done
+    if [[ $family == deb ]]; then
+        if (( ${#skip[@]} )); then
+            deb_without "${pkg[0]}" "$dir/agent.deb" "$dir/agent" "${skip[@]}" >"$dir/dpkg.log" 2>&1 \
+                || { tail -n 5 "$dir/dpkg.log" | sed 's/^/      /'; return 1; }
+            pkg=("$dir/agent.deb")
+        fi
         agent_unit >/etc/systemd/system/xe-linux-distribution.service || return 1
         systemctl daemon-reload 2>/dev/null
         # (what dpkg says only if it fails)
@@ -139,14 +211,17 @@ agent_install() {
             tail -n 5 "$dir/dpkg.log" | sed 's/^/      /'
             return 1
         fi
-        # Ubuntu's own older package had a service of another name: its link, left dangling
-        find /etc/systemd/system -xtype l -name xe-daemon.service -delete 2>/dev/null
+        # Ubuntu's own older package ran it as xe-daemon.service (with proc-xen.mount), gone with
+        # it: stopped, or it runs on beside the new one until the VM restarts, and their links,
+        # left dangling, removed
+        [[ -d /run/systemd/system ]] && systemctl stop xe-daemon.service 2>/dev/null
+        find /etc/systemd/system -xtype l \( -name xe-daemon.service -o -name proc-xen.mount \) -delete 2>/dev/null
+        systemctl daemon-reload 2>/dev/null
     else
-        pkg=("$dir"/xe-guest-utilities-[0-9]*."$arch".rpm "$dir"/xe-guest-utilities-xenstore-[0-9]*."$arch".rpm)
-        [[ -f ${pkg[0]} && -f ${pkg[1]} ]] || return 1
-        rpm -U --quiet "${pkg[@]}" 2>&1 | sed 's/^/      /'
+        rpm -U --quiet "${skip[@]/#/--excludepath=}" "${pkg[@]}" 2>&1 | sed 's/^/      /'
         [[ ${PIPESTATUS[0]} == 0 ]] || return 1
     fi
+    (( ${#skip[@]} )) && kept_note "${skip[0]}" "${#skip[@]}" "${owners[0]}"
     # as XenServer's install.sh does: the VM says where it is on the network as soon as it's
     # moved to another server
     if [[ $(cat /proc/sys/net/ipv4/conf/all/arp_notify 2>/dev/null) == 0 && ! -e /etc/sysctl.d/10-enable-arp-notify.conf ]]; then
@@ -159,6 +234,12 @@ agent_running() {
     [[ -d /run/systemd/system ]] || return 0
     systemctl enable --now xe-linux-distribution.service >/dev/null 2>&1 \
         || warn "XenServer's agent didn't start: see systemctl status xe-linux-distribution"
+}
+
+# A step of the agent's that failed: the VM stays on, so it's seen
+agent_fail() {
+    fail "$*"
+    AGENT_FAILED=1
 }
 
 agent() {
@@ -195,14 +276,14 @@ agent() {
         would "install XenServer's agent $latest (now: ${have:-none}) from $url"
         return
     fi
-    tmp=$(mktemp -d) || { warn "Couldn't make a folder for XenServer's agent: left as it is"; return; }
+    tmp=$(mktemp -d) || { agent_fail "Couldn't make a folder for XenServer's agent: left as it is"; return; }
     if ! fetch "$url" "$tmp/agent.tar.gz"; then
-        warn "Couldn't download XenServer's agent ($url): left as it is"
+        agent_fail "Couldn't download XenServer's agent ($url): left as it is"
     elif [[ $url == "$AGENT_KNOWN" ]] && command -v sha256sum >/dev/null \
         && ! echo "$AGENT_KNOWN_SHA256  $tmp/agent.tar.gz" | sha256sum -c --status; then
-        warn "XenServer's agent download isn't the one expected: left as it is"
+        agent_fail "XenServer's agent download isn't the one expected: left as it is"
     elif ! tar -xzf "$tmp/agent.tar.gz" -C "$tmp" --no-same-owner; then
-        warn "Couldn't unpack XenServer's agent: left as it is"
+        agent_fail "Couldn't unpack XenServer's agent: left as it is"
     else
         dir=("$tmp"/LinuxGuestTools-*/)
         if agent_install "${dir[0]%/}" "$family" "$arch"; then
@@ -214,7 +295,7 @@ agent() {
             fi
             echo "      (downloaded from XenServer, under its download terms: $AGENT_PAGE)"
         else
-            warn "Couldn't install XenServer's agent $latest: left as it was"
+            agent_fail "Couldn't install XenServer's agent $latest: left as it was"
         fi
     fi
     rm -rf "$tmp"
@@ -370,12 +451,26 @@ main() {
             --dry-run) DRY=1 ;;
             --no-poweroff) POWEROFF= ;;
             --no-agent) AGENT= ;;
-            *) printf 'Unknown option: %s (there are --dry-run, --no-poweroff and --no-agent)\n' "$a"; return 2 ;;
+            --agent-only) ONLY_AGENT=1 ;;
+            *) printf 'Unknown option: %s (there are --dry-run, --no-poweroff, --no-agent and --agent-only)\n' "$a"; return 2 ;;
         esac
     done
     if [[ -z $DRY && $EUID -ne 0 ]]; then
         echo "Run it as root: with sudo, or as root without it."
         return 1
+    fi
+
+    if [[ -n $ONLY_AGENT ]]; then
+        echo "XenServer's agent for this VM (Simple VM Manager)"
+        [[ -n $DRY ]] && echo "Dry run: nothing is changed."
+        AGENT=1
+        agent
+        if [[ -n $FAILED ]]; then
+            echo
+            echo "XenServer's agent is left as it was (see above)."
+            return 1
+        fi
+        return 0
     fi
 
     echo "Generalizing this VM for a template (Simple VM Manager)"
@@ -395,6 +490,9 @@ main() {
     if [[ -n $FAILED ]]; then
         echo
         echo "Not everything went through (marked x above): it stays on. See to those, then run it again."
+        if [[ -n $AGENT_FAILED ]]; then
+            echo "To leave XenServer's agent as it is, run the same command with \"-s -- --no-agent\" after \"sudo bash\"."
+        fi
         return 1
     fi
     echo
