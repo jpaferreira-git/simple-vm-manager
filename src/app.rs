@@ -12,7 +12,7 @@ use crate::reconnect::{Ended, ReconnectAction, ReconnectDialog, ReconnectView};
 use crate::newnet::{Editing, NetworkAction, NetworkDialog, PoolCards};
 use crate::newsr::{Guest, StorageAction, StorageDialog};
 use crate::newvm::{NewVmAction, NewVmDialog};
-use crate::movevm::{MoveAction, MoveDialog};
+use crate::movevm::{migrate_to, MoveAction, MoveDialog, MoveManyAction, MoveManyDialog};
 use crate::pool_update::{PlanSr, PlanVm, PoolUpdateAction, PoolUpdateDialog, PoolView, UpdateRun};
 use crate::pool_upgrade::{UpHost, UpgradeAction, UpgradeDialog, UpgradeRun, UpgradeView};
 use crate::upload::{UploadAction, UploadDialog};
@@ -561,6 +561,8 @@ enum Dialog {
     License(Box<LicenseDialog>),
     /// Moving a VM to another server or storage.
     MoveVm(Box<MoveDialog>),
+    /// Moving several of a server's running VMs to another server (Migrate VMs).
+    MoveMany(Box<MoveManyDialog>),
     NewVm(Box<NewVmDialog>),
     /// Disconnect (forget) an ISO library?
     ConfirmSr { sid: u32, sr: String, text: String },
@@ -780,6 +782,10 @@ enum Intent {
     AskMaintenance(u32, String),
     /// Move a VM (to this server, when it was dropped on one).
     MoveVm(u32, String, Option<String>),
+    /// Move a running VM live, as said (Migrate to Server).
+    MigrateVm(u32, MoveVm),
+    /// Choose which of a server's running VMs to move live to another server: pool, server.
+    MigrateVms(u32, String),
     /// Make a storage the pool's default.
     MakeDefaultSr(u32, String),
     /// Hide a finished upload's card.
@@ -951,6 +957,9 @@ pub struct App {
     /// them yet, and a job is known by its VM's name). Some: the template an Instant VM comes
     /// from, busy (its buttons greyed) till then, so one click makes one VM.
     making: HashMap<(u32, String), Option<String>>,
+    /// VMs moved one after the other (Migrate VMs), by pool: the one moving now, and those
+    /// waiting their turn ("Waiting to move…" on them), each with its line under Activities.
+    move_queue: HashMap<u32, (String, VecDeque<(MoveVm, usize)>)>,
     /// Servers being shut down (or restarted) right now.
     host_busy: HashSet<String>,
     /// Servers restarted from here that aren't back yet.
@@ -1109,6 +1118,7 @@ impl App {
             iso_deleting: HashSet::new(),
             vm_deleting: HashSet::new(),
             making: HashMap::new(),
+            move_queue: HashMap::new(),
             host_busy: HashSet::new(),
             host_rebooting: HashMap::new(),
             host_waking: HashMap::new(),
@@ -1680,10 +1690,16 @@ impl App {
     }
 
     /// Moves a VM as `m` says, in the background: its progress in Activities, "Moving…" on it.
-    fn move_vm(&mut self, sid: u32, m: MoveVm, ctx: &egui::Context) {
-        let Some(s) = self.server(sid) else { return };
-        let Some(d) = s.data.as_ref() else { return };
-        let Some(v) = d.vm(&m.vm) else { return };
+    /// Whether it began (its pool and VM are still there).
+    fn move_vm(&mut self, sid: u32, m: MoveVm, ctx: &egui::Context) -> bool {
+        self.move_vm_on(sid, m, None, ctx)
+    }
+
+    /// `move_vm`, on the line it waited on under Activities (Migrate VMs), when it did.
+    fn move_vm_on(&mut self, sid: u32, m: MoveVm, waited: Option<usize>, ctx: &egui::Context) -> bool {
+        let Some(s) = self.server(sid) else { return false };
+        let Some(d) = s.data.as_ref() else { return false };
+        let Some(v) = d.vm(&m.vm) else { return false };
         let name = v.name.clone();
         let to = d.host(&m.host).map(|h| h.name.clone()).unwrap_or_default();
         let here = v.home().map_or(true, |h| h == m.host);
@@ -1695,7 +1711,14 @@ impl App {
             (false, _) => format!("Moving VM '{}' and its disks to {}", name, to),
         };
         let (conn, tx, ctx, server, vm) = (s.conn.clone(), self.tx.clone(), ctx.clone(), s.name(), m.vm.clone());
-        let log = self.add_log(sid, &server, Some(&vm), &name, &text, "In progress");
+        let log = match waited.filter(|&l| l < self.log.len()) {
+            Some(l) => {
+                let e = &mut self.log[l];
+                (e.text, e.started, e.if_closed) = (text, Instant::now(), None);
+                l
+            }
+            None => self.add_log(sid, &server, Some(&vm), &name, &text, "In progress"),
+        };
         if !m.running && disks > 0 {
             // a shut-down VM's disks are copied one by one and swapped in by the app
             self.if_closed(log, format!("The disk being copied is left half copied on the new storage (delete it there); '{}' keeps working from where its disks are.", name));
@@ -1710,6 +1733,63 @@ impl App {
             let _ = tx.send(Msg::Moved { sid, vm, name, log, result });
             ctx.request_repaint();
         });
+        true
+    }
+
+    /// Moves several VMs of a pool, one after the other (Migrate VMs): the first now, the rest
+    /// waiting their turn, "Waiting to move…" on them. With some already going, they wait after
+    /// those.
+    fn move_many(&mut self, sid: u32, list: Vec<MoveVm>, ctx: &egui::Context) {
+        let mut list: VecDeque<MoveVm> = list.into();
+        if !self.move_queue.contains_key(&sid) {
+            let Some(first) = list.pop_front() else { return };
+            let vm = first.vm.clone();
+            if !self.move_vm(sid, first, ctx) {
+                return;
+            }
+            self.move_queue.insert(sid, (vm, VecDeque::new()));
+        }
+        // the others: each its line under Activities, waiting
+        let mut waiting = vec![];
+        for m in list {
+            let Some((server, name, to)) = self.server(sid).and_then(|s| {
+                let d = s.data.as_ref()?;
+                Some((s.name(), d.vm(&m.vm)?.name.clone(), d.host(&m.host).map(|h| h.name.clone()).unwrap_or_default()))
+            }) else {
+                continue;
+            };
+            let log = self.add_log(sid, &server, Some(&m.vm), &name, &format!("Waiting its turn to move VM '{}' to {}", name, to), "In progress");
+            self.if_closed(log, format!("'{}' isn't moved: it stays where it is.", name));
+            if let Some(s) = self.server_mut(sid) {
+                s.busy.insert(m.vm.clone(), ("Waiting to move…".into(), "move"));
+            }
+            waiting.push((m, log));
+        }
+        if let Some(q) = self.move_queue.get_mut(&sid) {
+            q.1.extend(waiting);
+        }
+    }
+
+    /// A VM of a pool's Migrate VMs has moved (or failed to): the next one waiting goes.
+    fn move_next(&mut self, sid: u32, moved: &str, ctx: &egui::Context) {
+        if self.move_queue.get(&sid).map_or(true, |q| q.0 != moved) {
+            return;
+        }
+        while let Some((m, log)) = self.move_queue.get_mut(&sid).and_then(|q| q.1.pop_front()) {
+            if let Some(s) = self.server_mut(sid) {
+                s.busy.remove(&m.vm);
+            }
+            let vm = m.vm.clone();
+            if self.move_vm_on(sid, m, Some(log), ctx) {
+                if let Some(q) = self.move_queue.get_mut(&sid) {
+                    q.0 = vm;
+                }
+                return;
+            }
+            // (it, or its pool, is gone)
+            self.end_log(log, "Cancelled", None);
+        }
+        self.move_queue.remove(&sid);
     }
 
     /// Says what a snapshot job came to, in a message; several deleted at once, what each says
@@ -4005,6 +4085,7 @@ impl App {
                         }
                     }
                     self.refresh_soon(sid);
+                    self.move_next(sid, &vm, ctx);
                 }
                 Msg::HostEnabled { sid, host, name, log, result } => {
                     self.host_enabling.remove(&host);
@@ -4264,9 +4345,9 @@ impl App {
                                 self.host_rebooting.insert("host-b".into(), crate::pool_update::now() - 14 * 60);
                                 self.select(format!("host:{}:host-b", id));
                             }
-                            "host" | "host-details" | "change-ip" | "host-shutdown" | "host-restart" | "host-maintenance" | "host-performance" | "host-performance-card" | "host-performance-cards" | "backup" | "restore" | "toolstack" | "renew-cert" | "host-actions" => self.select(format!("host:{}:host-a", id)),
+                            "host" | "host-details" | "change-ip" | "host-shutdown" | "host-restart" | "host-maintenance" | "host-performance" | "host-performance-card" | "host-performance-cards" | "backup" | "restore" | "toolstack" | "renew-cert" | "host-actions" | "migrate-vms" | "migrate-vms-ticked" => self.select(format!("host:{}:host-a", id)),
                             // (with SVM_DEMO_OFF=host-b, or SVM_DEMO_MAINTENANCE=host-b)
-                            "host-off" | "host-in-maintenance" | "host-exit-maintenance" => self.select(format!("host:{}:host-b", id)),
+                            "host-off" | "host-in-maintenance" | "host-exit-maintenance" | "migrate-vms-local" => self.select(format!("host:{}:host-b", id)),
                             "host-waking" => {
                                 // told to turn on twelve minutes ago, no answer since
                                 let log = self.add_log(id, "Demo Pool", None, "demo-host-02", "Turning on server 'demo-host-02': waiting for it to answer", "In progress");
@@ -4706,6 +4787,15 @@ impl App {
                     let Some(d) = s.data.as_ref() else { continue };
                     let Some(v) = d.vm(&vm) else { continue };
                     self.dialog = Dialog::MoveVm(Box::new(MoveDialog::new(sid, d, v, to.as_deref(), busy)));
+                }
+                Intent::MigrateVm(sid, m) => {
+                    self.move_vm(sid, m, ctx);
+                }
+                Intent::MigrateVms(sid, host) => {
+                    let Some(s) = self.server(sid) else { continue };
+                    let Some(d) = s.data.as_ref() else { continue };
+                    let busy = |vm: &str| s.busy.contains_key(vm) || self.vm_deleting.contains(vm);
+                    self.dialog = Dialog::MoveMany(Box::new(MoveManyDialog::new(sid, d, &host, busy)));
                 }
                 Intent::MakeDefaultSr(sid, sr) => self.make_default(sid, sr, None, ctx),
                 Intent::EnableHost(sid, host) => {
@@ -5984,6 +6074,18 @@ impl App {
                         ui.close_menu();
                     }
                     let move_ok = self.vm_of(node).map_or(false, |(s, d, v)| matches!(v.power, PowerState::Running | PowerState::Halted) && !s.busy.contains_key(&v.rref) && d.host_down_for(v).is_none());
+                    // while it runs: Migrate to Server, its pool's servers (one click moves it live)
+                    if let Some((s, d, v)) = self.vm_of(node).filter(|x| x.2.power == PowerState::Running) {
+                        let busy = s.busy.contains_key(&v.rref) || deleting;
+                        ui.add_enabled_ui(move_ok && !deleting, |ui| {
+                            ui.menu_button("Migrate to Server", |ui| {
+                                if let Some(go) = tools::migrate_rows(ui, &pal, sid, &vm, &migrate_to(d, v, busy)) {
+                                    out.push(Intent::Select(node.key.clone()));
+                                    out.push(go);
+                                }
+                            });
+                        });
+                    }
                     if ui.add_enabled(move_ok && !deleting, egui::Button::new("Move…")).clicked() {
                         out.push(Intent::Select(node.key.clone()));
                         out.push(Intent::MoveVm(sid, vm.clone(), None));
@@ -6184,6 +6286,22 @@ impl App {
         let export_ok = self.export_ok(sel);
         // Move: running or off, nothing under way, its server there
         let move_ok = self.vm_of(sel).map_or(false, |(s, d, v)| matches!(v.power, PowerState::Running | PowerState::Halted) && !s.busy.contains_key(&v.rref) && d.host_down_for(v).is_none());
+        // Migrate to Server, while it runs: its pool's servers, one click moving it to one live
+        let migrate = self.vm_of(sel).filter(|x| x.2.power == PowerState::Running).map(|(s, d, v)| {
+            let busy = s.busy.contains_key(&v.rref) || deleting;
+            (move_ok && !deleting, migrate_to(d, v, busy))
+        });
+        // a server's Migrate VMs: some of the VMs running on it moved live to another server
+        let migrate_vms = self.host_of(sel).and_then(|(s, h)| {
+            let d = s.data.as_ref()?;
+            let runs = d.vms.iter().any(|v| v.power == PowerState::Running && v.host.as_deref() == Some(h.rref.as_str()));
+            let other = d.hosts.iter().any(|o| o.rref != h.rref && o.is_up() && o.enabled);
+            Some(match (runs, other) {
+                (false, _) => (false, "No VM runs on it"),
+                (true, false) => (false, "Its pool has no other server that's on and taking VMs"),
+                (true, true) => (true, "It's off, or something's under way on it"),
+            })
+        });
         let root = self.root_of(sel).map(|(sid, connected)| (sid, if connected { "Disconnect" } else { "Remove" }, self.server(sid).map(|s| s.name()).unwrap_or_default()));
         // a server: Power On while it's off (or its pool, through it, doesn't answer); else
         // Maintenance Mode, Restart and Shut Down, while it's on and nothing's under way on it
@@ -6267,6 +6385,16 @@ impl App {
                 tools::menu_row(ui, &pal, tools::Icon::Tool("clean_shutdown"), "Shut Down…", "", *on, why, Intent::AskShutdownHost(*sid, href.clone(), false), out);
                 let label = if *maint { "Exit Maintenance Mode…" } else { "Maintenance Mode…" };
                 tools::menu_row(ui, &pal, tools::Icon::Glyph("wrench", pal.orange), label, "", *on, maint_tip(*on, *maint), Intent::AskMaintenance(*sid, href.clone()), out);
+                if let Some((can, why)) = migrate_vms {
+                    let ok = *on && can;
+                    let r = ui.scope(|ui| tools::action_row(ui, &pal, tools::Icon::Glyph("move", pal.accent), "Migrate VMs…", "", ok, why));
+                    if ok {
+                        r.response.on_hover_text("Move some of the VMs running on it to another server, live: they keep running");
+                    }
+                    if r.inner {
+                        out.push(Intent::MigrateVms(*sid, href.clone()));
+                    }
+                }
                 if let Some(rows) = tools {
                     ui.separator();
                     tools::tool_entries(ui, &pal, rows, out);
@@ -6285,8 +6413,11 @@ impl App {
                 }
                 ui.separator();
                 let not_now = "Not now: it's busy, or its server isn't there";
+                tools::tool_entries(ui, &pal, vec![("camera", "Take Snapshot…", Intent::TakeSnapshot(vsid, vref.clone()), snap_ok && !deleting, not_now)], out);
+                if let Some((ok, targets)) = &migrate {
+                    tools::submenu_row(ui, &pal, "move", "Migrate to Server", *ok, |ui| out.extend(tools::migrate_rows(ui, &pal, vsid, &vref, targets)));
+                }
                 let rows: Vec<tools::Entry> = vec![
-                    ("camera", "Take Snapshot…", Intent::TakeSnapshot(vsid, vref.clone()), snap_ok && !deleting, not_now),
                     ("move", "Move…", Intent::MoveVm(vsid, vref.clone(), None), move_ok && !deleting, not_now),
                     ("copy", "Copy VM…", Intent::CopyVm(vsid, vref.clone()), off && !deleting, SHUT_DOWN_FIRST),
                     ("template", "Make Template…", Intent::MakeTemplate(vsid, vref.clone()), off && !deleting, SHUT_DOWN_FIRST),
@@ -8949,6 +9080,7 @@ impl App {
         };
         let mut reconnect_action = ReconnectAction::None;
         let mut move_action: Option<(u32, MoveAction)> = None;
+        let mut many_action: Option<(u32, MoveManyAction)> = None;
         // Move: the servers' load, read every few seconds while it's open, for its CPU bar
         let move_load = match &self.dialog {
             Dialog::MoveVm(m) => self.server(m.sid).and_then(|s| {
@@ -8975,6 +9107,9 @@ impl App {
             Dialog::Backup(_) | Dialog::Report(_) | Dialog::Password(_) | Dialog::ConfirmToolstack { .. } | Dialog::ConfirmRenewCert { .. } => {}
             Dialog::MoveVm(d) => {
                 move_action = Some((d.sid, d.ui(ctx, &pal)));
+            }
+            Dialog::MoveMany(d) => {
+                many_action = Some((d.sid, d.ui(ctx, &pal)));
             }
             Dialog::Schedule(d) => {
                 let pool = self.servers.iter().find(|s| s.id == d.sid).and_then(|s| s.data.as_ref().map(|data| SchedPool { sid: s.id, data }));
@@ -10111,6 +10246,14 @@ impl App {
             }
             _ => {}
         }
+        match many_action {
+            Some((_, MoveManyAction::Close)) => close = true,
+            Some((sid, MoveManyAction::Move(list))) => {
+                close = true;
+                self.move_many(sid, list, ctx);
+            }
+            _ => {}
+        }
         if let Some(sid) = look_license {
             self.open_license(sid, ctx);
         }
@@ -10777,6 +10920,20 @@ impl eframe::App for App {
                 "move-vm" => out.extend(sel.sid.map(|sid| Intent::MoveVm(sid, "vm-web".into(), Some("host-b".into())))),
                 "move-vm-local" => out.extend(sel.sid.map(|sid| Intent::MoveVm(sid, "vm-mail".into(), Some("host-a".into())))),
                 "move-vm-off" => out.extend(sel.sid.map(|sid| Intent::MoveVm(sid, "vm-desk".into(), Some("host-b".into())))),
+                // Migrate VMs, from the first server: none ticked, or both its VMs; from the
+                // second, its VM on its own storage (its disk copied on the way)
+                "migrate-vms" | "migrate-vms-ticked" | "migrate-vms-local" => {
+                    if let Some(s) = sel.sid.and_then(|sid| self.server(sid)) {
+                        if let Some(d) = s.data.as_ref() {
+                            let (from, ticked): (&str, &[&str]) = match self.shot_show.as_str() {
+                                "migrate-vms-ticked" => ("host-a", &["vm-web", "vm-db"]),
+                                "migrate-vms-local" => ("host-b", &["vm-mail"]),
+                                _ => ("host-a", &[]),
+                            };
+                            self.dialog = Dialog::MoveMany(Box::new(MoveManyDialog::new(s.id, d, from, |_| false).ticked(ticked)));
+                        }
+                    }
+                }
                 "new-vm-template" => out.extend(sel.sid.map(|sid| Intent::NewVmFromTemplate(sid, "tpl-web".into()))),
                 "new-vm-cloud-init" | "new-vm-user-data" => {
                     if let Some(sid) = sel.sid {

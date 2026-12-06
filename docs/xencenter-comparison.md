@@ -88,6 +88,7 @@ Spotted a mistake? [Open an issue](https://github.com/jpaferreira-git/simple-vm-
 | Install the VM Tools | ❌ | ✅ |
 | Copy | ✅ | ✅ |
 | Move to another server or storage, live | ✅ | ✅ |
+| Migrate to Server in its menu (one click), and several VMs at once | ✅ | ✅ |
 | Move to another pool | ❌ | ✅ |
 | Make a template | ✅ | ✅ |
 | Delete, with its disks | ✅ | ✅ |
