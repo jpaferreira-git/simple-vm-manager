@@ -148,6 +148,18 @@ to XenCenter, feature by feature: [Simple VM Manager and XenCenter](docs/xencent
   call to the servers and their answers below it, as in a terminal (with Copy); a server's restart
   is waited for quietly (going down, then starting up again), and the end says plainly anything
   left to do by hand.
+- **Rolling Pool Upgrade** — a pool's *Rolling Pool Upgrade…* (in its Actions, or the link at the
+  foot of *Updates*) takes every server to a new major version of XenServer (8.4 to 9, say), one at
+  a time, the coordinator first, as XenCenter's does. Two ways: *by itself*, from the new version's
+  installation files on a web, FTP or NFS server (an address, with a user and password if it needs
+  them), or *by hand*, where you boot each server from the installer yourself when asked. *Check*
+  first sees the servers and their versions, high availability (it must be off), that every
+  server reaches the files and which version they hold, the order, and the VMs that can't move
+  (kept, so the upgrade won't start, or shut down and started again after); the new version's
+  license agreement is shown to be accepted before *Start Upgrade*. Each server then has its VMs
+  moved to the others, is upgraded and restarted, takes VMs again and gets its own back before the
+  next; *Stop After This Server* ends it between servers, and running it again carries on with the
+  servers still on the old version.
 - **Details** — a VM's tabs are Overview, Performance, Snapshots, History and Details: the less used
   things (tags, guest tools, virtualization, high availability, every disk and card with its
   position and MAC), then *All fields*: every field the server keeps on it and on its metrics

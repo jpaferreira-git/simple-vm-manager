@@ -35,7 +35,7 @@ Spotted a mistake? [Open an issue](https://github.com/jpaferreira-git/simple-vm-
 | High availability | ❌ | ✅ |
 | Workload Balancing | ❌ | ✅ |
 | Disaster recovery | ❌ | ✅ |
-| Rolling pool upgrade, to a new major version | ❌ | ✅ |
+| Rolling pool upgrade, to a new major version | ✅ | ✅ |
 | Look into a license: why it runs out, the license server tried | ✅ | ❌ |
 | Renew a license; point the servers at another license server | ✅ | ✅ |
 | Apply another edition | ❌ | ✅ |
