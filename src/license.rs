@@ -795,7 +795,7 @@ impl LicenseDialog {
 }
 
 /// How wide a list's titles are: as its widest, give or take.
-fn titles_w(ui: &Ui, titles: &[&str]) -> f32 {
+pub(crate) fn titles_w(ui: &Ui, titles: &[&str]) -> f32 {
     let font = FontId::new(13.0, FontFamily::Name("bold".into()));
     let widest = titles.iter().map(|t| ui.painter().layout_no_wrap(t.to_string(), font.clone(), egui::Color32::WHITE).size().x).fold(0.0, f32::max);
     (widest + 18.0).clamp(96.0, 200.0)
@@ -812,7 +812,7 @@ fn sub(ui: &mut Ui, pal: &Pal, text: &str) {
     ui.label(egui::RichText::new(text).font(FontId::new(12.5, FontFamily::Name("bold".into()))).color(pal.ink));
 }
 
-fn list_frame(ui: &mut Ui, pal: &Pal, add: impl FnOnce(&mut Ui)) {
+pub(crate) fn list_frame(ui: &mut Ui, pal: &Pal, add: impl FnOnce(&mut Ui)) {
     egui::Frame::none().fill(pal.surface).stroke(egui::Stroke::new(1.0_f32, pal.border)).rounding(Rounding::same(8.0)).inner_margin(egui::Margin::symmetric(10.0, 4.0)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 0.0;
@@ -850,7 +850,7 @@ fn verdict_card(ui: &mut Ui, pal: &Pal, v: &Verdict, open: Option<bool>) -> bool
 
 /// A row: its mark (green tick, orange or red sign, grey dot; a ring while under way), its title,
 /// then its text (wrapped), and a hairline under it unless it's the last.
-fn check_row(ui: &mut Ui, pal: &Pal, c: &Check, title_w: f32, spinning: bool, last: bool) {
+pub(crate) fn check_row(ui: &mut Ui, pal: &Pal, c: &Check, title_w: f32, spinning: bool, last: bool) {
     let w = ui.available_width();
     let font = FontId::proportional(13.0);
     let text_w = w - 26.0 - title_w;

@@ -44,25 +44,25 @@ impl UpdateRun {
     pub fn new(trace: Arc<Trace>) -> UpdateRun {
         UpdateRun { steps: Mutex::new(vec![]), end: Mutex::new(None), left: Mutex::new(vec![]), trace }
     }
-    fn leave(&self, text: impl Into<String>) {
+    pub(crate) fn leave(&self, text: impl Into<String>) {
         self.left.lock().unwrap().push(text.into());
     }
     pub fn left(&self) -> Vec<String> {
         self.left.lock().unwrap().clone()
     }
-    fn begin(&self, text: impl Into<String>) -> usize {
+    pub(crate) fn begin(&self, text: impl Into<String>) -> usize {
         let text = text.into();
         self.trace.push(Said::Note, format!("# {}", text));
         let mut s = self.steps.lock().unwrap();
         s.push((text, StepState::Doing, String::new(), Instant::now()));
         s.len() - 1
     }
-    fn rename(&self, i: usize, text: impl Into<String>) {
+    pub(crate) fn rename(&self, i: usize, text: impl Into<String>) {
         if let Some(s) = self.steps.lock().unwrap().get_mut(i) {
             s.0 = text.into();
         }
     }
-    fn end(&self, i: usize, state: StepState, more: impl Into<String>) {
+    pub(crate) fn end(&self, i: usize, state: StepState, more: impl Into<String>) {
         let more = more.into();
         if state == StepState::Failed {
             self.trace.push(Said::Error, more.clone());
@@ -200,7 +200,7 @@ fn carryable(why: &str) -> bool {
 }
 
 /// Why a VM can't move off its server (host.get_vms_which_prevent_evacuation's error code), in words.
-fn why_stuck(reason: &str) -> String {
+pub(crate) fn why_stuck(reason: &str) -> String {
     let code = reason.split_whitespace().next().unwrap_or_default().to_uppercase();
     match code.as_str() {
         "VM_REQUIRES_SR" | "VM_REQUIRES_VDI" => "its disks are on this server's own storage".into(),
@@ -604,6 +604,8 @@ pub enum PoolUpdateAction {
     /// Read its list again (after it failed).
     Reread,
     Install(Plan),
+    /// Open its Rolling Pool Upgrade, to a new version.
+    Upgrade,
 }
 
 pub struct PoolUpdateDialog {
@@ -672,8 +674,16 @@ impl PoolUpdateDialog {
             }
             ui.add_space(4.0);
             match &v.run {
-                Some(run) => steps(ui, pal, run, &mut self.copied),
+                Some(run) => steps(ui, pal, run, &mut self.copied, "Updating"),
                 None => self.lists(ui, pal, v, &mut action),
+            }
+            // (a new version isn't an update: the other way)
+            if v.run.is_none() && !v.xcp {
+                ui.add_space(2.0);
+                let link = ui.link(egui::RichText::new("A new version of XenServer (8.4 to 9, say)? Rolling Pool Upgrade  ›").size(12.5).color(pal.link));
+                if link.on_hover_text("Reinstalls each server with the new version, one at a time, its VMs moved to the others meanwhile").clicked() {
+                    action = PoolUpdateAction::Upgrade;
+                }
             }
             ui.add_space(6.0);
             dialog_buttons(ui, |ui| {
@@ -807,7 +817,7 @@ impl PoolUpdateDialog {
 }
 
 /// A list's title: small, soft, in capitals.
-fn head(ui: &mut Ui, pal: &Pal, text: &str) {
+pub(crate) fn head(ui: &mut Ui, pal: &Pal, text: &str) {
     ui.label(egui::RichText::new(text.to_uppercase()).size(11.0).color(pal.ink_faint));
 }
 
@@ -880,10 +890,10 @@ fn update_row(ui: &mut Ui, pal: &Pal, u: &UpdateInfo, last: bool) {
     }
 }
 
-/// An update's steps as they go, every call to the server under them (as in a terminal), and how
-/// it ended.
-fn steps(ui: &mut Ui, pal: &Pal, run: &UpdateRun, copied: &mut Option<Instant>) {
-    head(ui, pal, "Updating");
+/// An update's steps as they go (under `title`), every call to the server under them (as in a
+/// terminal), and how it ended.
+pub(crate) fn steps(ui: &mut Ui, pal: &Pal, run: &UpdateRun, copied: &mut Option<Instant>, title: &str) {
+    head(ui, pal, title);
     egui::Frame::none().fill(pal.surface).stroke(egui::Stroke::new(1.0_f32, pal.border)).rounding(Rounding::same(8.0)).inner_margin(egui::Margin::same(10.0)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         // (always this tall, scrolling to the latest: the dialog doesn't grow as the steps come)
@@ -927,13 +937,19 @@ fn steps(ui: &mut Ui, pal: &Pal, run: &UpdateRun, copied: &mut Option<Instant>) 
             if left.is_empty() {
                 ui.label(egui::RichText::new(format!("Done: {}.", said)).color(pal.green));
             } else {
-                alert(ui, pal, false, &format!("{}, but some is left to do:", said), &format!("{}.", left.join("; ")), None);
+                alert(ui, pal, false, &format!("{}, but some is left to do:", sentence(&said)), &format!("{}.", left.join("; ")), None);
             }
         }
         Some(Err(why)) => {
             alert(ui, pal, false, "Stopped:", &why, None);
         }
     }
+}
+
+/// A sentence's start: its first letter a capital.
+fn sentence(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
 }
 
 /// Seconds since 1970, now.

@@ -154,6 +154,9 @@ impl Live {
 pub const NOT_RESTARTED: &str = "REVERTED_NOT_STARTED";
 /// A long job's server stopped answering (a power cut, say): its name in the details.
 pub const LOST_CONTACT: &str = "LOST_CONTACT";
+/// The upgrade plugin's answer about a new version's installation files wasn't the one hoped for
+/// (it can't reach them, or they're not a version it upgrades to): its answer in the details.
+pub const UPGRADE_FILES: &str = "UPGRADE_FILES";
 /// How long a server may not answer while a job runs on it before the job counts as failed.
 pub const LOST_AFTER: Duration = Duration::from_secs(100);
 
@@ -574,6 +577,32 @@ pub trait Connection: Send + Sync {
     fn enable_host(&self, host_ref: &str) -> Result<(), ApiError>;
     /// Whether it takes new VMs now (not disabled).
     fn host_enabled(&self, host_ref: &str) -> Result<bool, ApiError>;
+    /// As `empty_host`, but the VMs it moved named: (stopped, moved), to bring them back after.
+    fn evacuate_host(&self, host_ref: &str, stop: bool) -> Result<(Vec<String>, Vec<String>), ApiError>;
+    /// A server's version as it says now: its product version ("8.4.0"; its platform version when
+    /// it has none) and its build.
+    fn host_version(&self, host_ref: &str) -> Result<(String, String), ApiError>;
+    /// Whether the pool's high availability is on.
+    fn ha_enabled(&self) -> Result<bool, ApiError>;
+    /// Rolling Pool Upgrade (pool_upgrade.rs), through the server's own upgrade plugin
+    /// (prepare_host_upgrade.py, as XenCenter's does), `url` being a new version's installation
+    /// files (http, ftp or nfs, a user and password in it if need be): whether the server reaches
+    /// them (testUrl).
+    fn upgrade_reach(&self, host_ref: &str, url: &str) -> Result<(), ApiError>;
+    /// The version they install, as the server reads it there (getVersion): its product version
+    /// ("9.0.0") and its platform version.
+    fn upgrade_version(&self, host_ref: &str, url: &str) -> Result<(String, String), ApiError>;
+    /// Their license agreement, to accept before (getEUA).
+    fn upgrade_eua(&self, host_ref: &str, url: &str) -> Result<String, ApiError>;
+    /// Has the server start the installer from them at its next restart, to upgrade itself
+    /// without anyone at it (main). It must be emptied first.
+    fn upgrade_prepare(&self, host_ref: &str, url: &str) -> Result<(), ApiError>;
+    /// Restarts a server (emptied first) into a new version's installer, the one prepared for it
+    /// or the one it was set to start from by hand, and waits, up to `limit`, till it answers
+    /// again (as `restart_host_and_wait`; the demo pretends it upgraded).
+    fn reinstall_host_and_wait(&self, host_ref: &str, limit: Duration) -> Result<(), ApiError> {
+        self.restart_host_and_wait(host_ref, limit)
+    }
     /// Has the pool turn on a server that's off (host.power_on: its coordinator sends it a
     /// Wake-on-LAN signal), set to Wake-on-LAN first when it has no way set. Done once the pool
     /// has sent it; the server takes minutes to answer.
@@ -1981,6 +2010,21 @@ impl RealConnection {
             }
         })
         .collect()
+    }
+
+    /// The server's upgrade plugin's `func` on the installation files at `url`: its answer. The
+    /// call is noted with the address's password hidden, and the license agreement's text left
+    /// out of the answer noted.
+    fn upgrade_plugin(&self, host: &str, func: &str, url: &str, timeout_ms: u64) -> Result<String, ApiError> {
+        let args = |u: &str| vec![json!(host), json!("prepare_host_upgrade.py"), json!(func), json!({ "url": u })];
+        said("host.call_plugin", &args(&crate::pool_upgrade::shown_url(url)));
+        let began = Instant::now();
+        let r = self.call_raw("host.call_plugin", args(url), timeout_ms);
+        match &r {
+            Ok(v) if func == "getEUA" => answered(&Ok(json!(format!("the agreement ({} characters)", val_str(v).len()))), began.elapsed()),
+            r => answered(r, began.elapsed()),
+        }
+        r.map(|v| val_str(&v))
     }
 
     /// The pool's reference.
@@ -3684,6 +3728,52 @@ impl Connection for RealConnection {
         Ok(self.call("host.get_enabled", vec![json!(host)], 30_000)?.as_bool().unwrap_or(true))
     }
 
+    fn evacuate_host(&self, host: &str, stop: bool) -> Result<(Vec<String>, Vec<String>), ApiError> {
+        self.emptied(host, stop, false)
+    }
+
+    fn host_version(&self, host: &str) -> Result<(String, String), ApiError> {
+        let sw = self.call("host.get_software_version", vec![json!(host)], 30_000)?;
+        let product = s(&sw, "product_version");
+        Ok((if product.is_empty() { s(&sw, "platform_version") } else { product }, s(&sw, "build_number")))
+    }
+
+    fn ha_enabled(&self) -> Result<bool, ApiError> {
+        let pool = self.pool_ref()?;
+        Ok(self.call("pool.get_ha_enabled", vec![pool], 30_000)?.as_bool().unwrap_or(false))
+    }
+
+    fn upgrade_reach(&self, host: &str, url: &str) -> Result<(), ApiError> {
+        let r = self.upgrade_plugin(host, "testUrl", url, 180_000)?;
+        if r.trim().eq_ignore_ascii_case("true") {
+            Ok(())
+        } else {
+            Err(ApiError { code: UPGRADE_FILES.into(), details: vec![r] })
+        }
+    }
+
+    fn upgrade_version(&self, host: &str, url: &str) -> Result<(String, String), ApiError> {
+        let r = self.upgrade_plugin(host, "getVersion", url, 180_000)?;
+        let v: Value = serde_json::from_str(&r).map_err(|_| ApiError { code: UPGRADE_FILES.into(), details: vec![format!("their version couldn't be read: {}", r.chars().take(160).collect::<String>())] })?;
+        Ok((s(&v, "product-version"), s(&v, "platform-version")))
+    }
+
+    fn upgrade_eua(&self, host: &str, url: &str) -> Result<String, ApiError> {
+        let r = self.upgrade_plugin(host, "getEUA", url, 180_000)?;
+        let v: Value = serde_json::from_str(&r).map_err(|_| ApiError { code: UPGRADE_FILES.into(), details: vec!["their license agreement couldn't be read".into()] })?;
+        Ok(s(&v, "eua"))
+    }
+
+    fn upgrade_prepare(&self, host: &str, url: &str) -> Result<(), ApiError> {
+        // (it fetches the installer's files to the server first: minutes on a slow link)
+        let r = self.upgrade_plugin(host, "main", url, 1_800_000)?;
+        if r.trim().eq_ignore_ascii_case("true") {
+            Ok(())
+        } else {
+            Err(ApiError { code: UPGRADE_FILES.into(), details: vec![r] })
+        }
+    }
+
     fn power_on_host(&self, host: &str) -> Result<(), ApiError> {
         let t = 60_000;
         if val_str(&self.call("host.get_power_on_mode", vec![json!(host)], t)?).is_empty() {
@@ -4971,6 +5061,10 @@ fn demo_advice(d: &PoolData, request: i64, notes: &str) -> String {
 
 /// The demo pool's license server.
 const DEMO_LICENSE_SERVER: &str = "licenses.demo.lan";
+/// The version the demo's pretend installation files install (Rolling Pool Upgrade).
+const DEMO_NEW_VERSION: &str = "9.0.0";
+/// Their pretend license agreement.
+const DEMO_EUA: &str = "END USER LICENSE AGREEMENT (demo)\n\nThis is the demo server's stand-in for the license agreement that comes with a new version's installation files. A real pool shows the agreement from the files you point it to, and it must be accepted before the upgrade starts.\n\n1. Nothing here binds anyone: it only shows where the real text goes.\n\n2. The real agreement is usually several pages long, so it's shown in a box that scrolls.\n\n3. Accepting it here is what the installer's own question (Accept EULA) would otherwise ask on each server's console.";
 
 pub struct DemoConnection {
     data: Mutex<PoolData>,
@@ -4983,6 +5077,8 @@ pub struct DemoConnection {
     alerts: Mutex<(Vec<XenMessage>, HashMap<String, String>, (String, String))>,
     /// Disk copies handed to its pretend Helper VM, and when.
     copies: Mutex<HashMap<String, Instant>>,
+    /// The servers made ready to install its pretend new version (Rolling Pool Upgrade).
+    upgrade_ready: Mutex<Vec<String>>,
 }
 
 /// What was run on the demo's pretend server consoles: (the console's VM, the line), so a server
@@ -5477,7 +5573,7 @@ impl DemoConnection {
         let advice = if helped { demo_advice(&d, 0, "") } else { String::new() };
         let version = if std::env::var("SVM_DEMO_HELPER_OLD").is_ok() { "2.2.0".to_string() } else { crate::helper::LATEST.to_string() };
         let helper = DemoHelper { vm: helped, version, settings: helper_settings, advice, test: None, notes: String::new(), checking: None };
-        DemoConnection { data: Mutex::new(d), helper: Mutex::new(helper), updates: Mutex::new(found), alerts: Mutex::new(alerts), copies: Mutex::new(HashMap::new()) }
+        DemoConnection { data: Mutex::new(d), helper: Mutex::new(helper), updates: Mutex::new(found), alerts: Mutex::new(alerts), copies: Mutex::new(HashMap::new()), upgrade_ready: Mutex::new(vec![]) }
     }
 
     /// New VM from one of the user's templates: the calls a real server gets, with made-up answers.
@@ -7068,6 +7164,9 @@ impl Connection for DemoConnection {
             .collect())
     }
     fn empty_host(&self, host: &str, stop: bool) -> Result<(Vec<String>, usize), ApiError> {
+        self.evacuate_host(host, stop).map(|(stopped, moved)| (stopped, moved.len()))
+    }
+    fn evacuate_host(&self, host: &str, stop: bool) -> Result<(Vec<String>, Vec<String>), ApiError> {
         if !stop {
             let stuck = self.vms_blocking_evacuation(host)?;
             if !stuck.is_empty() {
@@ -7078,14 +7177,14 @@ impl Connection for DemoConnection {
         std::thread::sleep(Duration::from_millis(1800));
         let mut d = self.data.lock().unwrap();
         let other = d.hosts.iter().find(|h| h.rref != host && h.enabled && h.live).map(|h| h.rref.clone());
-        let (mut stopped, mut moved) = (vec![], 0);
+        let (mut stopped, mut moved) = (vec![], vec![]);
         for v in d.vms.iter_mut().filter(|v| v.host.as_deref() == Some(host) && matches!(v.power, PowerState::Running | PowerState::Paused)) {
             if v.storage_host.as_deref() == Some(host) || other.is_none() {
                 (v.power, v.host) = (PowerState::Halted, None);
                 stopped.push(v.rref.clone());
             } else {
                 v.host = other.clone();
-                moved += 1;
+                moved.push(v.rref.clone());
             }
         }
         if let Some(h) = d.hosts.iter_mut().find(|h| h.rref == host) {
@@ -7093,6 +7192,71 @@ impl Connection for DemoConnection {
         }
         recompute(&mut d);
         Ok((stopped, moved))
+    }
+    fn host_version(&self, host: &str) -> Result<(String, String), ApiError> {
+        said("host.get_software_version", &[json!(host)]);
+        self.data.lock().unwrap().host(host).map(|h| (h.version.clone(), String::new())).ok_or_else(|| ApiError { code: "HANDLE_INVALID".into(), details: vec!["host".into(), host.into()] })
+    }
+    /// Off, unless SVM_DEMO_HA is set.
+    fn ha_enabled(&self) -> Result<bool, ApiError> {
+        said("pool.get_ha_enabled", &[json!("OpaqueRef:demo-pool")]);
+        Ok(std::env::var("SVM_DEMO_HA").is_ok())
+    }
+    /// Any address but one with "wrong" or "404" in it.
+    fn upgrade_reach(&self, host: &str, url: &str) -> Result<(), ApiError> {
+        let shown = crate::pool_upgrade::shown_url(url);
+        said("host.call_plugin", &[json!(host), json!("prepare_host_upgrade.py"), json!("testUrl"), json!({ "url": shown })]);
+        std::thread::sleep(Duration::from_millis(700));
+        if url.contains("wrong") || url.contains("404") {
+            return Err(ApiError { code: "XENAPI_PLUGIN_FAILURE".into(), details: vec!["testUrl".into(), "Exception".into(), format!("Failed to access {}.treeinfo: HTTP Error 404: Not Found", shown)] });
+        }
+        Ok(())
+    }
+    fn upgrade_version(&self, host: &str, url: &str) -> Result<(String, String), ApiError> {
+        said("host.call_plugin", &[json!(host), json!("prepare_host_upgrade.py"), json!("getVersion"), json!({ "url": crate::pool_upgrade::shown_url(url) })]);
+        std::thread::sleep(Duration::from_millis(400));
+        Ok((DEMO_NEW_VERSION.into(), "3.5.0".into()))
+    }
+    fn upgrade_eua(&self, host: &str, url: &str) -> Result<String, ApiError> {
+        said("host.call_plugin", &[json!(host), json!("prepare_host_upgrade.py"), json!("getEUA"), json!({ "url": crate::pool_upgrade::shown_url(url) })]);
+        std::thread::sleep(Duration::from_millis(400));
+        Ok(DEMO_EUA.into())
+    }
+    fn upgrade_prepare(&self, host: &str, url: &str) -> Result<(), ApiError> {
+        said("host.call_plugin", &[json!(host), json!("prepare_host_upgrade.py"), json!("main"), json!({ "url": crate::pool_upgrade::shown_url(url) })]);
+        demo_work(2500);
+        self.upgrade_ready.lock().unwrap().push(host.to_string());
+        Ok(())
+    }
+    /// As a restart, longer, back on the pretend new version (made ready for it, or started from
+    /// the installer by hand: the demo can't tell); the servers named in SVM_DEMO_UPGRADE_SAME
+    /// come back on the version they had.
+    fn reinstall_host_and_wait(&self, host: &str, _limit: Duration) -> Result<(), ApiError> {
+        said("host.reboot", &[json!(host)]);
+        self.upgrade_ready.lock().unwrap().retain(|h| h != host);
+        let same = std::env::var("SVM_DEMO_UPGRADE_SAME").map_or(false, |v| v.split(',').any(|x| x.trim() == host));
+        let set = |live: bool| {
+            let mut d = self.data.lock().unwrap();
+            if let Some(h) = d.hosts.iter_mut().find(|h| h.rref == host) {
+                h.live = live;
+                if live {
+                    h.boot_time = Some(SystemTime::now().duration_since(UNIX_EPOCH).map(|t| t.as_secs() as i64).unwrap_or(0));
+                    h.pending_guidance.clear();
+                    if !same {
+                        h.version = DEMO_NEW_VERSION.into();
+                    }
+                }
+            }
+        };
+        let began = Instant::now();
+        note("restarting: it doesn't answer for a few minutes, as expected; waiting for it to come back…");
+        std::thread::sleep(Duration::from_millis(1500));
+        set(false);
+        note(format!("went down after {}; now waiting for it to start up again (its console shows how that goes)", took_text(began.elapsed())));
+        std::thread::sleep(Duration::from_millis(if std::env::var("SVM_DEMO_SLOW").is_ok() { 45_000 } else { 9000 }));
+        set(true);
+        note(format!("back after {}", took_text(began.elapsed())));
+        Ok(())
     }
     /// A few seconds off, then back with a new start time.
     fn restart_host_and_wait(&self, host: &str, _limit: Duration) -> Result<(), ApiError> {

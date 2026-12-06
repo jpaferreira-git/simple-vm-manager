@@ -37,6 +37,7 @@ impl App {
         vec![
             ("key", "Change Root Password…", Intent::ChangePassword(sid), on && !busy, "Not connected, or it's being done"),
             ("report", "Server Status Report…", Intent::StatusReport(sid, None), on, "Not connected"),
+            ("upload", "Rolling Pool Upgrade…", Intent::PoolUpgrade(Some(sid)), on, "Not connected"),
         ]
     }
 
