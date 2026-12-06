@@ -271,8 +271,10 @@ to XenCenter, feature by feature: [Simple VM Manager and XenCenter](docs/xencent
 - **Templates** — a VM's *Actions* (or its right-click menu) have *Make Template…*: a template from the VM, which stays as it is, its disks copied in an instant on their
   own storage. A snapshot has it too, over the Snapshots tab's list (from a snapshot of the disks
   only), so a VM that's on needn't stop; otherwise the VM has to be off, as a copy of a running one is like one after a power
-  cut (said when a snapshot was taken while it ran). The dialog reminds you to generalize it first:
-  Windows' sysprep; on Linux an empty machine ID and new SSH host keys. *Templates* on the toolbar
+  cut (said when a snapshot was taken while it ran). The dialog reminds you to generalize it first,
+  with one command for Windows and one for Linux, each with *Copy*, that run the scripts in
+  [generalize/](generalize/README.md) (Sysprep on Windows; on Linux a new machine ID and SSH host keys for
+  each VM made from it), which shut the VM down when done. *Templates* on the toolbar
   lists your templates (not the built-in ones) of every pool, with when each was made, and New VM
   and Delete (a click opens its page); *New Template* there picks the VM, and one that can't be made a template now (on,
   or busy) gets a yellow note saying why and what to do.

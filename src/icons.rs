@@ -632,6 +632,12 @@ pub fn paint_glyph_on(p: &Painter, rect: Rect, name: &str, col: Color32, bg: Col
             line(p, c, &[(0.0, -3.5), (0.0, 1.5)], Stroke::new(1.4_f32, col));
             line(p, c, &[(-2.5, -1.0), (2.5, -1.0)], Stroke::new(1.4_f32, col));
         }
+        "instant" => {
+            // a screen with a lightning bolt (a VM made and started at once)
+            p.rect_stroke(Rect::from_min_max(c + vec2(-6.5, -5.5), c + vec2(6.5, 3.5)), Rounding::same(1.5), s);
+            line(p, c, &[(-3.0, 6.3), (3.0, 6.3)], s);
+            line(p, c, &[(1.3, -4.0), (-1.6, -0.7), (1.6, -0.7), (-1.3, 2.4)], Stroke::new(1.4_f32, col));
+        }
         "trash" => {
             // a bin: its lid and handle, the can, two grooves
             line(p, c, &[(-6.0, -4.0), (6.0, -4.0)], s);
