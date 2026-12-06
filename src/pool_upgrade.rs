@@ -1052,6 +1052,35 @@ mod tests {
     }
 
     #[test]
+    fn stopped_after_a_server_and_carried_on_after() {
+        let conn = DemoConnection::new();
+        let ask = demo_ask(&conn, How::ByItself, "http://files.demo.lan/xs9/", Stuck::ShutDown);
+        let c = check(&conn, &ask, "XenServer");
+        let plan = Plan { how: How::ByItself, url: ask.url.clone(), target: Some("9.0.0".into()), brand: "XenServer".into(), stuck: Stuck::ShutDown, hosts: c.hosts.clone(), vm_names: ask.vm_names.clone() };
+        let up = UpgradeRun::new(UpdateRun::new(Arc::new(Trace::default())));
+        // Stop After This Server, pressed while the coordinator upgrades
+        let said = run(&conn, &plan, &up, &|h, back| {
+            if h == "host-a" && !back {
+                up.stop();
+            }
+        })
+        .unwrap();
+        assert_eq!(said, "demo-host-01 on XenServer 9.0.0; stopped there, as asked");
+        assert!(up.steps.left().iter().any(|l| l.starts_with("demo-host-02 is still on 8.4.0")), "{:?}", up.steps.left());
+        let d = conn.fetch(0).unwrap();
+        let version = |h: &str| d.hosts.iter().find(|x| x.rref == h).map(|x| (x.version.clone(), x.enabled)).unwrap();
+        assert_eq!((version("host-a"), version("host-b")), (("9.0.0".to_string(), true), ("8.4.0".to_string(), true)));
+        // run again: only the one left
+        let again = demo_ask(&conn, How::ByItself, "http://files.demo.lan/xs9/", Stuck::ShutDown);
+        let c = check(&conn, &again, "XenServer");
+        assert_eq!(c.hosts.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(), vec!["demo-host-02"]);
+        let plan = Plan { hosts: c.hosts.clone(), ..plan };
+        let up = UpgradeRun::new(UpdateRun::new(Arc::new(Trace::default())));
+        assert_eq!(run(&conn, &plan, &up, &|_, _| {}).unwrap(), "demo-host-02 is on XenServer 9.0.0 now. Next, the new version's updates: Updates, on the toolbar");
+        assert!(conn.fetch(0).unwrap().hosts.iter().all(|h| h.version == "9.0.0"));
+    }
+
+    #[test]
     fn by_hand_waits_and_a_skipped_coordinator_stops_it() {
         let conn = DemoConnection::new();
         let ask = demo_ask(&conn, How::ByHand, "", Stuck::ShutDown);
