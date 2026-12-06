@@ -2,6 +2,10 @@
 //! (state, time up, description, system and address), its load over the last ten minutes, and the
 //! settings people change most, as rows in a few panels: a row says its value, and a click opens a
 //! small popover to change it. The rest is in the Details tab.
+//!
+//! One of the user's templates has one too, as XenCenter's template Properties: its name,
+//! description, CPUs and memory, boot order, disks and network cards, changed the same way (no
+//! screen, load, start with its server or USB: a template never runs).
 
 use super::*;
 
@@ -25,6 +29,8 @@ pub(super) struct OverviewEdit {
     pub dvd_search: String,
     /// Put the cursor in the box being typed in on the next frame.
     pub focus: bool,
+    /// A template's "To change what's installed in it" opened.
+    pub tip: bool,
 }
 
 impl OverviewEdit {
@@ -64,6 +70,8 @@ enum Shot {
     /// The picture, its size, and whether the screen is dark.
     Picture(egui::TextureId, egui::Vec2, bool),
     Failed(String),
+    /// One of the user's templates: it never runs.
+    Template,
 }
 
 /// What the Overview needs of the pool, taken before drawing.
@@ -90,6 +98,8 @@ struct Around {
     usb_host: Option<String>,
     /// Its place in the Helper VM's start order (from 1), when the helper starts it.
     order: Option<usize>,
+    /// One of the user's templates, not a VM.
+    template: bool,
 }
 
 impl App {
@@ -101,7 +111,7 @@ impl App {
             self.helper_poll(sid, &ctx);
             self.helper_read(sid, &ctx);
         }
-        let Some((s, d, v)) = self.vm_of(sel) else { return };
+        let Some((s, d, v, template)) = self.vm_or_template_of(sel) else { return };
         let v = v.clone();
         let home = v.home().map(String::from);
         // a server's own storage only when the VM belongs with that server
@@ -133,6 +143,7 @@ impl App {
             usb_off: d.usb_off.clone(),
             usb_host: if v.power == PowerState::Running { v.host.as_deref() } else { v.storage_host.as_deref() }.and_then(|h| d.host(h)).map(|h| h.name.clone()),
             order: self.helper.get(&s.id).and_then(|h| h.saved.as_ref()).and_then(|r| r.as_ref().ok()).filter(|x| x.order_on).and_then(|x| x.order.iter().position(|o| o.0 == v.uuid)).map(|i| i + 1),
+            template,
         };
         let address = host_of.map(|h| h.address.clone()).unwrap_or_default();
         let conn = s.conn.clone();
@@ -141,7 +152,7 @@ impl App {
             self.ov = OverviewEdit { vm: v.rref.clone(), ..Default::default() };
         }
         // its load, read every five seconds while it runs and is shown
-        let running = v.power == PowerState::Running && at.down.is_none();
+        let running = !template && v.power == PowerState::Running && at.down.is_none();
         if running {
             let due = self.perf.get(&v.rref).map_or(true, |(t, _)| t.elapsed() >= Duration::from_secs(5));
             if due && self.perf_busy.insert(v.rref.clone()) {
@@ -177,6 +188,7 @@ impl App {
             }
         }
         let shot = match (running, self.thumbs.get(&v.rref)) {
+            _ if template => Shot::Template,
             (false, _) => Shot::Off(match (&at.down, v.power) {
                 (Some(_), _) => "Its server isn't there".into(),
                 (None, p) => p.label().into(),
@@ -204,18 +216,21 @@ impl App {
                     }
                     header(ui, &pal, w, &v, &at, &shot, ov, out);
                     ui.add_space(24.0);
-                    if section_link(ui, &pal, "Load  ·  the last ten minutes", "Performance") {
-                        out.push(Intent::Tab(Tab::Performance));
+                    // (a template's load: none, it never runs)
+                    if !template {
+                        if section_link(ui, &pal, "Load  ·  the last ten minutes", "Performance") {
+                            out.push(Intent::Tab(Tab::Performance));
+                        }
+                        tiles(ui, &pal, w, &v, &at, perf.as_ref(), running);
+                        ui.add_space(24.0);
                     }
-                    tiles(ui, &pal, w, &v, &at, perf.as_ref(), running);
-                    ui.add_space(24.0);
                     type Card<'c> = &'c dyn Fn(&mut Ui, &mut OverviewEdit, &mut Vec<Intent>);
                     let res: Card = &|ui, ov, out| {
                         section(ui, &pal, "Resources");
                         resources(ui, &pal, &v, &at, ov, out);
                     };
                     let start: Card = &|ui, _, out| {
-                        section(ui, &pal, "Startup");
+                        section(ui, &pal, if template { "Boot" } else { "Startup" });
                         startup(ui, &pal, &v, &at, out);
                     };
                     let dsk: Card = &|ui, ov, out| {
@@ -237,13 +252,16 @@ impl App {
                         pair(ui, "resources-disks", half, ov, out, res, dsk);
                         ui.add_space(24.0);
                         pair(ui, "startup-network", half, ov, out, start, net);
-                        ui.add_space(24.0);
-                        ui.vertical(|ui| {
-                            ui.set_width(half);
-                            usb(ui, ov, out);
-                        });
+                        if !template {
+                            ui.add_space(24.0);
+                            ui.vertical(|ui| {
+                                ui.set_width(half);
+                                usb(ui, ov, out);
+                            });
+                        }
                     } else {
-                        for (i, card) in [res, start, dsk, net, usb].into_iter().enumerate() {
+                        let cards: Vec<Card> = if template { vec![res, start, dsk, net] } else { vec![res, start, dsk, net, usb] };
+                        for (i, card) in cards.into_iter().enumerate() {
                             if i > 0 {
                                 ui.add_space(24.0);
                             }
@@ -730,6 +748,9 @@ fn header(ui: &mut Ui, pal: &Pal, w: f32, v: &VmInfo, at: &Around, shot: &Shot, 
             ui.set_width(w - tw - gap);
             ui.spacing_mut().item_spacing.y = 0.0;
             facts(ui, pal, v, at, ov, out);
+            if at.template {
+                template_note(ui, pal, ov);
+            }
             if let Some(what) = &at.saving {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -741,10 +762,30 @@ fn header(ui: &mut Ui, pal: &Pal, w: f32, v: &VmInfo, at: &Around, shot: &Shot, 
     });
 }
 
+/// Under a template's facts: what a change here reaches, and (behind a toggle) how to change
+/// what's installed in it, which only a VM can.
+fn template_note(ui: &mut Ui, pal: &Pal, ov: &mut OverviewEdit) {
+    ui.add_space(6.0);
+    ui.add(egui::Label::new(egui::RichText::new("Changes here reach the VMs made from it from now on; those already made keep theirs.").size(12.5).color(pal.ink_soft)).wrap());
+    ui.add_space(4.0);
+    let link = if ov.tip { "To change what's installed in it  ⌄" } else { "To change what's installed in it  ›" };
+    if ui.add(egui::Label::new(egui::RichText::new(link).size(12.5).color(pal.accent)).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+        ov.tip = !ov.tip;
+    }
+    if ov.tip {
+        ui.add_space(4.0);
+        let steps = "A template can't be started, so its programs and updates are changed in a VM:\n\
+            1.  New VM from it, then start that VM and make the changes.\n\
+            2.  Shut the VM down, then Make Template… on it, and choose \"Turn the VM itself into the template\".\n\
+            3.  Delete this template (VMs already made from it aren't touched).";
+        ui.add(egui::Label::new(egui::RichText::new(steps).size(12.5).color(pal.ink_soft)).wrap());
+    }
+}
+
 /// A small picture of its screen (taken every few seconds while it runs; a click opens its
 /// console), or while it's off what it is.
 fn screen(ui: &mut Ui, pal: &Pal, size: egui::Vec2, v: &VmInfo, shot: &Shot, out: &mut Vec<Intent>) {
-    let live = !matches!(shot, Shot::Off(_));
+    let live = !matches!(shot, Shot::Off(_) | Shot::Template);
     let (r, resp) = ui.allocate_exact_size(size, if live { Sense::click() } else { Sense::hover() });
     let round = Rounding::same(10.0);
     let hot = live && resp.hovered();
@@ -774,6 +815,11 @@ fn screen(ui: &mut Ui, pal: &Pal, size: egui::Vec2, v: &VmInfo, shot: &Shot, out
             p.text(r.center(), Align2::CENTER_CENTER, "No picture of its screen", FontId::proportional(12.0), soft);
         }
         Shot::Failed(_) => {}
+        Shot::Template => {
+            paint_glyph(&p, Rect::from_center_size(r.center() - vec2(0.0, 12.0), vec2(22.0, 22.0)), "template", pal.ink_faint);
+            let (g, _) = fit(&p, "Template", FontId::proportional(12.5), soft, r.width() - 20.0);
+            p.galley(pos2(r.center().x - g.size().x / 2.0, r.center().y + 10.0), g, soft);
+        }
         Shot::Off(what) => {
             paint_glyph(&p, Rect::from_center_size(r.center() - vec2(0.0, 12.0), vec2(18.0, 18.0)), "power", pal.ink_faint);
             let (g, _) = fit(&p, what, FontId::proportional(12.5), soft, r.width() - 20.0);
@@ -826,10 +872,13 @@ fn facts(ui: &mut Ui, pal: &Pal, v: &VmInfo, at: &Around, ov: &mut OverviewEdit,
         gr
     };
 
-    let r = line(ui, "State");
-    ui.painter().circle_filled(pos2(r.min.x + 4.0, r.center().y), 4.0, dot);
-    value(ui, r.translate(vec2(14.0, 0.0)), &state, pal.ink, r.width() - 14.0, "state");
-    if let (PowerState::Running, None, Some(t)) = (v.power, &at.down, v.started) {
+    // (a template's state: what's being done with it, if anything)
+    if !at.template || at.busy.is_some() {
+        let r = line(ui, "State");
+        ui.painter().circle_filled(pos2(r.min.x + 4.0, r.center().y), 4.0, dot);
+        value(ui, r.translate(vec2(14.0, 0.0)), &state, pal.ink, r.width() - 14.0, "state");
+    }
+    if let (PowerState::Running, None, Some(t), false) = (v.power, &at.down, v.started, at.template) {
         let r = line(ui, "Up for");
         value(ui, r, &fmt_duration(now - t), pal.ink, r.width(), "up");
     }
@@ -872,6 +921,27 @@ fn facts(ui: &mut Ui, pal: &Pal, v: &VmInfo, at: &Around, ov: &mut OverviewEdit,
     let os = or(&v.os, "Unknown").to_string();
     value(ui, r, &os, if v.os.is_empty() { pal.ink_faint } else { pal.ink }, r.width(), "os");
 
+    // a template: when it was made (known for those this app made), and no address
+    if at.template {
+        if let Some(c) = v.created {
+            let r = line(ui, "Made");
+            let day = fmt_date_time(c, local_offset(c));
+            value(ui, r, &day, pal.ink, r.width(), "made");
+        }
+        return;
+    }
+
+    // while it runs: the command that generalizes it before it's made a template, for its system
+    // (both while that isn't known; none for a BSD), always at hand
+    let os = v.os.to_lowercase();
+    let generalize: &[(bool, &str)] = match () {
+        _ if os.contains("windows") => &[(true, "Copy the Windows command")],
+        _ if os.contains("bsd") => &[],
+        _ if os.is_empty() => &[(true, "Windows command"), (false, "Linux command")],
+        _ => &[(false, "Copy the Linux command")],
+    };
+    let generalize = if v.power == PowerState::Running && at.down.is_none() { generalize } else { &[] };
+
     let r = line(ui, "IP address");
     if v.ip.is_empty() {
         value(ui, r, if v.power == PowerState::Running { "None yet" } else { "None while it's off" }, pal.ink_faint, r.width(), "ip");
@@ -885,6 +955,15 @@ fn facts(ui: &mut Ui, pal: &Pal, v: &VmInfo, at: &Around, ov: &mut OverviewEdit,
         paint_glyph(ui.painter(), Rect::from_center_size(b.center(), vec2(14.0, 14.0)), "copy", pal.ink_soft);
         if resp.clicked() {
             ui.ctx().copy_text(v.ip.clone());
+        }
+    }
+
+    if !generalize.is_empty() {
+        let r = line(ui, "Generalize");
+        let mut x = r.min.x;
+        for &(windows, label) in generalize {
+            copy_link_at(ui, pal, Rect::from_min_max(pos2(x, r.min.y), r.max), label, &generalize_command(windows), GENERALIZE_TIP);
+            x += copy_link_width(ui, label) + 16.0;
         }
     }
 }
@@ -1204,7 +1283,9 @@ fn resources(ui: &mut Ui, pal: &Pal, v: &VmInfo, at: &Around, ov: &mut OverviewE
 fn startup(ui: &mut Ui, pal: &Pal, v: &VmInfo, at: &Around, out: &mut Vec<Intent>) {
     let can = free(at);
     panel(ui, pal, |ui| {
-        if let Some(n) = at.order {
+        if at.template {
+            // (a template never starts: only how the VMs made from it boot)
+        } else if let Some(n) = at.order {
             // (the Helper VM starts it, in order: changed on the pool's Helper tab)
             let (resp, _) = row(ui, pal, Some(Lead::Mark("power")), "Starts with its server", &format!("#{} in the Helper's order", n), Tail::Chevron, true, false);
             if resp.on_hover_text("The Helper VM starts it, in order, when the pool starts: its list is on the pool's Helper tab").clicked() {
@@ -1292,8 +1373,9 @@ fn disks(ui: &mut Ui, pal: &Pal, v: &VmInfo, at: &Around, ov: &mut OverviewEdit,
                 }
             });
         }
-        // the DVD drive: an ISO from the libraries it sees, or none
-        for k in v.disks.iter().filter(|k| k.kind != "Disk") {
+        // the DVD drive: an ISO from the libraries it sees, or none (a template's isn't shown:
+        // a VM made from it has its DVD taken out)
+        for k in v.disks.iter().filter(|k| k.kind != "Disk" && !at.template) {
             let empty = k.vdi.is_empty() || k.name.is_empty() || k.name == "(empty)";
             let (resp, anchor) = row(ui, pal, Some(Lead::Icon(IconKind::IsoSr)), "DVD drive", if empty { "Empty" } else { &k.name }, Tail::Chevron, can, false);
             if resp.clicked() {

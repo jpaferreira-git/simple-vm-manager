@@ -201,26 +201,27 @@ impl VmChange {
         !matches!(self, VmChange::AddDisk { .. } | VmChange::GrowDisk { .. } | VmChange::RemoveDisk { .. })
     }
 
-    /// What's being done, for the logs: "Renaming 'Web' to 'Web 2'".
-    pub fn text(&self, vm: &str) -> String {
+    /// What's being done to a VM or a template (`what`), for the logs: "Renaming VM 'Web' to
+    /// 'Web 2'".
+    pub fn text_of(&self, what: &str, vm: &str) -> String {
         match self {
-            VmChange::Name(n) => format!("Renaming VM '{}' to '{}'", vm, n),
-            VmChange::Description(_) => format!("Changing the description of VM '{}'", vm),
-            VmChange::AutoPowerOn(true) => format!("Making VM '{}' start with its server", vm),
-            VmChange::AutoPowerOn(false) => format!("Making VM '{}' stay off when its server starts", vm),
-            VmChange::BootOrder(_) => format!("Changing the boot order of VM '{}'", vm),
-            VmChange::Resources { vcpus, memory, .. } => format!("Giving VM '{}' {} CPU{} and {} of memory", vm, vcpus, if *vcpus == 1 { "" } else { "s" }, fmt_bytes(*memory)),
-            VmChange::AddDisk { size, .. } => format!("Adding a {} disk to VM '{}'", fmt_bytes(*size), vm),
-            VmChange::GrowDisk { size, .. } => format!("Growing a disk of VM '{}' to {}", vm, fmt_bytes(*size)),
-            VmChange::RemoveDisk { .. } => format!("Removing a disk from VM '{}'", vm),
-            VmChange::Dvd { iso: Some(_), .. } => format!("Putting an ISO in the DVD drive of VM '{}'", vm),
-            VmChange::Dvd { iso: None, .. } => format!("Ejecting the DVD of VM '{}'", vm),
-            VmChange::AddNic { .. } => format!("Adding a network card to VM '{}'", vm),
-            VmChange::MoveNic { .. } => format!("Moving a network card of VM '{}' to another network", vm),
-            VmChange::RemoveNic { .. } => format!("Removing a network card from VM '{}'", vm),
-            VmChange::AddUsb { name, .. } => format!("Passing USB device '{}' to VM '{}'", name, vm),
-            VmChange::RemoveUsb { name, .. } => format!("Taking USB device '{}' off VM '{}'", name, vm),
-            VmChange::UsbTablet => format!("Giving VM '{}' a USB tablet for its mouse", vm),
+            VmChange::Name(n) => format!("Renaming {} '{}' to '{}'", what, vm, n),
+            VmChange::Description(_) => format!("Changing the description of {} '{}'", what, vm),
+            VmChange::AutoPowerOn(true) => format!("Making {} '{}' start with its server", what, vm),
+            VmChange::AutoPowerOn(false) => format!("Making {} '{}' stay off when its server starts", what, vm),
+            VmChange::BootOrder(_) => format!("Changing the boot order of {} '{}'", what, vm),
+            VmChange::Resources { vcpus, memory, .. } => format!("Giving {} '{}' {} CPU{} and {} of memory", what, vm, vcpus, if *vcpus == 1 { "" } else { "s" }, fmt_bytes(*memory)),
+            VmChange::AddDisk { size, .. } => format!("Adding a {} disk to {} '{}'", fmt_bytes(*size), what, vm),
+            VmChange::GrowDisk { size, .. } => format!("Growing a disk of {} '{}' to {}", what, vm, fmt_bytes(*size)),
+            VmChange::RemoveDisk { .. } => format!("Removing a disk from {} '{}'", what, vm),
+            VmChange::Dvd { iso: Some(_), .. } => format!("Putting an ISO in the DVD drive of {} '{}'", what, vm),
+            VmChange::Dvd { iso: None, .. } => format!("Ejecting the DVD of {} '{}'", what, vm),
+            VmChange::AddNic { .. } => format!("Adding a network card to {} '{}'", what, vm),
+            VmChange::MoveNic { .. } => format!("Moving a network card of {} '{}' to another network", what, vm),
+            VmChange::RemoveNic { .. } => format!("Removing a network card from {} '{}'", what, vm),
+            VmChange::AddUsb { name, .. } => format!("Passing USB device '{}' to {} '{}'", name, what, vm),
+            VmChange::RemoveUsb { name, .. } => format!("Taking USB device '{}' off {} '{}'", name, what, vm),
+            VmChange::UsbTablet => format!("Giving {} '{}' a USB tablet for its mouse", what, vm),
         }
     }
 }
@@ -1554,6 +1555,10 @@ impl PoolData {
     }
     pub fn user_template(&self, r: &str) -> Option<&VmInfo> {
         self.user_templates.iter().find(|t| t.rref == r)
+    }
+    /// A VM, or one of the user's templates (both are changed the same way).
+    pub fn vm_or_template(&self, r: &str) -> Option<&VmInfo> {
+        self.vm(r).or_else(|| self.user_template(r))
     }
 
     /// Where a storage should be mounted but isn't, if anywhere: a server that's on and has its
