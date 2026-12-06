@@ -444,8 +444,8 @@ pub(super) fn action_row(ui: &mut Ui, pal: &Pal, icon: Icon, label: &str, shortc
 pub(super) fn submenu_row(ui: &mut Ui, pal: &Pal, glyph: &str, label: &str, ok: bool, add_contents: impl FnOnce(&mut Ui)) {
     ui.scope(|ui| {
         ui.spacing_mut().interact_size.y = 30.0;
-        // the menu's width, plain like the other rows (the hover colour under the mouse, and
-        // while it's open)
+        // plain like the other rows: no box, the hover colour under the mouse and while it's
+        // open (egui adds the arrow at its end)
         let v = ui.visuals_mut();
         for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
             w.bg_stroke = Stroke::NONE;
@@ -455,19 +455,13 @@ pub(super) fn submenu_row(ui: &mut Ui, pal: &Pal, glyph: &str, label: &str, ok: 
             w.weak_bg_fill = pal.hover;
         }
         v.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
-        ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
-            ui.add_enabled_ui(ok, |ui| {
-                // the name after room for the glyph, as the other rows have it
-                let mut job = egui::text::LayoutJob::default();
-                let pad = ui.spacing().button_padding.x;
-                job.append(label, 32.0 - pad, egui::TextFormat { font_id: FontId::proportional(13.0), color: Color32::PLACEHOLDER, ..Default::default() });
-                let r = ui.menu_button(job, add_contents).response.rect;
-                paint_glyph(ui.painter(), Rect::from_min_size(pos2(r.min.x + 7.0, r.center().y - 8.0), vec2(16.0, 16.0)), glyph, if ok { pal.accent } else { pal.ink_faint });
-                // an arrow at its end: it opens more
-                let c = pos2(r.max.x - 12.0, r.center().y);
-                let arrow = vec![c + vec2(-2.0, -4.0), c + vec2(2.0, 0.0), c + vec2(-2.0, 4.0)];
-                ui.painter().add(egui::Shape::line(arrow, Stroke::new(1.5_f32, pal.ink_faint)));
-            });
+        ui.add_enabled_ui(ok, |ui| {
+            // the name after room for the glyph, as the other rows have it
+            let mut job = egui::text::LayoutJob::default();
+            let pad = ui.spacing().button_padding.x;
+            job.append(label, 32.0 - pad, egui::TextFormat { font_id: FontId::proportional(13.0), color: Color32::PLACEHOLDER, ..Default::default() });
+            let r = ui.menu_button(job, add_contents).response.rect;
+            paint_glyph(ui.painter(), Rect::from_min_size(pos2(r.min.x + 7.0, r.center().y - 8.0), vec2(16.0, 16.0)), glyph, if ok { pal.accent } else { pal.ink_faint });
         });
     });
 }
