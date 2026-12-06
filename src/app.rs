@@ -589,13 +589,15 @@ enum Dialog {
     /// Make Template: from `source` (VM `vm`, off, or one of its snapshots), `from` saying which in
     /// words; `power_cut`: a snapshot of its disks taken while it was running. `pick`: the VMs to
     /// choose from (New Template, on the Templates page), empty when it's for one VM.
-    MakeTemplate { sid: u32, vm: String, source: String, from: String, name: String, description: String, power_cut: bool, focus: bool, pick: Vec<TemplateSource> },
+    /// `convert`: the VM itself made the template (XenCenter's Convert to Template), not a copy.
+    MakeTemplate { sid: u32, vm: String, source: String, from: String, name: String, description: String, power_cut: bool, focus: bool, pick: Vec<TemplateSource>, convert: bool },
     /// New Network.
     NewNetwork(Box<NetworkDialog>),
     /// Deleting a network: pool, network, its name, what happens in words.
     ConfirmDeleteNetwork { sid: u32, net: String, name: String, text: String },
     /// Copy VM: where its disks can go, and which.
-    CopyVm { sid: u32, vm: String, vm_name: String, name: String, stores: Vec<CopyStore>, store: usize, focus: bool },
+    /// Copy VM, or (`template`) Copy Template.
+    CopyVm { sid: u32, vm: String, vm_name: String, name: String, stores: Vec<CopyStore>, store: usize, focus: bool, template: bool },
     ConfirmDeleteTemplate { sid: u32, tpl: String, name: String, disk: i64 },
     /// Something was being made when contact with the server was lost, and is there now (maybe
     /// half made): delete it?
@@ -733,6 +735,8 @@ enum Intent {
     AskEditVm(u32, String, VmChange, String, String),
     /// Open the Make Template dialog: server, a VM that's off or a snapshot.
     MakeTemplate(u32, String),
+    /// The same, set to turn the VM itself into the template (XenCenter's Convert to Template).
+    ConvertToTemplate(u32, String),
     /// Open the Copy VM dialog: server, VM.
     CopyVm(u32, String),
     /// Export to a File… for a VM, a template or a snapshot.
@@ -741,6 +745,8 @@ enum Intent {
     ExportSnapshots(u32, Vec<String>),
     /// Open the New VM dialog on this template of the user's: server, template.
     NewVmFromTemplate(u32, String),
+    /// XenCenter's Instant VM from Template: a VM made from it as it is, and started.
+    InstantVm(u32, String),
     /// New VM from one of a VM's snapshots: pool, snapshot.
     NewVmFromSnapshot(u32, String),
     /// Ask before deleting a template of the user's: server, template.
@@ -2158,32 +2164,39 @@ impl App {
     }
 
     /// Makes a template from a VM that's off, or one of its snapshots, in the background, the VM's
-    /// icon turning meanwhile.
-    fn make_template(&mut self, sid: u32, vm: String, source: String, name: String, description: String, ctx: &egui::Context) {
+    /// icon turning meanwhile; or (`convert`) turns the VM itself into one.
+    #[allow(clippy::too_many_arguments)]
+    fn make_template(&mut self, sid: u32, vm: String, source: String, name: String, description: String, convert: bool, ctx: &egui::Context) {
         let Some(s) = self.server(sid) else { return };
         let Some(v) = s.data.as_ref().and_then(|d| d.vm(&vm)) else { return };
-        let text = format!("Making template '{}' from VM '{}'", name, v.name);
+        let text = if convert { format!("Turning VM '{}' into template '{}'", v.name, name) } else { format!("Making template '{}' from VM '{}'", name, v.name) };
         let (conn, tx, ctx, server, vm_name) = (s.conn.clone(), self.tx.clone(), ctx.clone(), s.name(), v.name.clone());
         let log = self.add_log(sid, &server, Some(&vm), &vm_name, &text, "In progress");
         let prog = self.progress(log);
-        self.remember_unfinished(sid, &name);
+        // (nothing new is made when it's turned into one: nothing to look for if contact's lost)
+        if !convert {
+            self.remember_unfinished(sid, &name);
+        }
         if let Some(s) = self.server_mut(sid) {
             s.busy.insert(vm.clone(), ("Making a template…".into(), "copy"));
         }
         std::thread::spawn(move || {
             crate::conn::watch(&prog);
-            let result = conn.make_template(&source, &name, &description);
+            let result = if convert { conn.convert_to_template(&vm, &name, &description).map(|_| vm.clone()) } else { conn.make_template(&source, &name, &description) };
             let _ = tx.send(Msg::Made { sid, vm, name, log, title: "Make Template", text, template: true, result });
             ctx.request_repaint();
         });
     }
 
-    /// Copies a VM that's off in the background, its icon turning meanwhile.
+    /// Copies a VM that's off, or one of the user's templates, in the background, its icon
+    /// turning meanwhile.
     fn copy_vm(&mut self, sid: u32, vm: String, name: String, sr: Option<String>, ctx: &egui::Context) {
         let Some(s) = self.server(sid) else { return };
-        let Some(v) = s.data.as_ref().and_then(|d| d.vm(&vm)) else { return };
-        let onto = sr.as_deref().and_then(|r| s.data.as_ref().and_then(|d| d.sr(r))).map(|x| format!(" onto {}", x.name)).unwrap_or_default();
-        let text = format!("Copying VM '{}' as '{}'{}", v.name, name, onto);
+        let Some(d) = s.data.as_ref() else { return };
+        let Some(v) = d.vm_or_template(&vm) else { return };
+        let template = d.user_template(&vm).is_some();
+        let onto = sr.as_deref().and_then(|r| d.sr(r)).map(|x| format!(" onto {}", x.name)).unwrap_or_default();
+        let text = format!("Copying {} '{}' as '{}'{}", if template { "template" } else { "VM" }, v.name, name, onto);
         let (conn, tx, ctx, server, vm_name) = (s.conn.clone(), self.tx.clone(), ctx.clone(), s.name(), v.name.clone());
         let log = self.add_log(sid, &server, Some(&vm), &vm_name, &text, "In progress");
         let prog = self.progress(log);
@@ -2194,7 +2207,8 @@ impl App {
         std::thread::spawn(move || {
             crate::conn::watch(&prog);
             let result = conn.copy_vm(&vm, &name, sr.as_deref());
-            let _ = tx.send(Msg::Made { sid, vm, name, log, title: "Copy VM", text, template: false, result });
+            let title = if template { "Copy Template" } else { "Copy VM" };
+            let _ = tx.send(Msg::Made { sid, vm, name, log, title, text, template, result });
             ctx.request_repaint();
         });
     }
@@ -2389,8 +2403,9 @@ impl App {
             return;
         }
         let Some(s) = self.server(sid) else { return };
-        let Some(v) = s.data.as_ref().and_then(|d| d.vm(&vm)) else { return };
-        let text = change.text(&v.name);
+        let Some(d) = s.data.as_ref() else { return };
+        let Some(v) = d.vm_or_template(&vm) else { return };
+        let text = change.text_of(if d.user_template(&vm).is_some() { "template" } else { "VM" }, &v.name);
         let (conn, tx, ctx, server, vm_name) = (s.conn.clone(), self.tx.clone(), ctx.clone(), s.name(), v.name.clone());
         let log = self.add_log(sid, &server, Some(&vm), &vm_name, &text, "In progress");
         // (a setting is seen being saved on the VM's page: Activities isn't opened for it; a
@@ -3720,7 +3735,9 @@ impl App {
                                 l.text = format!("{}: {}", l.text, why);
                             }
                             if self.shot_path.is_none() {
-                                self.dialog = Dialog::Message { title: "Change VM".into(), text: format!("{} failed.\n\n{}", text, why) };
+                                let template = self.server(sid).and_then(|s| s.data.as_ref()).map_or(false, |d| d.user_template(&vm).is_some());
+                                let title = if template { "Change Template" } else { "Change VM" };
+                                self.dialog = Dialog::Message { title: title.into(), text: format!("{} failed.\n\n{}", text, why) };
                             }
                         }
                     }
@@ -4131,10 +4148,10 @@ impl App {
                                 self.select(format!("host:{}:host-b", id));
                             }
                             "templates" | "networks" | "networks-sorted" | "delete-network" | "new-network" | "new-network-error" => self.select("root".into()),
-                            "template" => self.select(format!("tpl:{}:tpl-web", id)),
+                            "template" | "template-tip" | "copy-template" | "instant-vm" => self.select(format!("tpl:{}:tpl-web", id)),
                             // a running VM chosen: it can't be made a template now
                             "new-template" => self.select(format!("vm:{}:vm-web", id)),
-                            "make-template" | "copy-vm" | "copy-vm-thin" | "template-made" | "vm-off" | "vm-edited" | "move-vm-off" => self.select(format!("vm:{}:vm-desk", id)),
+                            "make-template" | "make-template-convert" | "template-converted" | "copy-vm" | "copy-vm-thin" | "template-made" | "vm-off" | "vm-edited" | "move-vm-off" => self.select(format!("vm:{}:vm-desk", id)),
                             "move-vm-local" | "vm-usb" => self.select(format!("vm:{}:vm-mail", id)),
                             // (Web Server: running)
                             "vm-actions" | "console-actions" | "console-actions-windows" => self.select(format!("vm:{}:vm-web", id)),
@@ -4282,6 +4299,16 @@ impl App {
         let d = s.data.as_ref()?;
         let v = d.vm(node.rref.as_deref()?)?;
         Some((s, d, v))
+    }
+
+    /// The VM a tree node stands for, or the user's template (both have an Overview), with its
+    /// server and pool; true for a template.
+    fn vm_or_template_of<'a>(&'a self, node: &Node) -> Option<(&'a ServerEntry, &'a PoolData, &'a VmInfo, bool)> {
+        if let Some((s, d, v)) = self.vm_of(node) {
+            return Some((s, d, v, false));
+        }
+        let (s, t) = self.template_of(node)?;
+        Some((s, s.data.as_ref()?, t, true))
     }
 
     fn can_run(&self, a: &VmAction, node: &Node) -> bool {
@@ -4641,21 +4668,27 @@ impl App {
                     self.dialog = Dialog::ConfirmDeleteSnapshots { sid, snaps, vm_name: v.name.clone(), memory };
                 }
                 Intent::SaveSnapshotDescription(sid, snap, text) => self.save_snapshot_description(sid, snap, text, ctx),
-                Intent::MakeTemplate(sid, source) => {
+                i @ (Intent::MakeTemplate(..) | Intent::ConvertToTemplate(..)) => {
+                    let (sid, source, convert) = match i {
+                        Intent::ConvertToTemplate(sid, vm) => (sid, vm, true),
+                        Intent::MakeTemplate(sid, source) => (sid, source, self.shot_show == "make-template-convert"),
+                        _ => continue,
+                    };
                     let Some(d) = self.server(sid).and_then(|s| s.data.as_ref()) else { continue };
                     let date = fmt_date_time(unix_now(), local_offset(unix_now()));
                     if let Some(v) = d.vm(&source) {
                         let (name, description) = (format!("{} template", v.name), format!("From '{}', {}", v.name, date));
-                        self.dialog = Dialog::MakeTemplate { sid, vm: v.rref.clone(), source, from: format!("'{}' (it stays as it is)", v.name), name, description, power_cut: false, focus: true, pick: vec![] };
+                        self.dialog = Dialog::MakeTemplate { sid, vm: v.rref.clone(), source, from: format!("'{}'", v.name), name, description, power_cut: false, focus: true, pick: vec![], convert };
                     } else if let Some((v, x)) = d.vms.iter().find_map(|v| v.snapshot(&source).map(|x| (v, x))) {
                         let (name, description) = (format!("{} – {}", v.name, x.name), format!("From the snapshot '{}' of '{}'", x.name, v.name));
                         let from = format!("the snapshot '{}' of '{}'", x.name, v.name);
-                        self.dialog = Dialog::MakeTemplate { sid, vm: v.rref.clone(), source, from, name, description, power_cut: x.was_running, focus: true, pick: vec![] };
+                        self.dialog = Dialog::MakeTemplate { sid, vm: v.rref.clone(), source, from, name, description, power_cut: x.was_running, focus: true, pick: vec![], convert: false };
                     }
                 }
                 Intent::CopyVm(sid, vm) => {
                     let Some(d) = self.server(sid).and_then(|s| s.data.as_ref()) else { continue };
-                    let Some(v) = d.vm(&vm) else { continue };
+                    let Some(v) = d.vm_or_template(&vm) else { continue };
+                    let template = d.user_template(&vm).is_some();
                     // where its disks can go: where they are (an instant copy), or other storage for
                     // disks that the server holding them also sees (a full copy)
                     let disks: Vec<&crate::model::VmDisk> = v.disks.iter().filter(|k| k.kind == "Disk").collect();
@@ -4685,11 +4718,11 @@ impl App {
                         .collect();
                     others.sort_by_key(|x| (x.host.is_some(), -(x.size - x.used)));
                     stores.extend(others.iter().map(|x| store(x, false)));
-                    let taken: Vec<String> = d.vms.iter().map(|v| v.name.clone()).collect();
+                    let taken: Vec<String> = if template { &d.user_templates } else { &d.vms }.iter().map(|v| v.name.clone()).collect();
                     let name = unique_name(&format!("{} (copy)", v.name), &taken);
                     // (the copy-vm-thin screenshot: onto thin storage, the NFS share)
                     let store = if self.shot_show == "copy-vm-thin" { stores.iter().position(|s| !s.instant && s.thin).unwrap_or(0) } else { 0 };
-                    self.dialog = Dialog::CopyVm { sid, vm, vm_name: v.name.clone(), name, stores, store, focus: true };
+                    self.dialog = Dialog::CopyVm { sid, vm, vm_name: v.name.clone(), name, stores, store, focus: true, template };
                 }
                 Intent::ExportVm(sid, obj) => self.ask_export(sid, obj),
                 Intent::ExportSnapshots(sid, snaps) => self.ask_export_snapshots(sid, snaps),
@@ -4700,6 +4733,16 @@ impl App {
                 Intent::NewVmFromSnapshot(sid, snap) => {
                     if let Some(d) = self.server(sid).and_then(|s| s.data.as_ref()) {
                         self.dialog = Dialog::NewVm(Box::new(NewVmDialog::new(sid, d, None).with_snapshot(d, &snap)));
+                    }
+                }
+                Intent::InstantVm(sid, tpl) => {
+                    let Some(d) = self.server(sid).and_then(|s| s.data.as_ref()) else { continue };
+                    match NewVmDialog::instant(sid, d, &tpl) {
+                        Ok(spec) => self.create_vm(sid, spec, Arc::new(Trace::default()), ctx),
+                        Err(why) => {
+                            let name = d.user_template(&tpl).map(|t| t.name.clone()).unwrap_or_default();
+                            self.dialog = Dialog::Message { title: "Instant VM".into(), text: format!("A VM can't be made from '{}' as it is.\n\n{}\n\nNew VM from Template… lets you choose its settings.", name, why) };
+                        }
                     }
                 }
                 Intent::NewVmFromTemplate(sid, tpl) => {
@@ -4885,8 +4928,8 @@ impl App {
                     if let Some(p) = pick.get(first) {
                         let date = fmt_date_time(unix_now(), local_offset(unix_now()));
                         let (sid, vm, name, description) = (p.sid, p.vm.clone(), format!("{} template", p.name), format!("From '{}', {}", p.name, date));
-                        let from = format!("'{}' (it stays as it is)", p.name);
-                        self.dialog = Dialog::MakeTemplate { sid, vm: vm.clone(), source: vm, from, name, description, power_cut: false, focus: true, pick };
+                        let from = format!("'{}'", p.name);
+                        self.dialog = Dialog::MakeTemplate { sid, vm: vm.clone(), source: vm, from, name, description, power_cut: false, focus: true, pick, convert: false };
                     } else {
                         self.dialog = Dialog::Message { title: "New Template".into(), text: "There's no VM to make a template from yet.".into() };
                     }
@@ -5714,6 +5757,14 @@ impl App {
                         out.push(Intent::NewVmFromTemplate(sid, t.clone()));
                         ui.close_menu();
                     }
+                    if ui.add_enabled(!busy, egui::Button::new("Instant VM from Template")).on_hover_text(INSTANT_TIP).clicked() {
+                        out.push(Intent::InstantVm(sid, t.clone()));
+                        ui.close_menu();
+                    }
+                    if ui.add_enabled(!busy, egui::Button::new("Copy Template…")).clicked() {
+                        out.push(Intent::CopyVm(sid, t.clone()));
+                        ui.close_menu();
+                    }
                     if ui.add_enabled(!busy, egui::Button::new("Export to a File…")).clicked() {
                         out.push(Intent::ExportVm(sid, t.clone()));
                         ui.close_menu();
@@ -5791,7 +5842,7 @@ impl App {
                         ui.close_menu();
                     }
                     let off = self.vm_of(node).map_or(false, |(s, _, v)| v.power == PowerState::Halted && !s.busy.contains_key(&v.rref));
-                    for (label, intent) in [("Copy VM…", Intent::CopyVm(sid, vm.clone())), ("Make Template…", Intent::MakeTemplate(sid, vm.clone()))] {
+                    for (label, intent) in [("Copy VM…", Intent::CopyVm(sid, vm.clone())), ("Make Template…", Intent::MakeTemplate(sid, vm.clone())), ("Convert to Template…", Intent::ConvertToTemplate(sid, vm.clone()))] {
                         if ui.add_enabled(off && !deleting, egui::Button::new(label)).on_disabled_hover_text(SHUT_DOWN_FIRST).clicked() {
                             out.push(Intent::Select(node.key.clone()));
                             out.push(intent);
@@ -6091,6 +6142,7 @@ impl App {
                     ("move", "Move…", Intent::MoveVm(vsid, vref.clone(), None), move_ok && !deleting, not_now),
                     ("copy", "Copy VM…", Intent::CopyVm(vsid, vref.clone()), off && !deleting, SHUT_DOWN_FIRST),
                     ("template", "Make Template…", Intent::MakeTemplate(vsid, vref.clone()), off && !deleting, SHUT_DOWN_FIRST),
+                    ("template", "Convert to Template…", Intent::ConvertToTemplate(vsid, vref.clone()), off && !deleting, SHUT_DOWN_FIRST),
                     ("download", "Export to a File…", Intent::ExportVm(vsid, vref.clone()), export_ok && !deleting, CANT_EXPORT),
                 ];
                 tools::tool_entries(ui, &pal, rows, out);
@@ -6338,11 +6390,11 @@ impl App {
     /// The VM whose name the header shows, to rename it there: its server, it, and whether it can
     /// be now (not while something's being done to it, or its server isn't there).
     fn renamable(&self, sel: &Node) -> Option<(u32, String, bool)> {
-        if sel.kind != Kind::Vm {
+        if !matches!(sel.kind, Kind::Vm | Kind::Template) {
             return None;
         }
         let s = self.server(sel.sid?)?;
-        let v = s.data.as_ref()?.vm(sel.rref.as_deref()?)?;
+        let v = s.data.as_ref()?.vm_or_template(sel.rref.as_deref()?)?;
         let down = s.data.as_ref()?.host_down_for(v).is_some();
         Some((s.id, v.rref.clone(), !s.busy.contains_key(&v.rref) && !self.vm_saving.contains_key(&v.rref) && !down))
     }
@@ -6396,7 +6448,8 @@ impl App {
             Kind::Sr if self.sr_of(sel).map_or(false, |(_, x)| x.is_iso()) => vec![Tab::General, Tab::IsoFiles, Tab::Logs],
             Kind::Folder if sel.rref.as_deref() == Some("nets") => vec![Tab::Networking],
             Kind::Folder if sel.rref.as_deref() == Some("tpls") => vec![Tab::Templates],
-            Kind::Template => vec![Tab::General, Tab::Logs],
+            // (changed on its Overview, as a VM is; Details: all of it as text)
+            Kind::Template => vec![Tab::Overview, Tab::Logs, Tab::Details],
             Kind::Folder => vec![Tab::Storage],
             _ if !has_data => vec![Tab::General, Tab::Logs],
             Kind::Vm => vec![Tab::Overview, Tab::Performance, Tab::Snapshots, Tab::Console, Tab::Logs, Tab::Details],
@@ -8207,10 +8260,9 @@ impl App {
         }
     }
 
-    /// The Templates folder: the user's templates, each with its system, size and description, and
-    /// New VM and Delete at the row's end; a click on a row opens it.
     /// Templates made from VMs: a pool's (its Templates folder), or every pool's (the toolbar's
-    /// Templates, All servers' tab), each with New VM and Delete; a click opens one.
+    /// Templates, All servers' tab), each with New VM, Copy, Export and Delete at the row's end;
+    /// a click opens one.
     fn templates_tab(&mut self, ui: &mut Ui, sel: &Node, out: &mut Vec<Intent>) {
         let pal = self.pal;
         let all = sel.kind == Kind::Root;
@@ -8257,11 +8309,11 @@ impl App {
                 if wide {
                     r.push(Cell::Text(or(&t.description, "—").into()));
                 }
-                r.push(Cell::Custom(86.0));
+                r.push(Cell::Custom(116.0));
                 r
             })
             .collect();
-        let (mut new_vm, mut delete, mut export) = (None, None, None);
+        let (mut new_vm, mut delete, mut export, mut copy) = (None, None, None, None);
         let opened = self.table_with(ui, "tpls", &headers, &rows, true, &mut |ui, row, _col, r, hot| {
             let (sid, _, t, busy) = &tpls[row];
             if *busy {
@@ -8277,7 +8329,16 @@ impl App {
             if xresp.clicked() {
                 export = Some((*sid, t.rref.clone()));
             }
-            let nb = Rect::from_center_size(pos2(r.max.x - 73.0, r.center().y), vec2(26.0, 26.0));
+            let cb = Rect::from_center_size(pos2(r.max.x - 73.0, r.center().y), vec2(26.0, 26.0));
+            let cresp = ui.interact(cb, ui.id().with(("tcopy", &t.rref)), Sense::click()).on_hover_text("Copy this template…");
+            if cresp.hovered() {
+                p.rect_filled(cb, Rounding::same(5.0), pal.border);
+            }
+            paint_glyph(&p, Rect::from_center_size(cb.center(), vec2(16.0, 16.0)), "copy", if cresp.hovered() { pal.accent } else if hot { pal.ink_soft } else { pal.ink_faint });
+            if cresp.clicked() {
+                copy = Some((*sid, t.rref.clone()));
+            }
+            let nb = Rect::from_center_size(pos2(r.max.x - 103.0, r.center().y), vec2(26.0, 26.0));
             let nresp = ui.interact(nb, ui.id().with(("tnew", &t.rref)), Sense::click()).on_hover_text("Make a VM from this template…");
             if nresp.hovered() {
                 p.rect_filled(nb, Rounding::same(5.0), pal.border);
@@ -8300,6 +8361,8 @@ impl App {
             out.push(Intent::NewVmFromTemplate(sid, t));
         } else if let Some((sid, t)) = export {
             out.push(Intent::ExportVm(sid, t));
+        } else if let Some((sid, t)) = copy {
+            out.push(Intent::CopyVm(sid, t));
         } else if let Some((sid, t)) = delete {
             out.push(Intent::AskDeleteTemplate(sid, t));
         } else if let Some(i) = opened {
@@ -8625,7 +8688,7 @@ impl App {
         let mut delete_snap: Option<(u32, String)> = None;
         let mut delete_snaps: Option<(u32, Vec<String>)> = None;
         // from the template and copy dialogs
-        let mut make_tpl: Option<(u32, String, String, String, String)> = None;
+        let mut make_tpl: Option<(u32, String, String, String, String, bool)> = None;
         let mut copy_to: Option<(u32, String, String, Option<String>)> = None;
         let mut delete_tpl: Option<(u32, String)> = None;
         // something left half made, to delete: server, what, its name
@@ -9182,16 +9245,29 @@ impl App {
                     });
                 });
             }
-            Dialog::MakeTemplate { sid, vm, source, from, name, description, power_cut, focus, pick } => {
+            Dialog::MakeTemplate { sid, vm, source, from, name, description, power_cut, focus, pick, convert } => {
                 dialog_window(ctx, if pick.is_empty() { "Make Template" } else { "New Template" }).show(ctx, |ui| {
                     ui.set_width(460.0);
                     ui.spacing_mut().item_spacing.y = 8.0;
                     // why the VM chosen can't be made a template now, if it can't
                     let mut blocked: Option<(String, String)> = None;
+                    // (from the VM itself, not a snapshot: it can be made the template, as
+                    // XenCenter's Convert to Template does)
+                    let whole = *source == *vm;
+                    *convert &= whole;
                     if pick.is_empty() {
-                        ui.add(egui::Label::new(egui::RichText::new(format!("A template from {}, to make new VMs from. Its disks are copied in an instant on their own storage.", from)).color(pal.ink_soft)).wrap());
+                        let intro = match (*convert, whole) {
+                            (true, _) => format!("{} itself becomes the template, to make new VMs from: nothing is copied, and it's no longer a VM.", from),
+                            (false, true) => format!("A template from {} (it stays as it is), to make new VMs from. Its disks are copied in an instant on their own storage.", from),
+                            (false, false) => format!("A template from {}, to make new VMs from. Its disks are copied in an instant on their own storage.", from),
+                        };
+                        ui.add(egui::Label::new(egui::RichText::new(intro).color(pal.ink_soft)).wrap());
                     } else {
-                        let intro = "A template is a shut-down VM's copy that new VMs are made from; the VM stays as it is. Its disks are copied in an instant on their own storage.";
+                        let intro = if *convert {
+                            "A template is a shut-down VM that new VMs are made from. The VM chosen becomes the template itself: nothing is copied, and it's no longer a VM."
+                        } else {
+                            "A template is a shut-down VM's copy that new VMs are made from; the VM stays as it is. Its disks are copied in an instant on their own storage."
+                        };
                         ui.add(egui::Label::new(egui::RichText::new(intro).color(pal.ink_soft)).wrap());
                         ui.add_space(2.0);
                         ui.horizontal(|ui| {
@@ -9216,7 +9292,7 @@ impl App {
                                     *description = format!("From '{}', {}", new.name, &description[was.len()..]);
                                 }
                                 (*sid, *vm, *source) = (new.sid, new.vm.clone(), new.vm.clone());
-                                *from = format!("'{}' (it stays as it is)", new.name);
+                                *from = format!("'{}'", new.name);
                             }
                         });
                         blocked = pick.iter().find(|p| p.sid == *sid && p.vm == *vm).and_then(|p| p.why.clone());
@@ -9234,6 +9310,16 @@ impl App {
                         field_label(ui, "Description:", LABEL_WIDTH);
                         text_field(ui, &pal, description, ui.available_width(), false);
                     });
+                    if whole {
+                        ui.horizontal(|ui| {
+                            field_label(ui, "From:", LABEL_WIDTH);
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 4.0;
+                                ui.radio_value(convert, false, "A copy of the VM, which stays as it is");
+                                ui.radio_value(convert, true, "Turn the VM itself into the template").on_hover_text("XenCenter's Convert to Template: nothing is copied, so it's done in a moment, and the VM is gone from the list");
+                            });
+                        });
+                    }
                     ui.add_space(2.0);
                     if let Some((title, text)) = &blocked {
                         crate::newvm::alert(ui, &pal, false, title, text, None);
@@ -9251,16 +9337,21 @@ impl App {
                         }
                         let ready = !name.trim().is_empty() && blocked.is_none();
                         if dialog_button(ui, &pal, "template", "Make Template", Look::Primary, ready) || (ready && ui.input(|i| i.key_pressed(Key::Enter))) {
-                            make_tpl = Some((*sid, vm.clone(), source.clone(), name.trim().to_string(), description.trim().to_string()));
+                            make_tpl = Some((*sid, vm.clone(), source.clone(), name.trim().to_string(), description.trim().to_string(), *convert));
                         }
                     });
                 });
             }
-            Dialog::CopyVm { sid, vm, vm_name, name, stores, store, focus } => {
-                dialog_window(ctx, "Copy VM").show(ctx, |ui| {
+            Dialog::CopyVm { sid, vm, vm_name, name, stores, store, focus, template } => {
+                dialog_window(ctx, if *template { "Copy Template" } else { "Copy VM" }).show(ctx, |ui| {
                     ui.set_width(460.0);
                     ui.spacing_mut().item_spacing.y = 8.0;
-                    ui.add(egui::Label::new(egui::RichText::new(format!("A new VM just like '{}', with its own disks; it starts off. New network cards get new addresses.", vm_name)).color(pal.ink_soft)).wrap());
+                    let intro = if *template {
+                        format!("A new template just like '{}', with its own disks, to change without touching this one.", vm_name)
+                    } else {
+                        format!("A new VM just like '{}', with its own disks; it starts off. New network cards get new addresses.", vm_name)
+                    };
+                    ui.add(egui::Label::new(egui::RichText::new(intro).color(pal.ink_soft)).wrap());
                     ui.add_space(2.0);
                     ui.horizontal(|ui| {
                         field_label(ui, "Name:", LABEL_WIDTH);
@@ -10109,9 +10200,9 @@ impl App {
             self.dialog = Dialog::None;
             self.delete_snapshots(sid, snaps, ctx);
         }
-        if let Some((sid, vm, source, name, description)) = make_tpl {
+        if let Some((sid, vm, source, name, description, convert)) = make_tpl {
             self.dialog = Dialog::None;
-            self.make_template(sid, vm, source, name, description, ctx);
+            self.make_template(sid, vm, source, name, description, convert, ctx);
         }
         if let Some((sid, vm, name, sr)) = copy_to {
             self.dialog = Dialog::None;
@@ -10499,7 +10590,18 @@ impl eframe::App for App {
                     let snap = sel.sid.and_then(|sid| self.server(sid)?.data.as_ref()?.vm("vm-web")?.snapshots.iter().find(|x| !x.memory).map(|x| (sid, x.rref.clone())));
                     out.extend(snap.map(|(sid, x)| Intent::NewVmFromSnapshot(sid, x)));
                 }
-                "make-template" => out.extend(sel.sid.map(|sid| Intent::MakeTemplate(sid, "vm-desk".into()))),
+                "make-template" | "make-template-convert" => out.extend(sel.sid.map(|sid| Intent::MakeTemplate(sid, "vm-desk".into()))),
+                "copy-template" => out.extend(sel.sid.map(|sid| Intent::CopyVm(sid, "tpl-web".into()))),
+                // a template's Overview with "To change what's installed in it" open
+                "template-tip" => self.ov = crate::app::overview::OverviewEdit { vm: "tpl-web".into(), tip: true, ..Default::default() },
+                // a real one made in the demo, as its Instant VM button does
+                "instant-vm" => out.extend(sel.sid.map(|sid| Intent::InstantVm(sid, "tpl-web".into()))),
+                "template-converted" => {
+                    // a VM turned into a template in the demo, as Make Template's choice does
+                    if let Some(sid) = sel.sid {
+                        self.make_template(sid, "vm-desk".into(), "vm-desk".into(), "Test Desktop template".into(), "Windows 11, sysprepped".into(), true, ctx);
+                    }
+                }
                 "make-template-snapshot" => {
                     out.push(Intent::Tab(Tab::Snapshots));
                     out.extend(sel.sid.map(|sid| Intent::MakeTemplate(sid, "vm-web-snap-2".into())));
@@ -10588,7 +10690,7 @@ impl eframe::App for App {
                 "template-made" => {
                     // a real one made in the demo, as the dialog's Make Template does
                     if let Some(sid) = sel.sid {
-                        self.make_template(sid, "vm-desk".into(), "vm-desk".into(), "Test Desktop template".into(), "Windows 11, sysprepped".into(), ctx);
+                        self.make_template(sid, "vm-desk".into(), "vm-desk".into(), "Test Desktop template".into(), "Windows 11, sysprepped".into(), false, ctx);
                     }
                 }
                 "snapshot-taken" => {
@@ -10844,7 +10946,14 @@ impl eframe::App for App {
             // the least room they take: all in one Actions menu (a connection's, its one button)
             let least = if self.root_of(&sel).is_some() { actions } else { (ACTIONS_BTN + TOOL_GAP + SEP_W + 8.0).min(actions) };
             // (the Alerts page's Dismiss all: room for it, its icon at least)
-            let page = if sel.kind == Kind::Root && matches!(current, Tab::Alerts | Tab::AllSchedules | Tab::Convert | Tab::Conversions) { SQUARE.x + SEP_W + 12.0 } else { 0.0 };
+            // (a template's five: room for their icons at least)
+            let page = if sel.kind == Kind::Root && matches!(current, Tab::Alerts | Tab::AllSchedules | Tab::Convert | Tab::Conversions) {
+                SQUARE.x + SEP_W + 12.0
+            } else if sel.kind == Kind::Template {
+                5.0 * (SQUARE.x + 4.0) + SEP_W + 12.0
+            } else {
+                0.0
+            };
             let free = self.header_and_tabs(ui, &sel, &shown, current, (actions.max(page), least.max(page)), &mut out);
             if sel.kind == Kind::Root && current == Tab::Alerts {
                 self.alerts_actions(ui, free, &mut out);
@@ -10896,15 +11005,26 @@ impl eframe::App for App {
                 }
                 vsep(&mut child, &pal);
             } else if let Some((s, t)) = self.template_of(&sel) {
-                // a template's: New VM from it, and Delete
-                let (sid, tref, busy) = (s.id, t.rref.clone(), s.busy.contains_key(&t.rref));
+                // a template's: New VM from it (choosing its settings, or at once as it is), a
+                // copy of it, saved to a file, and Delete
+                let (sid, tref, busy) = (s.id, t.rref.clone(), s.busy.contains_key(&t.rref) || self.vm_saving.contains_key(&t.rref));
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(free).layout(egui::Layout::right_to_left(egui::Align::Center)));
                 child.spacing_mut().item_spacing.x = 4.0;
-                let compact = free.width() < flat_button_width(&child, "Delete") + flat_button_width(&child, "New VM") + 16.0 + SEP_W;
+                let labels = ["Delete", "Export", "Copy", "Instant VM", "New VM"];
+                let compact = free.width() < labels.iter().map(|l| flat_button_width(&child, l)).sum::<f32>() + 16.0 + SEP_W;
                 if flat_button(&mut child, "trash", "Delete", Some(pal.red), !busy, compact, &pal).on_hover_text("Delete this template and its disks; VMs made from it aren't touched").clicked() {
                     out.push(Intent::AskDeleteTemplate(sid, tref.clone()));
                 }
-                if flat_button(&mut child, "newvm", "New VM", Some(pal.accent), !busy, compact, &pal).on_hover_text("Make a VM from this template").clicked() {
+                if flat_button(&mut child, "download", "Export", None, !busy, compact, &pal).on_hover_text("Save this template to a file on this computer").clicked() {
+                    out.push(Intent::ExportVm(sid, tref.clone()));
+                }
+                if flat_button(&mut child, "copy", "Copy", None, !busy, compact, &pal).on_hover_text("Make another template just like this one, to change without touching it").clicked() {
+                    out.push(Intent::CopyVm(sid, tref.clone()));
+                }
+                if flat_button(&mut child, "start", "Instant VM", Some(pal.green), !busy, compact, &pal).on_hover_text(INSTANT_TIP).clicked() {
+                    out.push(Intent::InstantVm(sid, tref.clone()));
+                }
+                if flat_button(&mut child, "newvm", "New VM", Some(pal.accent), !busy, compact, &pal).on_hover_text("Make a VM from this template, choosing its settings").clicked() {
                     out.push(Intent::NewVmFromTemplate(sid, tref));
                 }
                 vsep(&mut child, &pal);
@@ -11800,6 +11920,9 @@ fn force_of(op: &str) -> Option<usize> {
 
 /// Why Copy VM and Make Template wait for a VM to be off.
 const SHUT_DOWN_FIRST: &str = "Shut it down first: a copy of a running VM is like one after a power cut";
+
+/// What Instant VM from Template does.
+const INSTANT_TIP: &str = "Make a VM from it as it is (its CPUs, memory, disks and cards) and start it, in one click";
 
 /// Why Export waits: the VM is busy, its server is down, or it's in a state it can't be saved in.
 const CANT_EXPORT: &str = "It can't be exported right now (busy, or its server isn't answering)";

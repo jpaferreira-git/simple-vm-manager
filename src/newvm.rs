@@ -338,6 +338,22 @@ impl NewVmDialog {
         self
     }
 
+    /// XenCenter's Instant VM from Template: a VM made from the user's template `tpl` with what it
+    /// has (its CPUs, memory and network cards, its disks where they are), named after it, and
+    /// started; or why it can't be.
+    pub fn instant(sid: u32, d: &PoolData, tpl: &str) -> Result<NewVm, String> {
+        let dlg = NewVmDialog::new(sid, d, None).with_template(tpl);
+        if !dlg.from_own {
+            return Err("That template isn't there any more.".into());
+        }
+        if let Some(why) = dlg.problems().into_iter().next() {
+            return Err(why);
+        }
+        let mut spec = dlg.try_request()?;
+        spec.start = true;
+        Ok(spec)
+    }
+
     /// From one of a VM's snapshots: its disks as they were then, copied for a VM of its own (a
     /// snapshot is kept as a template is). Its CPUs, memory and cards are the VM's.
     pub fn with_snapshot(mut self, d: &PoolData, snap: &str) -> NewVmDialog {
@@ -2033,6 +2049,17 @@ mod tests {
         (dlg.cpus, dlg.memory) = ("6".into(), "12".into());
         let spec = dlg.request().unwrap();
         assert_eq!((spec.vcpus, spec.memory, spec.disk), (6, 12 * GB, 40 * GB));
+    }
+
+    #[test]
+    fn instant_vm_from_a_template() {
+        let d = DemoConnection::new().fetch(0).unwrap();
+        // what the template has, its disks where they are, named after it, started
+        let spec = NewVmDialog::instant(1, &d, "tpl-win").unwrap();
+        assert!(spec.from_template && spec.keep_nics && spec.start && spec.cloud_init.is_none());
+        assert_eq!((spec.template.as_str(), spec.name.as_str()), ("tpl-win", "Windows Server 2022 base"));
+        assert_eq!((spec.vcpus, spec.memory, spec.copy_to.as_ref()), (4, 8 * GB, None));
+        assert!(NewVmDialog::instant(1, &d, "tpl-gone").is_err());
     }
 
     #[test]

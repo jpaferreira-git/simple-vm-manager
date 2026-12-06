@@ -501,8 +501,12 @@ pub trait Connection: Send + Sync {
     /// its snapshots, named `name`: its disks copied in an instant on their own storage. Its
     /// reference.
     fn make_template(&self, source_ref: &str, name: &str, description: &str) -> Result<String, ApiError>;
-    /// Copies a VM that's off, named `name`: in an instant on its own storage (`sr` None), or in
-    /// full onto `sr`. Its reference.
+    /// Turns a VM that's off into a template itself, named `name` (XenCenter's Convert to
+    /// Template): nothing is copied, and the VM is a VM no more. Taken off its snapshot schedule
+    /// first, if it's on one.
+    fn convert_to_template(&self, vm_ref: &str, name: &str, description: &str) -> Result<(), ApiError>;
+    /// Copies a VM that's off, or one of the user's templates, named `name`: in an instant on its
+    /// own storage (`sr` None), or in full onto `sr`. Its reference (a template's copy is one too).
     fn copy_vm(&self, vm_ref: &str, name: &str, sr: Option<&str>) -> Result<String, ApiError>;
     /// Changes a VM (see `VmChange`): what can be done while it runs is; a disk or card added to a
     /// running VM is plugged in when it can be (else at its next start).
@@ -1038,6 +1042,15 @@ type FakeServer = dyn Fn(&str, &[Value]) -> Result<Value, ApiError> + Send + Syn
 const SILENT_LOOKS: u32 = 2;
 
 impl RealConnection {
+    /// Notes that template `tpl` was made now, which XenServer doesn't keep (a clone has its
+    /// source's install date).
+    fn mark_made_now(&self, tpl: &str) -> Result<(), ApiError> {
+        let t = 60_000;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let _ = self.call("VM.remove_from_other_config", vec![json!(tpl), json!(CREATED_KEY)], t);
+        self.call("VM.add_to_other_config", vec![json!(tpl), json!(CREATED_KEY), json!(now.to_string())], t).map(|_| ())
+    }
+
     /// The address to reach a server over HTTPS (`address`, else the pool's coordinator), and
     /// the session to send along.
     fn http_base(&self, address: Option<&str>) -> (String, String) {
@@ -2308,6 +2321,9 @@ fn list(o: &Value, k: &str) -> Vec<String> {
 /// date of its own for that.
 const CREATED_KEY: &str = "simple_vm_manager_created";
 
+/// The API's "no object" reference.
+const NULL_REF: &str = "OpaqueRef:NULL";
+
 fn vm_details(vm: &mut VmInfo, r: &Value, guest: &Value, metrics: &Value) {
     let null = Value::Null;
     let other = r.get("other_config").unwrap_or(&null);
@@ -3121,17 +3137,31 @@ impl Connection for RealConnection {
                 self.call("VM.set_is_a_template", vec![json!(tpl), json!(true)], t)?;
             }
             self.call("VM.set_name_description", vec![json!(tpl), json!(description)], t)?;
-            // when it was made, which XenServer doesn't keep (a clone has its source's install date)
-            let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-            let _ = self.call("VM.remove_from_other_config", vec![json!(tpl), json!(CREATED_KEY)], t);
-            self.call("VM.add_to_other_config", vec![json!(tpl), json!(CREATED_KEY), json!(now.to_string())], t)?;
-            Ok(())
+            self.mark_made_now(&tpl)
         })();
         if let Err(e) = done {
             let _ = self.delete_vm(&tpl, true);
             return Err(e);
         }
         Ok(tpl)
+    }
+
+    fn convert_to_template(&self, vm: &str, name: &str, description: &str) -> Result<(), ApiError> {
+        let t = 60_000;
+        if self.call("VM.get_power_state", vec![json!(vm)], t)?.as_str() != Some("Halted") {
+            return Err(ApiError { code: "VM_BAD_POWER_STATE".into(), details: vec![vm.into(), "halted".into()] });
+        }
+        // a template isn't snapshotted on a schedule
+        let vmss = self.call("VM.get_snapshot_schedule", vec![json!(vm)], t).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default();
+        if !vmss.is_empty() && vmss != NULL_REF {
+            self.call("VM.set_snapshot_schedule", vec![json!(vm), json!(NULL_REF)], t)?;
+        }
+        self.call("VM.set_name_label", vec![json!(vm), json!(name)], t)?;
+        self.call("VM.set_name_description", vec![json!(vm), json!(description)], t)?;
+        self.call("VM.set_is_a_template", vec![json!(vm), json!(true)], t)?;
+        // (made a template now: the date the Templates page shows)
+        let _ = self.mark_made_now(vm);
+        Ok(())
     }
 
     fn copy_vm(&self, vm: &str, name: &str, sr: Option<&str>) -> Result<String, ApiError> {
@@ -3146,7 +3176,12 @@ impl Connection for RealConnection {
                 self.call("VM.copy", vec![json!(vm), json!(name), json!(sr)], 6 * 3_600_000)?
             }
         };
-        Ok(made.as_str().unwrap_or_default().to_string())
+        let made = made.as_str().unwrap_or_default().to_string();
+        // a template's copy: made now (its source's date came with it)
+        if self.call("VM.get_is_a_template", vec![json!(made)], 30_000).ok().and_then(|v| v.as_bool()).unwrap_or(false) {
+            let _ = self.mark_made_now(&made);
+        }
+        Ok(made)
     }
 
     fn save_schedule(&self, x: &ScheduleInfo) -> Result<String, ApiError> {
@@ -3315,7 +3350,26 @@ impl Connection for RealConnection {
                 }
                 Ok(())
             }
-            VmChange::MoveNic { vif, net } => self.call("VIF.move", vec![json!(vif), json!(net)], long).map(|_| ()),
+            VmChange::MoveNic { vif, net } => match self.call("VIF.move", vec![json!(vif), json!(net)], long) {
+                Ok(_) => Ok(()),
+                Err(e) => {
+                    // a template's card, if the server won't move it: made again on the other
+                    // network, as it was (its device, address and settings)
+                    let r = self.call("VIF.get_record", vec![json!(vif)], t)?;
+                    let owner = s(&r, "VM");
+                    if !self.call("VM.get_is_a_template", vec![json!(owner)], t)?.as_bool().unwrap_or(false) {
+                        return Err(e);
+                    }
+                    let mut card = r.clone();
+                    if let Some(o) = card.as_object_mut() {
+                        o.retain(|k, _| ["device", "VM", "MAC", "MTU", "other_config", "qos_algorithm_type", "qos_algorithm_params", "locking_mode", "ipv4_allowed", "ipv6_allowed"].contains(&k.as_str()));
+                        o.insert("network".into(), json!(net));
+                        o.insert("currently_attached".into(), json!(false));
+                    }
+                    self.call("VIF.destroy", vec![json!(vif)], t)?;
+                    self.call("VIF.create", vec![card], t).map(|_| ())
+                }
+            },
             VmChange::RemoveNic { vif } => {
                 if self.call("VIF.get_currently_attached", vec![json!(vif)], t)?.as_bool().unwrap_or(false) {
                     self.call("VIF.unplug", vec![json!(vif)], long)?;
@@ -6793,7 +6847,8 @@ impl Connection for DemoConnection {
             _ => {}
         }
         let (nets, srs) = (d.networks.clone(), d.srs.clone());
-        let v = d.vms.iter_mut().find(|v| v.rref == vm).ok_or_else(|| ApiError { code: "HANDLE_INVALID".into(), details: vec!["VM".into(), vm.into()] })?;
+        let pool = &mut *d;
+        let v = pool.vms.iter_mut().chain(pool.user_templates.iter_mut()).find(|v| v.rref == vm).ok_or_else(|| ApiError { code: "HANDLE_INVALID".into(), details: vec!["VM".into(), vm.into()] })?;
         let off = v.power == PowerState::Halted;
         let bad = || Err(ApiError { code: "VM_BAD_POWER_STATE".into(), details: vec![] });
         let next = |used: Vec<&str>, skip: &[&str]| (0..16).map(|i| i.to_string()).find(|d| !used.contains(&d.as_str()) && !skip.contains(&d.as_str())).unwrap_or_default();
@@ -7248,16 +7303,42 @@ impl Connection for DemoConnection {
         d.user_templates.push(t);
         Ok(rref)
     }
+    /// Half a second; a VM has to be off.
+    fn convert_to_template(&self, vm: &str, name: &str, description: &str) -> Result<(), ApiError> {
+        said("VM.set_is_a_template", &[json!(vm), json!(true)]);
+        demo_work(500);
+        let mut d = self.data.lock().unwrap();
+        let i = d.vms.iter().position(|v| v.rref == vm).ok_or_else(|| ApiError { code: "HANDLE_INVALID".into(), details: vec!["VM".into(), vm.into()] })?;
+        if d.vms[i].power != PowerState::Halted {
+            return Err(ApiError { code: "VM_BAD_POWER_STATE".into(), details: vec![] });
+        }
+        let mut t = d.vms.remove(i);
+        (t.name, t.description, t.schedule, t.allowed) = (name.to_string(), description.to_string(), None, vec![]);
+        t.created = SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs() as i64);
+        d.user_templates.push(t);
+        for x in d.schedules.iter_mut() {
+            x.vms.retain(|r| r != vm);
+        }
+        recompute(&mut d);
+        Ok(())
+    }
     /// About a second on the same storage, four onto other storage; a VM has to be off.
     fn copy_vm(&self, vm: &str, name: &str, sr: Option<&str>) -> Result<String, ApiError> {
         match sr { Some(sr) => said("VM.copy", &[json!(vm), json!(name), json!(sr)]), None => said("VM.clone", &[json!(vm), json!(name)]) }
         if sr.is_some() {
             // its disks go to the other storage
-            let total = self.data.lock().unwrap().vm(vm).map_or(0, |v| v.disks.iter().filter(|k| k.kind == "Disk").map(|k| k.size).sum());
+            let total = self.data.lock().unwrap().vm_or_template(vm).map_or(0, |v| v.disks.iter().filter(|k| k.kind == "Disk").map(|k| k.size).sum());
             copying(0, total, total);
         }
         demo_work(if sr.is_some() { 4000 } else { 1000 });
         let mut d = self.data.lock().unwrap();
+        // a template's copy is another template
+        if let Some(t) = d.user_template(vm).cloned() {
+            let rref = format!("tpl-copy-{}", d.user_templates.len());
+            let copy = demo_copy(&t, &rref, name, &t.description, sr, &d.srs);
+            d.user_templates.push(copy);
+            return Ok(rref);
+        }
         let from = match d.vm(vm) {
             Some(v) if v.power != PowerState::Halted => return Err(ApiError { code: "VM_BAD_POWER_STATE".into(), details: vec![] }),
             Some(v) => v.clone(),
@@ -7831,6 +7912,31 @@ mod tests {
         // deleted
         c.delete_vm("tpl-win", true).unwrap();
         assert!(c.fetch(0).unwrap().user_template("tpl-win").is_none());
+    }
+
+    #[test]
+    fn templates_changed_copied_and_converted() {
+        let c = DemoConnection::new();
+        // a template changed as a VM is: name, CPUs and memory, a disk grown, a card moved
+        c.edit_vm("tpl-web", &VmChange::Name("Web base".into())).unwrap();
+        c.edit_vm("tpl-web", &VmChange::Resources { vcpus: 4, cores_per_socket: 4, memory: 8 * GB }).unwrap();
+        c.edit_vm("tpl-web", &VmChange::GrowDisk { vdi: "tpl-web-vdi-0".into(), size: 60 * GB }).unwrap();
+        c.edit_vm("tpl-web", &VmChange::MoveNic { vif: "tpl-web-vif-0".into(), net: "net-1".into() }).unwrap();
+        let d = c.fetch(0).unwrap();
+        let t = d.user_template("tpl-web").unwrap();
+        assert_eq!((t.name.as_str(), t.vcpus, t.mem_dyn_max, t.disks[0].size), ("Web base", 4, 8 * GB, 60 * GB));
+        assert_eq!(t.nics[0].network, "Storage network");
+        assert!(d.vm("tpl-web").is_none());
+        // copied: another template, the original as it was
+        let copy = c.copy_vm("tpl-web", "Web base (copy)", None).unwrap();
+        let d = c.fetch(0).unwrap();
+        assert!(d.user_template(&copy).is_some() && d.vm(&copy).is_none() && d.user_template("tpl-web").is_some());
+        // a VM turned into a template itself: off only, and no VM any more
+        assert_eq!(c.convert_to_template("vm-web", "x", "").unwrap_err().code, "VM_BAD_POWER_STATE");
+        c.convert_to_template("vm-desk", "Desktop base", "clean").unwrap();
+        let d = c.fetch(0).unwrap();
+        assert!(d.vm("vm-desk").is_none());
+        assert_eq!(d.user_template("vm-desk").map(|t| (t.name.as_str(), t.description.as_str())), Some(("Desktop base", "clean")));
     }
 
     #[test]
