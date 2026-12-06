@@ -11920,17 +11920,30 @@ fn force_of(op: &str) -> Option<usize> {
 /// Why Copy VM and Make Template wait for a VM to be off.
 const SHUT_DOWN_FIRST: &str = "Shut it down first: a copy of a running VM is like one after a power cut";
 
-/// Run in a VM before it's made a template, so the VMs made from it don't share its identity:
-/// Windows' (sysprep, which shuts it down), Linux's (its machine ID and SSH host keys, then off),
-/// and what a Debian or Ubuntu VM made from it then needs for SSH (new host keys).
-const GENERALIZE_WINDOWS: &str = r"C:\Windows\System32\Sysprep\sysprep.exe /generalize /oobe /shutdown";
-const GENERALIZE_LINUX: &str = "sudo truncate -s 0 /etc/machine-id && sudo rm -f /etc/ssh/ssh_host_* && sudo poweroff";
-const NEW_SSH_KEYS: &str = "sudo ssh-keygen -A && sudo reboot";
+/// The scripts that generalize a VM before it's made a template (generalize/ in the repository,
+/// where people can improve them): Make Template shows the command that downloads and runs the
+/// one for the VM's system. Copies of the app out there use these paths: keep them.
+fn generalize_page() -> String {
+    format!("https://github.com/{}/tree/main/generalize", crate::update::REPO)
+}
+
+/// The command to paste in the VM: Windows' (for a Command Prompt or PowerShell as administrator;
+/// TLS 1.2 named, as older Windows PowerShell doesn't use it by itself) or Linux's (curl, or wget
+/// where there's no curl, as on Debian).
+fn generalize_command(windows: bool) -> String {
+    let raw = format!("https://raw.githubusercontent.com/{}/main/generalize", crate::update::REPO);
+    if windows {
+        format!("powershell -NoProfile -Command \"[Net.ServicePointManager]::SecurityProtocol='Tls12'; irm -UseBasicParsing {}/windows.ps1 | iex\"", raw)
+    } else {
+        format!("u={}/linux.sh; (curl -fsSL $u || wget -qO- $u) | sudo bash", raw)
+    }
+}
 
 /// Make Template's caution: generalize the VM first (one line in the caution colours), then a
-/// bullet for Windows and one for Linux, each command in a box with Copy beside it.
+/// bullet for Windows and one for Linux, each with the command that runs its script in a box with
+/// Copy beside it, and a link to what the scripts do.
 fn generalize_steps(ui: &mut Ui, pal: &Pal) {
-    crate::newvm::alert(ui, pal, false, "Generalize it first, so its copies don't clash.", "Run this in the VM: it shuts down by itself when done.", None);
+    crate::newvm::alert(ui, pal, false, "Generalize it first, so its copies don't clash.", "Paste this in the VM: it runs our generalize script, which shuts the VM down when done.", None);
     ui.add_space(2.0);
     // "•  Windows, in a command prompt…": the system's name in bold
     let bullet = |ui: &mut Ui, os: &str, text: &str| {
@@ -11947,20 +11960,22 @@ fn generalize_steps(ui: &mut Ui, pal: &Pal) {
         });
     };
     ui.spacing_mut().item_spacing.y = 4.0;
-    bullet(ui, "Windows", "in a command prompt as administrator:");
-    indented(ui, GENERALIZE_WINDOWS);
+    bullet(ui, "Windows", "in a Command Prompt or PowerShell as administrator:");
+    indented(ui, &generalize_command(true));
     ui.add_space(2.0);
-    bullet(ui, "Linux", "in a terminal:");
-    indented(ui, GENERALIZE_LINUX);
+    bullet(ui, "Linux", "in a terminal or its console:");
+    indented(ui, &generalize_command(false));
     ui.horizontal(|ui| {
         ui.add_space(12.0);
-        ui.label(egui::RichText::new("Then, on each VM made from it (Debian and Ubuntu), so SSH works:").size(12.0).color(pal.ink_faint));
+        if ui.link(egui::RichText::new("What the scripts do  ›").size(12.0).color(pal.link)).on_hover_text(generalize_page()).clicked() {
+            helper_page::open_url(&generalize_page());
+        }
     });
-    indented(ui, NEW_SSH_KEYS);
     ui.add_space(6.0);
 }
 
-/// A command in a box (all of it, wrapped), with Copy beside it ("Copied" for a moment after).
+/// A command in a box, on one line (cut in the middle when it's longer: all of it on hover), with
+/// Copy beside it ("Copied" for a moment after).
 fn copy_command(ui: &mut Ui, pal: &Pal, command: &str) {
     let id = egui::Id::new(("copied", command));
     let now = ui.input(|i| i.time);
@@ -11980,7 +11995,13 @@ fn copy_command(ui: &mut Ui, pal: &Pal, command: &str) {
             .inner_margin(egui::Margin::symmetric(8.0, 5.0))
             .show(ui, |ui| {
                 ui.set_width(w - 16.0);
-                ui.add(egui::Label::new(egui::RichText::new(command).font(FontId::monospace(12.0)).color(pal.ink)).wrap());
+                let font = FontId::monospace(12.0);
+                let char_w = ui.fonts(|f| f.glyph_width(&font, 'x')).max(1.0);
+                let shown = elide_middle(command, ((w - 16.0) / char_w).floor() as usize);
+                let r = ui.add(egui::Label::new(egui::RichText::new(&shown).font(font).color(pal.ink)).extend());
+                if shown != command {
+                    r.on_hover_text(command);
+                }
             });
         let (glyph, label) = if copied { ("check", "Copied") } else { ("copy", "Copy") };
         ui.allocate_ui_with_layout(vec2(button_w, 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -11990,6 +12011,21 @@ fn copy_command(ui: &mut Ui, pal: &Pal, command: &str) {
             }
         });
     });
+}
+
+/// `text` in at most `max` characters: its start and its end, with "…" in between when it's longer
+/// (a command's end says what it runs, so it keeps more of that).
+fn elide_middle(text: &str, max: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max || max < 8 {
+        return text.to_string();
+    }
+    let tail = (max - 1) * 3 / 5;
+    let head = max - 1 - tail;
+    let mut out: String = chars[..head].iter().collect();
+    out.push('…');
+    out.extend(&chars[chars.len() - tail..]);
+    out
 }
 
 /// What Instant VM from Template does.
@@ -12550,6 +12586,26 @@ fn setup_fonts(ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generalize_commands_run_the_scripts_in_the_repository() {
+        let (win, linux) = (generalize_command(true), generalize_command(false));
+        assert!(win.ends_with("/main/generalize/windows.ps1 | iex\""), "{}", win);
+        assert!(linux.contains("/main/generalize/linux.sh;") && linux.ends_with("| sudo bash"), "{}", linux);
+        // the scripts are there, at those paths (copies of the app out there use them)
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("generalize");
+        assert!(dir.join("windows.ps1").is_file() && dir.join("linux.sh").is_file());
+        // one line each: a console takes them as they are
+        assert!(!win.contains('\n') && !linux.contains('\n'));
+    }
+
+    #[test]
+    fn long_commands_are_cut_in_the_middle() {
+        assert_eq!(elide_middle("short", 20), "short");
+        let cut = elide_middle("powershell -NoProfile -Command irm https://x/generalize/windows.ps1 | iex", 30);
+        assert_eq!(cut.chars().count(), 30);
+        assert!(cut.starts_with("powershell -") && cut.ends_with("windows.ps1 | iex") && cut.contains('…'), "{}", cut);
+    }
 
     #[test]
     fn activities_opens_only_for_what_is_waited_for() {
