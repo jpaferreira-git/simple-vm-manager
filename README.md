@@ -156,8 +156,9 @@ to XenCenter, feature by feature: [Simple VM Manager and XenCenter](docs/xencent
   spreadsheet or a PDF. Pools and servers have Overview, Storage, History and Details, and servers
   Performance too. At the tab row's right end, two buttons: **Console**, and **Actions**, a menu
   of everything it can do, each with its icon (a VM's power actions with their shortcuts, then Take
-  Snapshot, Move, Copy VM, Make Template, Export to a File, and Delete VM in red; a server's
-  Restart, Shut Down and Maintenance Mode, then its tools, or Power On while it's off). What can't
+  Snapshot, Migrate to Server, Move, Copy VM, Make Template, Export to a File, and Delete VM in
+  red; a server's Restart, Shut Down, Maintenance Mode and Migrate VMs, then its tools, or Power
+  On while it's off). What can't
   be done now is greyed out, saying why. In a window too narrow, Console goes into the Actions
   too. A pool's Actions hold Change Root Password, the status report and Disconnect.
 - **Console** — the blue **Console** button by the tabs shows a running VM's screen, to use with
@@ -372,6 +373,15 @@ to XenCenter, feature by feature: [Simple VM Manager and XenCenter](docs/xencent
   its disks copied as it runs when they change storage (also on the same server); off, its disks
   are copied and swapped in, and it starts on that server from then on. Its DVD drive is emptied
   first when its disc's library isn't seen where it goes. Progress in Activities.
+- **Migrate to Server** — while a VM runs, its *Actions* and its right-click menu have *Migrate
+  to Server*, as XenCenter has: its pool's servers, each with its free memory (where it is, or why
+  one can't take it, greyed out). One click moves it there live; when its disks are on storage
+  that server doesn't see (a server's own), *Move…* opens to that server first, its disks to be
+  copied on the way.
+- **Migrate VMs** — *Migrate VMs…* in a server's *Actions*: tick some of the VMs running on it (or
+  all that can go) and the server they go to; a bar shows that server's memory with theirs added.
+  They're moved live one after the other, each its line in Activities (the ones waiting their
+  turn too); disks on the first server's own storage are copied on the way.
 - **Shut down or restart a server** — *Restart…* and *Shut Down…* in a server's *Actions*. Each asks first, saying which VMs move to the pool's other servers and which are
   shut down (their disks on that server's own storage), and warns when it's the pool's coordinator.
   Then it goes the way the pool expects: no new VMs sent to it, those VMs shut down, the rest moved,

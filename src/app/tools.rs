@@ -444,13 +444,30 @@ pub(super) fn action_row(ui: &mut Ui, pal: &Pal, icon: Icon, label: &str, shortc
 pub(super) fn submenu_row(ui: &mut Ui, pal: &Pal, glyph: &str, label: &str, ok: bool, add_contents: impl FnOnce(&mut Ui)) {
     ui.scope(|ui| {
         ui.spacing_mut().interact_size.y = 30.0;
-        ui.add_enabled_ui(ok, |ui| {
-            // the name after room for the glyph, as the other rows have it
-            let mut job = egui::text::LayoutJob::default();
-            let pad = ui.spacing().button_padding.x;
-            job.append(label, 32.0 - pad, egui::TextFormat { font_id: FontId::proportional(13.0), color: Color32::PLACEHOLDER, ..Default::default() });
-            let r = ui.menu_button(job, add_contents).response.rect;
-            paint_glyph(ui.painter(), Rect::from_min_size(pos2(r.min.x + 7.0, r.center().y - 8.0), vec2(16.0, 16.0)), glyph, if ok { pal.accent } else { pal.ink_faint });
+        // the menu's width, plain like the other rows (the hover colour under the mouse, and
+        // while it's open)
+        let v = ui.visuals_mut();
+        for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
+            w.bg_stroke = Stroke::NONE;
+            w.expansion = 0.0;
+            w.rounding = Rounding::same(5.0);
+            w.fg_stroke.color = pal.ink;
+            w.weak_bg_fill = pal.hover;
+        }
+        v.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+        ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
+            ui.add_enabled_ui(ok, |ui| {
+                // the name after room for the glyph, as the other rows have it
+                let mut job = egui::text::LayoutJob::default();
+                let pad = ui.spacing().button_padding.x;
+                job.append(label, 32.0 - pad, egui::TextFormat { font_id: FontId::proportional(13.0), color: Color32::PLACEHOLDER, ..Default::default() });
+                let r = ui.menu_button(job, add_contents).response.rect;
+                paint_glyph(ui.painter(), Rect::from_min_size(pos2(r.min.x + 7.0, r.center().y - 8.0), vec2(16.0, 16.0)), glyph, if ok { pal.accent } else { pal.ink_faint });
+                // an arrow at its end: it opens more
+                let c = pos2(r.max.x - 12.0, r.center().y);
+                let arrow = vec![c + vec2(-2.0, -4.0), c + vec2(2.0, 0.0), c + vec2(-2.0, 4.0)];
+                ui.painter().add(egui::Shape::line(arrow, Stroke::new(1.5_f32, pal.ink_faint)));
+            });
         });
     });
 }
@@ -475,4 +492,53 @@ pub(super) fn red_entry_if(ui: &mut Ui, pal: &Pal, glyph: &str, label: &str, int
         out.push(intent);
         ui.close_menu();
     }
+}
+
+/// Migrate to Server's rows: each server of a running VM's pool, its icon, its name and what's
+/// said beside it (its free memory; where the VM is; why it can't take it), greyed out when the
+/// VM can't go there. What a click asks for: moved there live at once, or the Move dialog to it
+/// when its disks have to be copied on the way (the menu then closes).
+pub(super) fn migrate_rows(ui: &mut Ui, pal: &Pal, sid: u32, vm: &str, targets: &[crate::movevm::MigrateTo]) -> Option<Intent> {
+    use crate::movevm::MigrateGo;
+    ui.set_min_width(300.0);
+    ui.set_max_width(300.0);
+    ui.spacing_mut().item_spacing.y = 1.0;
+    let mut out = None;
+    for t in targets {
+        let ok = t.go.is_some();
+        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), if ok { Sense::click() } else { Sense::hover() });
+        let hovered = ok && resp.hovered();
+        if hovered {
+            ui.painter().rect_filled(r, Rounding::same(5.0), pal.hover);
+        }
+        let kind = if !t.up {
+            IconKind::HostOff
+        } else if !t.enabled {
+            IconKind::HostDisabled
+        } else {
+            IconKind::Host
+        };
+        paint_icon(ui.painter(), Rect::from_min_size(r.min + vec2(7.0, 7.0), vec2(16.0, 16.0)), kind, pal, if hovered { pal.hover } else { ui.visuals().window_fill });
+        let ink = if ok { pal.ink } else { pal.ink_faint };
+        ui.painter().text(pos2(r.min.x + 32.0, r.center().y), Align2::LEFT_CENTER, &t.name, FontId::proportional(13.0), ink);
+        ui.painter().text(pos2(r.max.x - 8.0, r.center().y), Align2::RIGHT_CENTER, &t.aside, FontId::proportional(12.0), pal.ink_faint);
+        let resp = if ok {
+            match t.go {
+                Some(MigrateGo::Ask) => resp.on_hover_text(format!("Its disks are on storage {} doesn't see: they're copied too, as it runs. Opens Move to choose where they go.", t.name)),
+                _ => resp.on_hover_text(format!("Moves it to {} now, live: it keeps running.", t.name)),
+            }
+        } else if t.why.is_empty() {
+            resp
+        } else {
+            resp.on_hover_text(&t.why)
+        };
+        if ok && resp.clicked() {
+            out = match &t.go {
+                Some(MigrateGo::Now(m)) => Some(Intent::MigrateVm(sid, m.clone())),
+                _ => Some(Intent::MoveVm(sid, vm.to_string(), Some(t.host.clone()))),
+            };
+            ui.close_menu();
+        }
+    }
+    out
 }

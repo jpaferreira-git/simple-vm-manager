@@ -246,6 +246,19 @@ impl MoveDialog {
         self.srs.iter().find(|x| x.rref == r)
     }
 
+    /// The room the disks `m` moves take on each storage they go to.
+    fn needs(&self, m: &MoveVm) -> Vec<(String, i64)> {
+        let mut out: Vec<(String, i64)> = vec![];
+        for (vdi, to) in &m.disks {
+            let (Some(k), Some(x)) = (self.disks.iter().find(|k| k.vdi == *vdi), self.sr(to)) else { continue };
+            match out.iter_mut().find(|n| n.0 == *to) {
+                Some(n) => n.1 += k.need(x),
+                None => out.push((to.clone(), k.need(x))),
+            }
+        }
+        out
+    }
+
     /// What moving would do now, or why it can't.
     fn plan(&self) -> Result<MoveVm, String> {
         if let Some(why) = &self.stuck {
@@ -422,6 +435,365 @@ impl MoveDialog {
     }
 }
 
+/// A server in a running VM's Migrate to Server menu: its name, how it is (for its icon), what's
+/// said beside it, and what a click does (none: it can't go there, `why`).
+pub struct MigrateTo {
+    pub host: String,
+    pub name: String,
+    pub up: bool,
+    pub enabled: bool,
+    pub aside: String,
+    pub go: Option<MigrateGo>,
+    pub why: String,
+}
+
+pub enum MigrateGo {
+    /// Moved live at once: its disks are on storage that server sees too.
+    Now(MoveVm),
+    /// The Move dialog, to that server: its disks are copied on the way (or its DVD drive
+    /// emptied), which it shows before anything's done.
+    Ask,
+}
+
+/// The servers of its pool a running VM `v` can be moved to live with one click (Migrate to
+/// Server), by name; where it is, and those that can't take it, greyed out with why.
+pub fn migrate_to(d: &PoolData, v: &VmInfo, busy: bool) -> Vec<MigrateTo> {
+    let mut hosts: Vec<&HostInfo> = d.hosts.iter().collect();
+    hosts.sort_by_key(|h| h.name.to_lowercase());
+    hosts
+        .into_iter()
+        .filter_map(|h| {
+            let m = MoveDialog::new(0, d, v, Some(&h.rref), busy);
+            let me = m.hosts.iter().find(|x| x.rref == h.rref)?;
+            let free = format!("{} free", fmt_bytes(me.free));
+            let (aside, go, why) = if me.now {
+                ("where it is".to_string(), None, format!("'{}' runs there now", v.name))
+            } else if let Some(w) = &me.why_not {
+                (w.clone(), None, format!("{}: {}", h.name, w))
+            } else {
+                match m.plan() {
+                    Ok(p) if p.disks.is_empty() && p.eject.is_none() => (free, Some(MigrateGo::Now(p)), String::new()),
+                    Ok(p) if p.disks.is_empty() => (format!("{}  ·  DVD emptied…", free), Some(MigrateGo::Ask), String::new()),
+                    Ok(_) => (format!("{}  ·  disks too…", free), Some(MigrateGo::Ask), String::new()),
+                    Err(e) => ("can't now".to_string(), None, e),
+                }
+            };
+            Some(MigrateTo { host: h.rref.clone(), name: h.name.clone(), up: h.is_up(), enabled: h.enabled, aside, go, why })
+        })
+        .collect()
+}
+
+/// One of a server's running VMs in Migrate VMs: its name, the memory it takes, why it can't move
+/// now at all (busy), and for each server it could go to, its move there and the room its disks
+/// take on each storage, or why it can't go there.
+struct ManyVm {
+    vm: String,
+    name: String,
+    mem: i64,
+    stuck: Option<String>,
+    to: Vec<(String, Result<(MoveVm, Vec<(String, i64)>), String>)>,
+}
+
+impl ManyVm {
+    fn plan_to(&self, h: &str) -> Option<&Result<(MoveVm, Vec<(String, i64)>), String>> {
+        self.to.iter().find(|t| t.0 == h).map(|t| &t.1)
+    }
+
+    /// Whether it can go to `h` now.
+    fn can(&self, h: &str) -> bool {
+        self.stuck.is_none() && matches!(self.plan_to(h), Some(Ok(_)))
+    }
+}
+
+pub enum MoveManyAction {
+    None,
+    Close,
+    Move(Vec<MoveVm>),
+}
+
+/// Migrate VMs: some of a server's running VMs, ticked, moved live to another server of its pool,
+/// one after the other. Disks on that server's own storage are copied on the way, to storage the
+/// other one sees (as Move picks it: its own, with the most room).
+pub struct MoveManyDialog {
+    pub sid: u32,
+    from_name: String,
+    /// The pool's other servers (why one can't take VMs: off, not taking them).
+    hosts: Vec<MoveHost>,
+    to: String,
+    vms: Vec<ManyVm>,
+    picked: std::collections::HashSet<String>,
+    /// Each storage: its reference, its name, its size and what's on it (for its bar).
+    srs: Vec<(String, String, i64, i64)>,
+    /// Settings of the pool's pointing to storage that's gone (see `MoveDialog`).
+    gone: Vec<String>,
+}
+
+impl MoveManyDialog {
+    /// For the VMs running on server `from` of pool `d`; `busy` says which are busy now.
+    pub fn new(sid: u32, d: &PoolData, from: &str, busy: impl Fn(&str) -> bool) -> MoveManyDialog {
+        let from_name = d.host(from).map_or(String::new(), |h| h.name.clone());
+        let mut hosts: Vec<MoveHost> = d
+            .hosts
+            .iter()
+            .filter(|h| h.rref != from)
+            .map(|h| {
+                let why_not = if !h.is_up() {
+                    Some("off".to_string())
+                } else if !h.enabled {
+                    Some("not taking VMs".to_string())
+                } else {
+                    None
+                };
+                MoveHost { rref: h.rref.clone(), name: h.name.clone(), now: false, free: h.mem_free, why_not, mem_total: h.mem_total, cpus: h.cpu_count }
+            })
+            .collect();
+        hosts.sort_by_key(|h| h.name.to_lowercase());
+        let mut vms: Vec<ManyVm> = d
+            .vms
+            .iter()
+            .filter(|v| v.power == PowerState::Running && v.host.as_deref() == Some(from))
+            .map(|v| {
+                let b = busy(&v.rref);
+                let to = hosts
+                    .iter()
+                    .map(|h| {
+                        let m = MoveDialog::new(sid, d, v, Some(&h.rref), b);
+                        let plan = m.plan().map(|p| {
+                            let needs = m.needs(&p);
+                            (p, needs)
+                        });
+                        (h.rref.clone(), plan)
+                    })
+                    .collect();
+                let mem = if v.mem_actual > 0 { v.mem_actual } else { v.mem_dyn_max };
+                ManyVm { vm: v.rref.clone(), name: v.name.clone(), mem, stuck: b.then(|| "something's under way on it".to_string()), to }
+            })
+            .collect();
+        vms.sort_by_key(|v| v.name.to_lowercase());
+        // to the server taking VMs with the most free memory, to begin with
+        let to = hosts.iter().filter(|h| h.why_not.is_none()).max_by_key(|h| h.free).or(hosts.first()).map_or(String::new(), |h| h.rref.clone());
+        let srs = d
+            .srs
+            .iter()
+            .map(|x| {
+                let name = match x.host.as_deref().and_then(|h| d.host(h)) {
+                    Some(h) => format!("{} ({})", x.name, h.name),
+                    None => x.name.clone(),
+                };
+                (x.rref.clone(), name, x.size, x.used)
+            })
+            .collect();
+        let gone = d.gone_storage().into_iter().map(|g| g.0).collect();
+        MoveManyDialog { sid, from_name, hosts, to, vms, picked: Default::default(), srs, gone }
+    }
+
+    /// With these VMs ticked (a check's screenshot).
+    pub fn ticked(mut self, vms: &[&str]) -> MoveManyDialog {
+        self.picked = vms.iter().map(|v| v.to_string()).collect();
+        self
+    }
+
+    /// The VMs ticked, in the list's order.
+    fn chosen(&self) -> Vec<&ManyVm> {
+        self.vms.iter().filter(|v| self.picked.contains(&v.vm)).collect()
+    }
+
+    /// The memory and the room on each storage the VMs ticked take where they go (those that
+    /// can go there).
+    fn takes(&self) -> (i64, Vec<(String, i64)>) {
+        let mut mem = 0;
+        let mut need: Vec<(String, i64)> = vec![];
+        for v in self.chosen() {
+            let Some(Ok((_, needs))) = v.plan_to(&self.to) else { continue };
+            mem += v.mem;
+            for (sr, n) in needs {
+                match need.iter_mut().find(|x| x.0 == *sr) {
+                    Some(x) => x.1 += n,
+                    None => need.push((sr.clone(), *n)),
+                }
+            }
+        }
+        (mem, need)
+    }
+
+    /// What migrating would do now (each VM's move, in turn), or why it can't.
+    fn plan(&self) -> Result<Vec<MoveVm>, String> {
+        let h = self.hosts.iter().find(|h| h.rref == self.to).ok_or("Choose a server.")?;
+        if let Some(why) = &h.why_not {
+            return Err(format!("{} is {}.", h.name, why));
+        }
+        let chosen = self.chosen();
+        if chosen.is_empty() {
+            return Err("Tick the VMs to migrate.".into());
+        }
+        let mut out = vec![];
+        for v in &chosen {
+            if let Some(why) = &v.stuck {
+                return Err(format!("'{}' can't move now: {}.", v.name, why));
+            }
+            match v.plan_to(&self.to) {
+                Some(Ok((m, _))) => out.push(m.clone()),
+                Some(Err(why)) => return Err(format!("'{}' can't go there: {}", v.name, why)),
+                None => return Err("Choose a server.".into()),
+            }
+        }
+        let (mem, need) = self.takes();
+        if mem > h.free {
+            return Err(format!("{} has {} free, and they need {}: untick some.", h.name, fmt_bytes(h.free), fmt_bytes(mem)));
+        }
+        for (sr, n) in &need {
+            if let Some((_, name, size, used)) = self.srs.iter().find(|x| x.0 == *sr).filter(|x| x.2 - x.3 < *n) {
+                return Err(format!("{} has {} free, and their disks need {} there: untick some.", name, fmt_bytes((size - used).max(0)), fmt_bytes(*n)));
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn ui(&mut self, ctx: &egui::Context, pal: &Pal) -> MoveManyAction {
+        use crate::app::{field_label, tick, LABEL_WIDTH};
+        use crate::newvm::{combo, combo_style};
+        let mut action = MoveManyAction::None;
+        dialog_window(ctx, &format!("Migrate VMs from '{}'", self.from_name)).id(egui::Id::new("move-many-dialog")).show(ctx, |ui| {
+            ui.set_width(540.0);
+            ui.spacing_mut().item_spacing.y = 8.0;
+            if self.vms.is_empty() || self.hosts.is_empty() {
+                let why = if self.hosts.is_empty() { "Its pool has no other server to take them." } else { "No VM runs on it now." };
+                ui.label(egui::RichText::new(why).size(12.5).color(pal.ink_soft));
+            } else {
+                // where to
+                let host_label = |h: &MoveHost| match &h.why_not {
+                    Some(why) => format!("{}  ·  {}", h.name, why),
+                    None => format!("{}  ·  {} free", h.name, fmt_bytes(h.free)),
+                };
+                let mut picked_host = None;
+                ui.horizontal(|ui| {
+                    field_label(ui, "To:", LABEL_WIDTH);
+                    combo_style(ui, pal);
+                    let shown = self.hosts.iter().find(|h| h.rref == self.to).map_or("Choose a server".to_string(), host_label);
+                    combo("many-host", shown, ui.available_width() - 4.0).show_ui(ui, |ui| {
+                        for h in &self.hosts {
+                            let on = h.rref == self.to;
+                            if ui.add_enabled(h.why_not.is_none(), egui::SelectableLabel::new(on, host_label(h))).clicked() && !on {
+                                picked_host = Some(h.rref.clone());
+                            }
+                        }
+                    });
+                });
+                if let Some(h) = picked_host {
+                    self.to = h;
+                }
+                // which: all those that can go there at once, or each
+                let to = self.to.clone();
+                let can: Vec<String> = self.vms.iter().filter(|v| v.can(&to)).map(|v| v.vm.clone()).collect();
+                let mut all = !can.is_empty() && can.iter().all(|v| self.picked.contains(v));
+                let label = format!("All that can go there ({} of {})", can.len(), self.vms.len());
+                if ui.add_enabled_ui(!can.is_empty(), |ui| tick(ui, pal, &mut all, label)).inner.changed() {
+                    self.picked = if all { can.iter().cloned().collect() } else { Default::default() };
+                }
+                egui::Frame::none().stroke(egui::Stroke::new(1.0_f32, pal.border)).rounding(egui::Rounding::same(6.0)).inner_margin(egui::Margin::symmetric(10.0, 4.0)).show(ui, |ui| {
+                    egui::ScrollArea::vertical().id_salt("many-vms").max_height(260.0).auto_shrink([false, true]).show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        for v in &self.vms {
+                            let mut on = self.picked.contains(&v.vm);
+                            let ok = v.can(&to);
+                            // beside it: its memory, and what else goes, or why it can't go
+                            let (note, bad) = match (&v.stuck, v.plan_to(&to)) {
+                                (Some(why), _) => (why.clone(), false),
+                                (None, Some(Ok((m, _)))) if !m.disks.is_empty() => (format!("{}  ·  disks copied too", fmt_bytes(v.mem)), false),
+                                (None, Some(Ok((m, _)))) if m.eject.is_some() => (format!("{}  ·  DVD emptied", fmt_bytes(v.mem)), false),
+                                (None, Some(Ok(_))) => (fmt_bytes(v.mem), false),
+                                (None, Some(Err(why))) => (why.trim_end_matches('.').to_string(), true),
+                                (None, None) => (fmt_bytes(v.mem), false),
+                            };
+                            ui.horizontal(|ui| {
+                                ui.set_min_height(26.0);
+                                let w = ui.available_width();
+                                let note_w = ui.painter().layout_no_wrap(note.clone(), egui::FontId::proportional(12.0), pal.ink).size().x.min(w * 0.6);
+                                ui.allocate_ui(egui::vec2(w - note_w - 12.0, 26.0), |ui| {
+                                    if ui.add_enabled_ui(ok || on, |ui| tick(ui, pal, &mut on, v.name.as_str())).inner.changed() {
+                                        if on {
+                                            self.picked.insert(v.vm.clone());
+                                        } else {
+                                            self.picked.remove(&v.vm);
+                                        }
+                                    }
+                                });
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    let col = if bad && on { pal.red } else { pal.ink_faint };
+                                    ui.add(egui::Label::new(egui::RichText::new(&note).size(12.0).color(col)).truncate());
+                                });
+                            });
+                        }
+                    });
+                });
+                self.bars(ui, pal);
+            }
+            let plan = self.plan();
+            ui.add_space(4.0);
+            match &plan {
+                Ok(list) => {
+                    let h = self.hosts.iter().find(|h| h.rref == self.to).map_or("", |h| h.name.as_str());
+                    let copied: Vec<(&str, usize)> = list.iter().filter(|m| !m.disks.is_empty()).filter_map(|m| self.vms.iter().find(|v| v.vm == m.vm).map(|v| (v.name.as_str(), m.disks.len()))).collect();
+                    let mut text = if list.len() == 1 { format!("It keeps running: moved live to {}.", h) } else { format!("They keep running: moved live to {}, one after the other.", h) };
+                    match copied.as_slice() {
+                        [] => {}
+                        [(name, 1)] => text.push_str(&format!(" '{}' has its disk copied on the way: that can take a while.", name)),
+                        [(name, _)] => text.push_str(&format!(" '{}' has its disks copied on the way: that can take a while.", name)),
+                        more => text.push_str(&format!(" {} of them have their disks copied on the way: that can take a while.", more.len())),
+                    }
+                    ui.label(egui::RichText::new(text).size(12.5).color(pal.ink_soft));
+                    if !copied.is_empty() && !self.gone.is_empty() {
+                        let what = self.gone.join("; ");
+                        alert(ui, pal, false, "Those with disks to copy will fail.", &format!("{}: storage that no longer exists, which XenServer uses when moving a running VM's disks. Make another storage the pool's default first (Make Default, on its page).", what), None);
+                    }
+                }
+                Err(why) if !self.vms.is_empty() && !self.hosts.is_empty() => {
+                    ui.label(egui::RichText::new(why).size(12.5).color(pal.ink_faint));
+                }
+                Err(_) => {}
+            }
+            ui.add_space(4.0);
+            dialog_buttons(ui, |ui| {
+                let n = plan.as_ref().map_or(0, |l| l.len());
+                let label = match n {
+                    0 => "Migrate".to_string(),
+                    1 => "Migrate 1 VM".to_string(),
+                    n => format!("Migrate {} VMs", n),
+                };
+                if dialog_button(ui, pal, "move", &label, Look::Primary, plan.is_ok()) {
+                    if let Ok(list) = plan {
+                        action = MoveManyAction::Move(list);
+                    }
+                }
+                if dialog_button(ui, pal, "close", "Cancel", Look::Plain, true) || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    action = MoveManyAction::Close;
+                }
+            });
+        });
+        action
+    }
+
+    /// What it'd be like on the server they go to: its memory, with theirs added; and each
+    /// storage their disks go to.
+    fn bars(&self, ui: &mut Ui, pal: &Pal) {
+        let Some(h) = self.hosts.iter().find(|h| h.rref == self.to && h.why_not.is_none()) else { return };
+        let (mem, need) = self.takes();
+        ui.add_space(2.0);
+        ui.label(egui::RichText::new("AFTER THE MOVE").size(11.0).color(pal.ink_faint));
+        let w = ui.available_width() - 4.0;
+        if h.mem_total > 0 {
+            let tip = format!("Blue: memory in use on {} now. Yellow: what the VMs ticked move there. Grey: what's left after.", h.name);
+            room_bar(ui, pal, w, "Memory", Some((h.mem_total as f64, (h.mem_total - h.free) as f64, mem as f64)), Measure::Bytes).on_hover_text(tip);
+        }
+        for (sr, n) in &need {
+            let Some((_, name, size, used)) = self.srs.iter().find(|x| x.0 == *sr) else { continue };
+            let what = if need.len() == 1 { "Storage".to_string() } else { name.clone() };
+            let tip = format!("Blue: what's on {} now. Yellow: what their disks take there. Grey: what's left after.", name);
+            room_bar(ui, pal, w, &what, Some((*size as f64, *used as f64, *n as f64)), Measure::Bytes).on_hover_text(tip);
+        }
+    }
+}
+
 /// What a bar measures: bytes (storage, memory), or a share of a server's CPUs in percent.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Measure {
@@ -559,5 +931,66 @@ mod tests {
         assert!(MoveDialog::new(1, &d, vm("vm-web"), None, false).plan().is_err());
         assert!(MoveDialog::new(1, &d, vm("vm-build"), Some("host-a"), false).plan().is_err()); // suspended
         assert!(MoveDialog::new(1, &d, vm("vm-web"), Some("host-b"), true).plan().is_err()); // busy
+    }
+
+    #[test]
+    fn migrate_to_server() {
+        let d = DemoConnection::new().fetch(0).unwrap();
+        let at = |vm: &str, busy: bool| migrate_to(&d, d.vm(vm).unwrap(), busy);
+        // on shared storage: where it is greyed out, the other server moves it live at once
+        let t = at("vm-web", false);
+        assert_eq!(t.iter().map(|x| x.host.as_str()).collect::<Vec<_>>(), vec!["host-a", "host-b"]);
+        assert!(t[0].go.is_none() && t[0].aside == "where it is");
+        match &t[1].go {
+            Some(MigrateGo::Now(m)) => assert_eq!((m.vm.as_str(), m.host.as_str(), m.disks.len(), m.running), ("vm-web", "host-b", 0, true)),
+            _ => panic!("should move at once"),
+        }
+        // on its server's own storage: its disks go too, so Move is opened first
+        let t = at("vm-mail", false);
+        assert!(matches!(t.iter().find(|x| x.host == "host-a").unwrap().go, Some(MigrateGo::Ask)));
+        assert!(t.iter().find(|x| x.host == "host-a").unwrap().aside.contains("disks too"));
+        // too little memory there, or a server that's off: greyed out, saying why
+        let mut d2 = d.clone();
+        d2.hosts.iter_mut().filter(|h| h.rref == "host-b").for_each(|h| h.mem_free = 1 << 20);
+        let t = migrate_to(&d2, d2.vm("vm-web").unwrap(), false);
+        assert!(t[1].go.is_none() && t[1].aside.starts_with("only"));
+        d2.hosts.iter_mut().filter(|h| h.rref == "host-b").for_each(|h| h.live = false);
+        let t = migrate_to(&d2, d2.vm("vm-web").unwrap(), false);
+        assert!(t[1].go.is_none() && t[1].aside == "off");
+        // busy: nowhere
+        assert!(at("vm-web", true).iter().all(|x| x.go.is_none()));
+    }
+
+    #[test]
+    fn migrate_several() {
+        const GB: i64 = 1 << 30;
+        let d = DemoConnection::new().fetch(0).unwrap();
+        // host-a runs Web Server and Database, both on shared storage: to host-b, in the list's order
+        let m = MoveManyDialog::new(1, &d, "host-a", |_| false);
+        assert_eq!(m.to, "host-b");
+        assert_eq!(m.vms.iter().map(|v| v.vm.as_str()).collect::<Vec<_>>(), vec!["vm-db", "vm-web"]);
+        assert_eq!(m.plan().unwrap_err(), "Tick the VMs to migrate.");
+        let m = m.ticked(&["vm-web", "vm-db"]);
+        let list = m.plan().unwrap();
+        assert_eq!(list.iter().map(|x| (x.vm.as_str(), x.host.as_str(), x.disks.len(), x.running)).collect::<Vec<_>>(), vec![("vm-db", "host-b", 0, true), ("vm-web", "host-b", 0, true)]);
+        // each fits, but not both: untick some
+        let mut d2 = d.clone();
+        let need: i64 = d2.vms.iter().filter(|v| v.rref == "vm-web" || v.rref == "vm-db").map(|v| if v.mem_actual > 0 { v.mem_actual } else { v.mem_dyn_max }).sum();
+        d2.hosts.iter_mut().filter(|h| h.rref == "host-b").for_each(|h| h.mem_free = need - GB);
+        let m = MoveManyDialog::new(1, &d2, "host-a", |_| false).ticked(&["vm-web", "vm-db"]);
+        assert!(m.plan().unwrap_err().contains("untick some"));
+        // one busy: it can't be ticked into the move
+        let m = MoveManyDialog::new(1, &d, "host-a", |v| v == "vm-db").ticked(&["vm-web", "vm-db"]);
+        assert!(m.plan().unwrap_err().starts_with("'Database' can't move now"));
+        assert!(!m.vms.iter().find(|v| v.vm == "vm-db").unwrap().can("host-b"));
+        // host-b's Mail Relay is on host-b's own storage: its disk is copied on the way
+        let m = MoveManyDialog::new(1, &d, "host-b", |_| false).ticked(&["vm-mail"]);
+        let list = m.plan().unwrap();
+        assert_eq!((list[0].host.as_str(), list[0].disks.len()), ("host-a", 1));
+        // with the other server off: nowhere to go
+        let mut d3 = d.clone();
+        d3.hosts.iter_mut().filter(|h| h.rref == "host-b").for_each(|h| h.live = false);
+        let m = MoveManyDialog::new(1, &d3, "host-a", |_| false).ticked(&["vm-web"]);
+        assert!(m.plan().unwrap_err().ends_with("is off."));
     }
 }
