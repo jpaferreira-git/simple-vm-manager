@@ -66,9 +66,12 @@ fetch() {
     fi
 }
 
-# Whether this is a VM on XenServer (or Xen)
+# Whether this is a VM on XenServer (or Xen): any of the signs, as a VM's kernel may show only
+# some of them (/proc/xen only once xenfs is loaded, /sys/hypervisor only where it's built in)
 is_xen() {
-    [[ -d /proc/xen || $(cat /sys/hypervisor/type 2>/dev/null) == xen ]]
+    [[ -d /proc/xen || -d /sys/bus/xen/devices || $(cat /sys/hypervisor/type 2>/dev/null) == xen ]] && return 0
+    [[ $(systemd-detect-virt --vm 2>/dev/null) == xen ]] && return 0
+    grep -qsi '^xen' /sys/class/dmi/id/sys_vendor
 }
 
 # The newest Linux agent XenServer's downloads page links to; the known one if it can't be read
