@@ -55,8 +55,9 @@ const WOKE_RETRY_SHORT: Duration = Duration::from_secs(120);
 /// Between two ticks, the wall clock went this much further than the monotonic one (Linux and
 /// macOS don't count sleep in `Instant`)...
 const SLEPT_DRIFT: Duration = Duration::from_secs(5);
-/// ...or this much time passed at all (Windows counts it; the app otherwise ticks every 15 s at most).
-const SLEPT_GAP: Duration = Duration::from_secs(60);
+/// ...or this much time passed at all (Windows counts it; the app otherwise ticks every minute at
+/// most, while its window can't be seen).
+const SLEPT_GAP: Duration = Duration::from_secs(150);
 
 /// Whether the computer slept between two ticks, each on the monotonic and the wall clock.
 /// Mistaking a long pause for sleep only makes the servers be looked at a little earlier.
@@ -65,6 +66,22 @@ fn slept(then: (Instant, SystemTime), now: (Instant, SystemTime)) -> bool {
     let wall = now.1.duration_since(then.1).unwrap_or_default();
     mono >= SLEPT_GAP || wall > mono + SLEPT_DRIFT
 }
+
+/// How long till a pool is read again: REFRESH_MS, or a minute while the window can't be seen
+/// (see shown.rs).
+fn refresh_every() -> Duration {
+    if crate::shown::hidden() {
+        crate::shown::HIDDEN_TICK
+    } else {
+        Duration::from_millis(REFRESH_MS)
+    }
+}
+
+/// With nothing due, the app still looks again this often while its window is seen (what's shown
+/// as "… ago" moves on); while it can't be seen, every `shown::HIDDEN_TICK`.
+const LOOK_EVERY: Duration = Duration::from_millis(REFRESH_MS);
+/// How often a pool's updates are read (see `poll_pool_updates`).
+const POOL_UPDATES_EVERY: Duration = Duration::from_secs(900);
 const RAIL_WIDTH: f32 = 46.0;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -971,6 +988,9 @@ pub struct App {
     last_tick: (Instant, SystemTime),
     /// When the computer last woke up: reconnecting then retries at the short delay.
     woke_at: Option<Instant>,
+    /// The window couldn't be seen at the last frame (see shown.rs): when it shows again, what
+    /// was put off meanwhile is done right away.
+    was_hidden: bool,
     /// Servers going into maintenance mode (true) or coming out of it (false).
     host_maint: HashMap<String, bool>,
     /// Each pool's updates as last read (its /updates), and those being read; those fetching from
@@ -1025,6 +1045,7 @@ impl App {
         let shot = start.shot_path.is_some();
         if !shot {
             crate::single::watch(&cc.egui_ctx, config_dir());
+            crate::shown::watch(&cc.egui_ctx);
         }
         // A check's screenshot doesn't use the person's saved settings: light theme, sidebar open,
         // unless --theme / --sidebar say otherwise.
@@ -1124,6 +1145,7 @@ impl App {
             host_waking: HashMap::new(),
             last_tick: (Instant::now(), SystemTime::now()),
             woke_at: None,
+            was_hidden: false,
             host_maint: HashMap::new(),
             pool_updates: HashMap::new(),
             pool_updates_busy: HashMap::new(),
@@ -1333,7 +1355,7 @@ impl App {
         if self.reconnects.is_empty() {
             return;
         }
-        ctx.request_repaint_after(Duration::from_secs(1)); // (it's noticed without a click)
+        crate::shown::repaint_after(ctx, Duration::from_secs(1)); // (it's noticed without a click)
         // (seen in its dialog: closing that doesn't bring it back for the same server)
         if let Dialog::Reconnect(d) = &self.dialog {
             if let Some(host) = d.live.as_ref().and_then(|l| l.lock().unwrap().stuck().map(|x| x.host.clone())) {
@@ -1828,7 +1850,7 @@ impl App {
             .servers
             .iter()
             .filter(|s| s.data.as_ref().map_or(false, |d| d.update_channel.is_some() && d.last_update_sync.is_some()))
-            .filter(|s| self.pool_updates.get(&s.id).map_or(true, |(t, _)| t.elapsed() >= Duration::from_secs(900)))
+            .filter(|s| self.pool_updates.get(&s.id).map_or(true, |(t, _)| t.elapsed() >= POOL_UPDATES_EVERY))
             .filter(|s| !self.pool_updates_busy.contains_key(&s.id) && !self.pool_syncing.contains(&s.id))
             .map(|s| (s.id, s.conn.clone()))
             .collect();
@@ -3006,7 +3028,7 @@ impl App {
         match activities_wait(ran, failed, dialog) {
             Due::Wait(later) => {
                 if let Some(t) = later {
-                    ctx.request_repaint_after(t);
+                    crate::shown::repaint_after(ctx, t);
                 }
                 None
             }
@@ -3034,10 +3056,47 @@ impl App {
         }
     }
 
+    /// The window can be seen again (see shown.rs): a server last read longer ago than a refresh
+    /// is read now. Charts, thumbnails and the console's picture come by themselves, being due.
+    fn on_shown(&mut self) {
+        let now = Instant::now();
+        for s in self.servers.iter_mut() {
+            if s.state != ConnState::Disconnected && !s.fetching && now.duration_since(s.fetch_started) >= Duration::from_millis(REFRESH_MS) {
+                s.next_refresh = s.next_refresh.min(now);
+            }
+        }
+    }
+
+    /// When the app should look again with nothing else happening: the next pool reading, messages
+    /// reading or updates check due, or `LOOK_EVERY` (a minute while the window can't be seen).
+    /// Everything else wakes it by itself: a reading or job that ends, what's shown asking for its
+    /// next frame (a chart's next reading, a progress), the window shown again, the mouse, a key.
+    fn next_look(&self) -> Duration {
+        let now = Instant::now();
+        let hidden = crate::shown::hidden();
+        let reads = self.servers.iter().filter(|s| !s.fetching && s.state != ConnState::Disconnected).map(|s| s.next_refresh);
+        let updates = self
+            .servers
+            .iter()
+            .filter(|s| s.data.as_ref().map_or(false, |d| d.update_channel.is_some() && d.last_update_sync.is_some()))
+            .filter(|s| !self.pool_updates_busy.contains_key(&s.id) && !self.pool_syncing.contains(&s.id))
+            .filter_map(|s| self.pool_updates.get(&s.id).map(|(t, _)| *t + POOL_UPDATES_EVERY));
+        let due = reads.chain(updates).chain(self.messages_due()).min().map(|t| t.saturating_duration_since(now));
+        let mut wait = if hidden { crate::shown::HIDDEN_TICK } else { LOOK_EVERY };
+        if let Some(d) = due {
+            wait = wait.min(d);
+        }
+        // frames that can't be drawn (the screen off): looked at again once they'd have stopped
+        if let Some(d) = crate::gpu::cant_draw_for() {
+            wait = wait.min(d + Duration::from_millis(100));
+        }
+        wait
+    }
+
     fn tick(&mut self, ctx: &egui::Context) {
         if !self.host_waking.is_empty() {
             self.check_waking();
-            ctx.request_repaint_after(Duration::from_secs(1));
+            crate::shown::repaint_after(ctx, Duration::from_secs(1));
         }
         let now = Instant::now();
         if slept(self.last_tick, (now, SystemTime::now())) {
@@ -4310,7 +4369,7 @@ impl App {
                 // a re-read asked for while this was being read (a snapshot deleted, say) is done
                 // now: this may be from before it
                 let asked = s.next_refresh > s.fetch_started;
-                s.next_refresh = if asked { Instant::now() } else { Instant::now() + Duration::from_millis(REFRESH_MS) };
+                s.next_refresh = if asked { Instant::now() } else { Instant::now() + refresh_every() };
                 let name = s.name();
                 let is_demo = s.conn.is_demo();
                 let (host, user) = (s.conn.hostname(), s.conn.username());
@@ -5687,7 +5746,7 @@ impl App {
             }
             for &i in &running {
                 entry(ui, i, out);
-                ui.ctx().request_repaint_after(Duration::from_millis(500));
+                crate::shown::repaint_after(ui.ctx(), Duration::from_millis(500));
             }
             ui.add_space(4.0);
             ui.separator();
@@ -5755,7 +5814,7 @@ impl App {
                     } else {
                         a.ended = Some(ended);
                         ctx.data_mut(|d| d.insert_temp(auto, a));
-                        ctx.request_repaint_after(AUTO_SHUT - now.duration_since(ended));
+                        crate::shown::repaint_after(&ctx, AUTO_SHUT - now.duration_since(ended));
                     }
                 }
             }
@@ -6642,7 +6701,7 @@ impl App {
                 let pen = Rect::from_center_size(pos2(x + w + 15.0, mid), vec2(22.0, 22.0));
                 if self.vm_saving.contains_key(&vm) {
                     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(pen.shrink(4.0)));
-                    child.add(egui::Spinner::new().size(13.0));
+                    child.add(crate::shown::Spinner::new().size(13.0));
                 } else {
                     let hit = Rect::from_min_max(pos2(x, r.min.y + 6.0), pos2(pen.max.x, r.max.y - 6.0));
                     let resp = ui.interact(hit, ui.id().with("rename"), if free { Sense::click() } else { Sense::hover() });
@@ -8176,7 +8235,7 @@ impl App {
                                 out.push(Intent::RunSchedule(sid, x.rref.clone()));
                             }
                             if removing || running {
-                                ui.add(egui::Spinner::new().size(13.0));
+                                ui.add(crate::shown::Spinner::new().size(13.0));
                             }
                         }
                         None => {
@@ -8214,7 +8273,7 @@ impl App {
         ui.add_space(10.0);
         if let Some(what) = &doing {
             ui.horizontal(|ui| {
-                ui.add(egui::Spinner::new().size(14.0));
+                ui.add(crate::shown::Spinner::new().size(14.0));
                 ui.label(egui::RichText::new(what.as_str()).color(pal.ink_soft));
             });
             ui.add_space(4.0);
@@ -9922,7 +9981,7 @@ impl App {
                         ui.add_space(4.0);
                         let what = if done { "Starting the new version…".to_string() } else { format!("Downloading…  {} of {}", fmt_bytes(sent as i64), fmt_bytes(total as i64)) };
                         ui.label(egui::RichText::new(what).size(12.5).color(pal.ink_soft));
-                        ctx.request_repaint_after(Duration::from_millis(100));
+                        crate::shown::repaint_after(ctx, Duration::from_millis(100));
                     } else if !can {
                         let why = if d.release.download.is_none() {
                             "There's no ready-made copy for this kind of computer: get it from the release page."
@@ -10198,7 +10257,7 @@ impl App {
                             crate::newvm::transcript(ui, &pal, &shown, copied, running, None);
                         }
                         if running {
-                            ui.ctx().request_repaint_after(Duration::from_millis(500));
+                            crate::shown::repaint_after(ui.ctx(), Duration::from_millis(500));
                         }
                         ui.add_space(8.0);
                         dialog_buttons(ui, |ui| {
@@ -10682,6 +10741,13 @@ impl eframe::App for App {
             self.save_settings();
         }
         let pal = self.pal;
+        // the window shows again: what was put off while it couldn't be seen is done now
+        crate::shown::note_frame(ctx);
+        let hidden = crate::shown::hidden();
+        if self.was_hidden && !hidden {
+            self.on_shown();
+        }
+        self.was_hidden = hidden;
         self.tick(ctx);
         self.poll_pool_updates(ctx);
         self.poll_messages(ctx);
@@ -10717,7 +10783,7 @@ impl eframe::App for App {
         }
         self.uploads.retain(|_, u| u.ended.map_or(true, |t| t.elapsed() < DONE_CARD));
         if !self.uploads.is_empty() {
-            ctx.request_repaint_after(Duration::from_millis(250)); // the progress moves, a finished card goes
+            crate::shown::repaint_after(ctx, Duration::from_millis(250)); // the progress moves, a finished card goes
         }
         // closing while a job would be left half done (an upload, a VM being made, a pool's
         // update…): asked first; what's one task on the server goes on by itself, unasked
@@ -11511,8 +11577,14 @@ impl eframe::App for App {
             p.rect_stroke(r.shrink(14.0), Rounding::same(12.0), Stroke::new(2.0_f32, pal.accent));
             p.text(r.center(), Align2::CENTER_CENTER, text, FontId::proportional(18.0), Color32::WHITE);
         }
+        // the console's thread follows its screen closely only while it's shown
+        if let Some(c) = &self.console {
+            c.note_frame(ctx);
+        }
         self.screenshot(ctx);
-        ctx.request_repaint_after(Duration::from_millis(250));
+        // the next look: only when something's due (a check's screenshot counts its frames, so it
+        // keeps the steady four a second)
+        ctx.request_repaint_after(if self.shot_path.is_some() { Duration::from_millis(250) } else { self.next_look() });
     }
 
     /// For --screenshot: no mouse there (one resting where the window opens would leave a row or a
@@ -12351,7 +12423,7 @@ fn copy_command(ui: &mut Ui, pal: &Pal, command: &str) {
     let now = ui.input(|i| i.time);
     let copied = ui.ctx().data(|d| d.get_temp::<f64>(id)).map_or(false, |t| now - t < 2.0);
     if copied {
-        ui.ctx().request_repaint_after(Duration::from_millis(300));
+        crate::shown::repaint_after(ui.ctx(), Duration::from_millis(300));
     }
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
@@ -12399,7 +12471,7 @@ fn copy_link_at(ui: &mut Ui, pal: &Pal, at: Rect, label: &str, command: &str, ti
     let now = ui.input(|i| i.time);
     let copied = ui.ctx().data(|d| d.get_temp::<f64>(id)).map_or(false, |t| now - t < 2.0);
     if copied {
-        ui.ctx().request_repaint_after(Duration::from_millis(300));
+        crate::shown::repaint_after(ui.ctx(), Duration::from_millis(300));
     }
     let (glyph, text, col) = if copied { ("check", "Copied", pal.green) } else { ("copy", label, pal.link) };
     let g = ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(13.5), col);
@@ -13045,6 +13117,7 @@ mod tests {
         let (t0, w0) = (Instant::now(), SystemTime::now());
         let s = Duration::from_secs;
         assert!(!slept((t0, w0), (t0 + s(15), w0 + s(15)))); // a normal tick
+        assert!(!slept((t0, w0), (t0 + s(60), w0 + s(60)))); // a tick while the window can't be seen
         assert!(slept((t0, w0), (t0 + s(1), w0 + s(3600)))); // Linux, macOS: Instant stood still
         assert!(slept((t0, w0), (t0 + s(3600), w0 + s(3600)))); // Windows: both went on
         assert!(!slept((t0, w0), (t0 + s(15), w0))); // the clock was set back

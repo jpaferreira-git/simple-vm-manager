@@ -135,7 +135,7 @@ pub fn schedule_list(ui: &mut Ui, pal: &Pal, pool: &SchedPool, busy: &HashSet<St
                     ui.label(egui::RichText::new("paused").size(12.0).color(pal.orange));
                 }
                 if working || running {
-                    ui.add(egui::Spinner::new().size(13.0));
+                    ui.add(crate::shown::Spinner::new().size(13.0));
                 }
                 if running {
                     ui.label(egui::RichText::new("taking its snapshots…").size(12.0).color(pal.ink_soft));

@@ -576,7 +576,7 @@ impl NewVmDialog {
         let p = ui.painter();
         p.rect(r, Rounding::same(8.0), pal.rail, Stroke::new(1.0_f32, pal.border));
         let (x, right) = (r.min.x + 40.0, r.max.x - 14.0);
-        egui::Spinner::new().size(16.0).color(pal.accent).paint_at(ui, Rect::from_center_size(pos2(r.min.x + 21.0, r.min.y + 21.0), vec2(16.0, 16.0)));
+        crate::shown::Spinner::new().size(16.0).color(pal.accent).paint_at(ui, Rect::from_center_size(pos2(r.min.x + 21.0, r.min.y + 21.0), vec2(16.0, 16.0)));
         let pct = fraction.map(|f| p.text(pos2(right, r.min.y + 21.0), Align2::RIGHT_CENTER, format!("{}%", (f * 100.0).floor()), FontId::new(14.0, FontFamily::Name("bold".into())), pal.ink));
         let room = pct.map_or(right, |g| g.min.x - 12.0) - x;
         let g = p.layout_no_wrap(words, FontId::proportional(14.0), pal.ink);
@@ -1089,11 +1089,11 @@ impl NewVmDialog {
                             if since.elapsed() > Duration::from_millis(600) {
                                 let name = self.sr_place(&sr).0;
                                 ui.horizontal(|ui| {
-                                    ui.add(egui::Spinner::new().size(12.0));
+                                    ui.add(crate::shown::Spinner::new().size(12.0));
                                     ui.label(egui::RichText::new(format!("Checking that {} answers…", name)).size(12.5).color(pal.ink_soft));
                                 });
                             }
-                            ctx.request_repaint_after(Duration::from_millis(200));
+                            crate::shown::repaint_after(ctx, Duration::from_millis(200));
                         }
                         _ => {}
                     }
@@ -1115,7 +1115,7 @@ impl NewVmDialog {
             }
             if self.busy.is_some() {
                 self.progress_part(ui, pal);
-                ctx.request_repaint_after(Duration::from_millis(50));
+                crate::shown::repaint_after(ctx, Duration::from_millis(50));
             }
             if let (Some(e), false) = (&self.error, refused) {
                 ui.add(egui::Label::new(egui::RichText::new(e.as_str()).color(pal.red)).wrap());
@@ -1871,7 +1871,7 @@ pub(crate) fn transcript(ui: &mut Ui, pal: &Pal, tr: &Trace, copied: &mut Option
                 *copied = Some(Instant::now());
             }
             if done {
-                ui.ctx().request_repaint_after(Duration::from_millis(250));
+                crate::shown::repaint_after(ui.ctx(), Duration::from_millis(250));
             }
         });
     });

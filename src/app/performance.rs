@@ -51,7 +51,7 @@ impl App {
         // read while shown, about as often as there's a new point
         if why_not.is_none() {
             let k = (key.clone(), span);
-            let due = self.history.get(&k).map_or(true, |(at, _)| at.elapsed() >= span.every());
+            let due = !crate::shown::hidden() && self.history.get(&k).map_or(true, |(at, _)| at.elapsed() >= span.every());
             if due && self.history_busy.insert(k) {
                 let (tx, ctx, key) = (self.tx.clone(), ui.ctx().clone(), key.clone());
                 std::thread::spawn(move || {
@@ -60,7 +60,7 @@ impl App {
                     ctx.request_repaint();
                 });
             }
-            ui.ctx().request_repaint_after(span.every());
+            crate::shown::repaint_after(ui.ctx(), span.every());
         }
         let mut new_charts = None;
         let shown = match (why_not, self.history.get(&(key.clone(), span))) {

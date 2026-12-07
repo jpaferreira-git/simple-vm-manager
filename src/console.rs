@@ -22,7 +22,7 @@ use crate::scrollback::Scrollback;
 use crate::theme::Pal;
 use eframe::egui::{self, pos2, vec2, Align2, Color32, Event, FontId, Key, Modifiers, Rect, Rounding, Sense, Stroke, Ui};
 use std::io::{ErrorKind, Read, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -213,6 +213,44 @@ impl Typer {
     fn progress(&self) -> Option<(usize, usize)> {
         (self.shown && !self.left.is_empty()).then_some((self.done, self.total))
     }
+
+    fn busy(&self) -> bool {
+        !self.left.is_empty()
+    }
+}
+
+/// How closely the console's thread follows its connection, as the screen is shown (the app says
+/// at each frame: `ConsoleView::note_frame`).
+#[derive(Clone, Copy, PartialEq, Debug)]
+#[repr(u8)]
+enum Pace {
+    /// Shown, and the window has the keyboard: reads wait at most 8 ms, so keys and mouse moves
+    /// go out promptly between pieces of screen.
+    Keys = 0,
+    /// Shown, the keyboard elsewhere: the picture comes, looked for every 50 ms.
+    Shown = 1,
+    /// Not shown (another tab, or the window can't be seen): no picture asked for (the console's
+    /// what's changed waits on the server), a look four times a second for the connection's sake.
+    /// Shown again, the picture is asked for right away. Keys being typed go on at their pace.
+    Away = 2,
+}
+
+impl Pace {
+    fn of(v: u8) -> Pace {
+        match v {
+            1 => Pace::Shown,
+            2 => Pace::Away,
+            _ => Pace::Keys,
+        }
+    }
+
+    fn wait(self) -> Duration {
+        Duration::from_millis(match self {
+            Pace::Keys => 8,
+            Pace::Shown => 50,
+            Pace::Away => 250,
+        })
+    }
 }
 
 // ---------------------------------------------------------------- the worker thread
@@ -222,6 +260,8 @@ struct Remote {
     shared: Arc<Mutex<Shared>>,
     tx: mpsc::Sender<Input>,
     stop: Arc<AtomicBool>,
+    /// See `Pace` (as a number, for the thread).
+    pace: Arc<AtomicU8>,
 }
 
 impl Remote {
@@ -231,17 +271,18 @@ impl Remote {
         sh.history = history.then(Scrollback::default);
         let shared = Arc::new(Mutex::new(sh));
         let stop = Arc::new(AtomicBool::new(false));
+        let pace = Arc::new(AtomicU8::new(Pace::Keys as u8));
         let (tx, rx) = mpsc::channel();
-        let (sh, st) = (shared.clone(), stop.clone());
+        let (sh, st, pc) = (shared.clone(), stop.clone(), pace.clone());
         std::thread::spawn(move || {
-            let r = run(conn.as_ref(), &vm_ref, &sh, &rx, &st, &ctx);
+            let r = run(conn.as_ref(), &vm_ref, &sh, &rx, &st, &pc, &ctx);
             if !st.load(Ordering::Relaxed) {
                 let msg = r.err().unwrap_or_else(|| "The console connection was closed.".into());
                 sh.lock().unwrap().status = Status::Failed(msg);
                 ctx.request_repaint();
             }
         });
-        Remote { shared, tx, stop }
+        Remote { shared, tx, stop, pace }
     }
 
     fn send(&self, i: Input) {
@@ -276,7 +317,7 @@ fn io_err(e: std::io::Error) -> String {
     }
 }
 
-fn run(conn: &dyn Connection, vm_ref: &str, shared: &Mutex<Shared>, rx: &mpsc::Receiver<Input>, stop: &AtomicBool, ctx: &egui::Context) -> Result<(), String> {
+fn run(conn: &dyn Connection, vm_ref: &str, shared: &Mutex<Shared>, rx: &mpsc::Receiver<Input>, stop: &AtomicBool, pace: &AtomicU8, ctx: &egui::Context) -> Result<(), String> {
     let mut s = conn.open_console(vm_ref).map_err(|e| e.message())?;
     if stop.load(Ordering::Relaxed) {
         return Ok(());
@@ -295,8 +336,12 @@ fn run(conn: &dyn Connection, vm_ref: &str, shared: &Mutex<Shared>, rx: &mpsc::R
     s.flush().map_err(io_err)?;
 
     // From here on reads wait at most a few milliseconds, so keys and mouse moves go out promptly
-    // between pieces of screen (the TLS stream can't be read and written from two threads).
-    s.set_read_timeout(Some(Duration::from_millis(8))).map_err(io_err)?;
+    // between pieces of screen (the TLS stream can't be read and written from two threads); longer
+    // while the screen isn't shown or the keyboard is elsewhere (see `Pace`).
+    let mut wait = Pace::Keys.wait();
+    s.set_read_timeout(Some(wait)).map_err(io_err)?;
+    // the next piece of screen not asked for while away (a whole one?, its size)
+    let mut owed: Option<(bool, u16, u16)> = None;
     let mut inb = InBuf::default();
     let mut parser = Parser::new();
     let mut chunk = vec![0u8; 256 * 1024];
@@ -315,9 +360,23 @@ fn run(conn: &dyn Connection, vm_ref: &str, shared: &Mutex<Shared>, rx: &mpsc::R
             }
             Check::Dead => return Err("The console stopped answering.".into()),
         }
+        let p = if typer.busy() { Pace::Keys } else { Pace::of(pace.load(Ordering::Relaxed)) };
+        if p.wait() != wait {
+            wait = p.wait();
+            s.set_read_timeout(Some(wait)).map_err(io_err)?;
+        }
+        let away = p == Pace::Away;
+        if !away {
+            if let Some((full, w, h)) = owed.take() {
+                s.write_all(&update_request(!full, w, h)).map_err(io_err)?;
+                s.flush().map_err(io_err)?;
+            }
+        }
         if shower.due(Instant::now()) {
             show(&mut shared.lock().unwrap());
-            ctx.request_repaint();
+            if !away {
+                ctx.request_repaint();
+            }
         }
         let mut wrote = false;
         let scancodes = shared.lock().unwrap().scancodes;
@@ -378,9 +437,14 @@ fn run(conn: &dyn Connection, vm_ref: &str, shared: &Mutex<Shared>, rx: &mpsc::R
                         sh.screen.as_ref().map(|sc| (sc.width as u16, sc.height as u16)).unwrap_or((w, h))
                     };
                     let full = std::mem::take(&mut parser.resized);
-                    s.write_all(&update_request(!full, w, h)).map_err(io_err)?;
-                    s.flush().map_err(io_err)?;
-                    ctx.request_repaint();
+                    if away {
+                        // (asked for once it's shown again; a whole one if one was owed)
+                        owed = Some((full || owed.map_or(false, |o| o.0), w, h));
+                    } else {
+                        s.write_all(&update_request(!full, w, h)).map_err(io_err)?;
+                        s.flush().map_err(io_err)?;
+                        ctx.request_repaint();
+                    }
                 }
             }
         }
@@ -1752,7 +1816,7 @@ impl ConsoleView {
                     self.retries += 1;
                     self.connect();
                 } else {
-                    ui.ctx().request_repaint_after(at - Instant::now());
+                    crate::shown::repaint_after(ui.ctx(), at - Instant::now());
                 }
             }
         }
@@ -1835,7 +1899,7 @@ impl ConsoleView {
         } else if let Some((text, until)) = &self.note {
             if Instant::now() < *until {
                 pill(ui, text, area.min.y + 30.0);
-                ui.ctx().request_repaint_after(*until - Instant::now());
+                crate::shown::repaint_after(ui.ctx(), *until - Instant::now());
             } else {
                 self.note = None;
             }
@@ -1952,6 +2016,21 @@ impl ConsoleView {
         ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(grab_mode()));
         ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(false));
         self.show_note("Ctrl+Alt lets go of the mouse");
+    }
+
+    /// After each frame of the app: whether the screen was shown in it, and with the keyboard, for
+    /// its thread's pace (see `Pace`).
+    pub fn note_frame(&self, ctx: &egui::Context) {
+        let Some(r) = &self.remote else { return };
+        let drawn = self.last_pass == ctx.cumulative_pass_nr();
+        let pace = if !drawn || crate::shown::hidden() {
+            Pace::Away
+        } else if ctx.input(|i| i.viewport().focused == Some(false)) {
+            Pace::Shown
+        } else {
+            Pace::Keys
+        };
+        r.pace.store(pace as u8, Ordering::Relaxed);
     }
 
     /// Gives the mouse back to the window, its buttons let go in the VM.
@@ -2407,7 +2486,7 @@ impl ConsoleView {
             p.text(pos2(img.min.x + 8.0 * s, img.min.y + 4.0 * s + i as f32 * line_h), Align2::LEFT_TOP, l, font.clone(), Color32::from_gray(200));
         }
         if focused {
-            ui.ctx().request_repaint_after(Duration::from_millis(500)); // the blinking cursor
+            crate::shown::repaint_after(ui.ctx(), Duration::from_millis(500)); // the blinking cursor
         }
     }
 }

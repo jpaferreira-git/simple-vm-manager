@@ -151,10 +151,12 @@ impl App {
         if self.ov.vm != v.rref {
             self.ov = OverviewEdit { vm: v.rref.clone(), ..Default::default() };
         }
-        // its load, read every five seconds while it runs and is shown
+        // its load, read every five seconds while it runs and is shown (not while the window
+        // can't be seen: read again once it can)
         let running = !template && v.power == PowerState::Running && at.down.is_none();
+        let seen = !crate::shown::hidden();
         if running {
-            let due = self.perf.get(&v.rref).map_or(true, |(t, _)| t.elapsed() >= Duration::from_secs(5));
+            let due = seen && self.perf.get(&v.rref).map_or(true, |(t, _)| t.elapsed() >= Duration::from_secs(5));
             if due && self.perf_busy.insert(v.rref.clone()) {
                 let (tx, ctx, vm, uuid) = (self.tx.clone(), ui.ctx().clone(), v.rref.clone(), v.uuid.clone());
                 std::thread::spawn(move || {
@@ -163,7 +165,7 @@ impl App {
                     ctx.request_repaint();
                 });
             }
-            ui.ctx().request_repaint_after(Duration::from_secs(5));
+            crate::shown::repaint_after(ui.ctx(), Duration::from_secs(5));
         }
         let perf = self.perf.get(&v.rref).map(|p| p.1.clone());
         // and a look at its screen every few seconds (none on the demo server: its pretend one)
@@ -176,7 +178,7 @@ impl App {
             t.seen = pass;
             // a dark screen is woken right away, once per visit
             let wake = t.dark && !t.woken;
-            let due = wake || t.at.map_or(true, |at| at.elapsed() >= THUMB_EVERY);
+            let due = seen && (wake || t.at.map_or(true, |at| at.elapsed() >= THUMB_EVERY));
             if due && self.thumb_busy.insert(v.rref.clone()) {
                 t.woken |= wake;
                 let (tx, ctx, vm) = (self.tx.clone(), ui.ctx().clone(), v.rref.clone());
@@ -754,7 +756,7 @@ fn header(ui: &mut Ui, pal: &Pal, w: f32, v: &VmInfo, at: &Around, shot: &Shot, 
             if let Some(what) = &at.saving {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    ui.add(egui::Spinner::new().size(13.0));
+                    ui.add(crate::shown::Spinner::new().size(13.0));
                     ui.label(egui::RichText::new(format!("{}…", what)).size(12.5).color(pal.ink_soft));
                 });
             }
@@ -809,7 +811,7 @@ fn screen(ui: &mut Ui, pal: &Pal, size: egui::Vec2, v: &VmInfo, shot: &Shot, out
         }
         Shot::Loading => {
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_center_size(r.center(), vec2(18.0, 18.0))));
-            child.add(egui::Spinner::new().size(16.0).color(soft));
+            child.add(crate::shown::Spinner::new().size(16.0).color(soft));
         }
         Shot::Failed(_) if !hot => {
             p.text(r.center(), Align2::CENTER_CENTER, "No picture of its screen", FontId::proportional(12.0), soft);
@@ -1028,7 +1030,7 @@ pub(super) fn say(ui: &mut Ui, pal: &Pal, text: &str, spin: bool) {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
             if spin {
-                ui.add(egui::Spinner::new().size(13.0));
+                ui.add(crate::shown::Spinner::new().size(13.0));
             }
             ui.add(egui::Label::new(egui::RichText::new(text).color(pal.ink_soft)).wrap());
         });

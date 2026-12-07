@@ -624,7 +624,7 @@ impl PoolUpdateDialog {
 
     pub fn ui(&mut self, ctx: &egui::Context, pal: &Pal, v: &PoolView) -> PoolUpdateAction {
         if v.reading.is_some() {
-            ctx.request_repaint_after(Duration::from_secs(1));
+            crate::shown::repaint_after(ctx, Duration::from_secs(1));
         }
         let mut action = PoolUpdateAction::None;
         let running = v.run.as_ref().map_or(false, |r| r.ended().is_none());
@@ -662,7 +662,7 @@ impl PoolUpdateDialog {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if v.checking {
                             ui.label(egui::RichText::new("Fetching the latest updates…").size(12.5).color(pal.ink_soft));
-                            ui.add(egui::Spinner::new().size(13.0));
+                            ui.add(crate::shown::Spinner::new().size(13.0));
                         } else if !v.bundle && dialog_button(ui, pal, "rescan", "Check now", Look::Plain, !running) {
                             action = PoolUpdateAction::Check;
                         }
@@ -732,7 +732,7 @@ impl PoolUpdateDialog {
             None => {
                 let secs = v.reading.map_or(0, |t| t.as_secs());
                 ui.horizontal(|ui| {
-                    ui.add(egui::Spinner::new().size(13.0));
+                    ui.add(crate::shown::Spinner::new().size(13.0));
                     let how_long = if secs >= 5 { format!("  ({}:{:02})", secs / 60, secs % 60) } else { String::new() };
                     ui.label(egui::RichText::new(format!("Reading its updates…{}", how_long)).color(pal.ink_soft));
                 });
@@ -907,7 +907,7 @@ pub(crate) fn steps(ui: &mut Ui, pal: &Pal, run: &UpdateRun, copied: &mut Option
                     let (r, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
                     match state {
                         StepState::Doing => {
-                            ui.put(r, egui::Spinner::new().size(13.0));
+                            ui.put(r, crate::shown::Spinner::new().size(13.0));
                         }
                         StepState::Done => paint_glyph(ui.painter(), r, "check", pal.green),
                         StepState::Failed => paint_glyph(ui.painter(), r, "error", pal.red),
@@ -930,7 +930,7 @@ pub(crate) fn steps(ui: &mut Ui, pal: &Pal, run: &UpdateRun, copied: &mut Option
     match ended {
         None => {
             ui.label(egui::RichText::new("This goes on if the dialog is closed; Activities shows how it's going.").size(12.0).color(pal.ink_faint));
-            ui.ctx().request_repaint_after(Duration::from_millis(500));
+            crate::shown::repaint_after(ui.ctx(), Duration::from_millis(500));
         }
         Some(Ok(said)) => {
             let left = run.left();

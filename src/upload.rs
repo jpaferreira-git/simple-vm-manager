@@ -127,7 +127,7 @@ impl UploadDialog {
                 self.info = None;
                 *action = UploadAction::Check(url.clone());
             } else {
-                ui.ctx().request_repaint_after(PAUSE);
+                crate::shown::repaint_after(ui.ctx(), PAUSE);
             }
         }
 
@@ -151,10 +151,10 @@ impl UploadDialog {
             match &self.info {
                 None => {
                     status(ui, &|ui| {
-                        ui.add(egui::Spinner::new().size(12.0));
+                        ui.add(crate::shown::Spinner::new().size(12.0));
                         ui.label(soft("Checking the link…"));
                     });
-                    ui.ctx().request_repaint_after(Duration::from_millis(100));
+                    crate::shown::repaint_after(ui.ctx(), Duration::from_millis(100));
                 }
                 Some(Ok(f)) => {
                     let text = format!("{}  ·  {}", f.name, fmt_bytes(f.size as i64));

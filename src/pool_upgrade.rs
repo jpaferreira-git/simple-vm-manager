@@ -697,7 +697,7 @@ impl UpgradeDialog {
         let came = self.checking.as_ref().map(|(_, slot)| slot.lock().unwrap().take());
         match came {
             Some(Some(c)) => (self.checked, self.checking, self.accept) = (Some(c), None, false),
-            Some(None) => ctx.request_repaint_after(Duration::from_millis(250)),
+            Some(None) => crate::shown::repaint_after(ctx, Duration::from_millis(250)),
             None => {}
         }
         let now = self.ask(v);
@@ -856,7 +856,7 @@ impl UpgradeDialog {
         if let Some((since, _)) = &self.checking {
             ui.add_space(2.0);
             ui.horizontal(|ui| {
-                ui.add(egui::Spinner::new().size(13.0));
+                ui.add(crate::shown::Spinner::new().size(13.0));
                 let secs = since.elapsed().as_secs();
                 let how_long = if secs >= 5 { format!("  ({}:{:02})", secs / 60, secs % 60) } else { String::new() };
                 ui.label(egui::RichText::new(format!("Checking the pool and the installation files…{}", how_long)).color(pal.ink_soft));
@@ -940,7 +940,7 @@ fn prompt(ui: &mut Ui, pal: &Pal, p: &Prompt, run: &UpgradeRun) {
             run.answer(false);
         }
     });
-    ui.ctx().request_repaint_after(Duration::from_millis(300));
+    crate::shown::repaint_after(ui.ctx(), Duration::from_millis(300));
 }
 
 #[cfg(test)]

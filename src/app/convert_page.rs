@@ -1638,7 +1638,7 @@ impl App {
             self.retry_job(id, &ctx);
         }
         if going > 0 {
-            ctx.request_repaint_after(Duration::from_millis(500));
+            crate::shown::repaint_after(&ctx, Duration::from_millis(500));
         }
     }
 }

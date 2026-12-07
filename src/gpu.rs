@@ -32,9 +32,15 @@ static CTX: OnceLock<egui::Context> = OnceLock::new();
 static QUEUE: OnceLock<Arc<wgpu::Queue>> = OnceLock::new();
 /// The GPU device was lost: the app should start again.
 static DEVICE_LOST: AtomicBool = AtomicBool::new(false);
-/// Surface errors in a row (none for two seconds ends a row), to quiet the warnings and slow down
-/// the retries while they go on (a minimized window on Windows keeps saying Outdated).
+/// Surface errors in a row (none for `ROW_ENDS` ends a row), to quiet the warnings and slow down
+/// the retries while they go on (a minimized window on Windows keeps saying Outdated; with the
+/// screen off or locked, every frame times out).
 static ERRORS: AtomicU32 = AtomicU32::new(0);
+/// How long without an error ends a row (longer than the slow retries, and the wait for a frame
+/// that times out, put together).
+const ROW_ENDS_MS: u64 = 5_000;
+/// Errors in a row from which the window is taken as not seen (see shown.rs).
+const UNSEEN_AFTER: u32 = 3;
 /// When the last one came, in milliseconds since `START`.
 static LAST_ERROR_MS: AtomicU64 = AtomicU64::new(0);
 static START: OnceLock<Instant> = OnceLock::new();
@@ -49,7 +55,7 @@ pub fn wgpu_options() -> WgpuConfiguration {
 
 fn on_surface_error(err: wgpu::SurfaceError) -> SurfaceErrorAction {
     let now = START.get_or_init(Instant::now).elapsed().as_millis() as u64;
-    if now.saturating_sub(LAST_ERROR_MS.swap(now, Ordering::Relaxed)) > 2_000 {
+    if now.saturating_sub(LAST_ERROR_MS.swap(now, Ordering::Relaxed)) > ROW_ENDS_MS {
         ERRORS.store(0, Ordering::Relaxed);
     }
     let n = ERRORS.fetch_add(1, Ordering::Relaxed);
@@ -58,14 +64,30 @@ fn on_surface_error(err: wgpu::SurfaceError) -> SurfaceErrorAction {
     }
     flush();
     if let Some(ctx) = CTX.get() {
-        // the first retries right away; a window that keeps failing (minimized) a few times a second
-        let wait = if n < 10 { 16 } else { 500 };
+        // the first retries right away; a window that keeps failing (minimized, the screen off)
+        // every two seconds
+        let wait = if n < 10 { 16 } else { 2_000 };
         ctx.request_repaint_after(Duration::from_millis(wait));
     }
     match err {
         wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated | wgpu::SurfaceError::OutOfMemory => SurfaceErrorAction::RecreateSurface,
         wgpu::SurfaceError::Timeout => SurfaceErrorAction::SkipFrame,
     }
+}
+
+/// Whether frames have kept failing to be drawn (the screen off or locked, a minimized window):
+/// the window can't be seen. And how long till that's no longer so, if no other fails.
+pub fn cant_draw() -> bool {
+    cant_draw_for().is_some()
+}
+
+pub fn cant_draw_for() -> Option<Duration> {
+    if ERRORS.load(Ordering::Relaxed) < UNSEEN_AFTER {
+        return None;
+    }
+    let now = START.get_or_init(Instant::now).elapsed().as_millis() as u64;
+    let left = (LAST_ERROR_MS.load(Ordering::Relaxed) + ROW_ENDS_MS).checked_sub(now)?;
+    Some(Duration::from_millis(left))
 }
 
 /// Hands the GPU what this frame copied to it, with nothing to draw: wgpu frees it once done.

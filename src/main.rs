@@ -27,6 +27,7 @@ mod pool_update;
 mod pool_upgrade;
 mod scrollback;
 mod secrets;
+mod shown;
 mod single;
 mod theme;
 mod update;

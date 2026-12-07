@@ -123,8 +123,9 @@ impl App {
     /// Reads the load of the servers `hosts` (reference, uuid, address) every five seconds while
     /// they're shown (on their Overview, or for the Move dialog's CPU bar).
     pub(super) fn poll_hosts(&mut self, ctx: &egui::Context, conn: &Arc<dyn Connection>, hosts: Vec<(String, String, String)>) {
+        let seen = !crate::shown::hidden(); // (read again once the window can be seen)
         for (host, uuid, address) in hosts {
-            let due = self.host_perf.get(&host).map_or(true, |(t, _)| t.elapsed() >= Duration::from_secs(5));
+            let due = seen && self.host_perf.get(&host).map_or(true, |(t, _)| t.elapsed() >= Duration::from_secs(5));
             if due && self.host_perf_busy.insert(host.clone()) {
                 let (tx, ctx, conn) = (self.tx.clone(), ctx.clone(), conn.clone());
                 std::thread::spawn(move || {
@@ -134,7 +135,7 @@ impl App {
                 });
             }
         }
-        ctx.request_repaint_after(Duration::from_secs(5));
+        crate::shown::repaint_after(ctx, Duration::from_secs(5));
     }
 
     /// How a server is doing: its dot's colour, and in words.
@@ -1193,7 +1194,7 @@ fn nic_row(ui: &mut Ui, pal: &Pal, n: &HostNic, traffic: Option<&(String, Vec<f6
         row_resp.on_hover_text(more.join("\n"));
     }
     if busy {
-        ui.put(pen.shrink(7.0), egui::Spinner::new());
+        ui.put(pen.shrink(7.0), crate::shown::Spinner::new());
         return false;
     }
     let resp = ui.interact(pen, ui.id().with(("ip", &n.pif)), if up { Sense::click() } else { Sense::hover() });

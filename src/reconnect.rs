@@ -227,7 +227,7 @@ impl ReconnectDialog {
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(title).size(15.0).strong());
             if !over {
-                ui.add(egui::Spinner::new().size(15.0).color(pal.ink_soft));
+                ui.add(crate::shown::Spinner::new().size(15.0).color(pal.ink_soft));
             }
         });
         if !text.is_empty() {
@@ -242,7 +242,7 @@ impl ReconnectDialog {
             self.free_ui(ui, pal, v, x);
         }
         if !over {
-            ui.ctx().request_repaint_after(Duration::from_millis(250)); // the times, and the next step
+            crate::shown::repaint_after(ui.ctx(), Duration::from_millis(250)); // the times, and the next step
         }
         ui.add_space(10.0);
         // (keys typed on the console aren't the dialog's)
@@ -384,7 +384,7 @@ fn server_row(ui: &mut Ui, pal: &Pal, x: &LiveServer, freeing: bool, over: bool,
         let at = Rect::from_center_size(r.center(), vec2(14.0, 14.0));
         match sign {
             "spin" => {
-                ui.put(at, egui::Spinner::new().size(13.0).color(pal.ink_soft));
+                ui.put(at, crate::shown::Spinner::new().size(13.0).color(pal.ink_soft));
             }
             "dot" => {
                 ui.painter().circle_stroke(r.center(), 4.0, Stroke::new(1.2_f32, pal.ink_faint));

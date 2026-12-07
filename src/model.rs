@@ -289,9 +289,15 @@ pub fn rrd_end(text: &str) -> Option<i64> {
 /// A server's rrd_updates answer read for VM `uuid` (XML, or JSON from newer servers): its CPUs
 /// averaged, its memory, its disks' and network cards' traffic added up. Gaps (NaN) count as
 /// nothing.
+#[cfg(test)] // (the app reads a kept table: `perf_of`, `host_perf_of`)
 pub fn parse_rrd_updates(text: &str, uuid: &str) -> Perf {
     let (legend, rows) = rrd_table(text);
     perf_from(&legend, rows, uuid)
+}
+
+/// The same from a table already read (`rrd_table_raw`'s, gaps kept).
+pub fn perf_of(legend: &[String], rows: &[(i64, Vec<f64>)], uuid: &str) -> Perf {
+    perf_from(legend, no_gaps(rows), uuid)
 }
 
 /// A server's recent load and its VMs', from one rrd_updates answer (asked with host=true).
@@ -302,7 +308,7 @@ pub struct HostPerf {
     pub host: Perf,
     /// Each network card's (its device, like "eth0"): in and out, bytes per second.
     pub nics: Vec<(String, Vec<f64>, Vec<f64>)>,
-    /// Each VM running there (its uuid), as `parse_rrd_updates` reads it.
+    /// Each VM running there (its uuid), as `perf_of` reads it.
     pub vms: Vec<(String, Perf)>,
 }
 
@@ -313,7 +319,18 @@ impl HostPerf {
 }
 
 /// A server's rrd_updates answer read for the server `uuid` and the VMs in it.
+#[cfg(test)] // (the app reads a kept table: `perf_of`, `host_perf_of`)
 pub fn parse_host_rrd(text: &str, uuid: &str) -> HostPerf {
+    let (legend, rows) = rrd_table(text);
+    host_perf_from(&legend, rows, uuid)
+}
+
+/// The same from a table already read (`rrd_table_raw`'s, gaps kept).
+pub fn host_perf_of(legend: &[String], rows: &[(i64, Vec<f64>)], uuid: &str) -> HostPerf {
+    host_perf_from(legend, no_gaps(rows), uuid)
+}
+
+fn host_perf_from(legend: &[String], mut rows: Vec<(i64, Vec<f64>)>, uuid: &str) -> HostPerf {
     #[derive(Clone, Copy, PartialEq)]
     enum C {
         Cpu,
@@ -327,12 +344,11 @@ pub fn parse_host_rrd(text: &str, uuid: &str) -> HostPerf {
         AllTx,
         Other,
     }
-    let (legend, mut rows) = rrd_table(text);
     rows.sort_by_key(|r| r.0);
     let mut uuids: Vec<&str> = legend.iter().filter_map(|e| e.split(":vm:").nth(1)?.split(':').next()).collect();
     uuids.sort();
     uuids.dedup();
-    let vms: Vec<(String, Perf)> = uuids.iter().map(|u| (u.to_string(), perf_from(&legend, rows.clone(), u))).collect();
+    let vms: Vec<(String, Perf)> = uuids.iter().map(|u| (u.to_string(), perf_from(legend, rows.clone(), u))).collect();
     let prefix = format!(":host:{}:", uuid);
     let mut devices: Vec<String> = vec![];
     let cols: Vec<C> = legend
@@ -389,14 +405,15 @@ pub fn parse_host_rrd(text: &str, uuid: &str) -> HostPerf {
 
 /// An rrd_updates answer's legend (its columns' names) and rows (a time and a value per column),
 /// from XML or JSON.
+#[cfg(test)] // (the app reads a kept table: `perf_of`, `host_perf_of`)
 fn rrd_table(text: &str) -> (Vec<String>, Vec<(i64, Vec<f64>)>) {
-    let (legend, mut rows) = rrd_table_raw(text);
-    for r in rows.iter_mut() {
-        for v in r.1.iter_mut().filter(|v| !v.is_finite()) {
-            *v = 0.0;
-        }
-    }
-    (legend, rows)
+    let (legend, rows) = rrd_table_raw(text);
+    (legend, no_gaps(&rows))
+}
+
+/// Rows with their gaps (NaN) as nothing.
+fn no_gaps(rows: &[(i64, Vec<f64>)]) -> Vec<(i64, Vec<f64>)> {
+    rows.iter().map(|(t, vals)| (*t, vals.iter().map(|v| if v.is_finite() { *v } else { 0.0 }).collect())).collect()
 }
 
 /// The same, gaps kept: NaN where the server has no figure (before it began keeping them, or

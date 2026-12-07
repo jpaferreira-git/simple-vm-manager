@@ -111,7 +111,11 @@ impl App {
         let v = self.helper.entry(sid).or_default();
         let waiting = [v.asked_advice, v.asked_test].iter().flatten().any(|t| now - t < ANSWER_WITHIN) || v.asked_update.is_some_and(|t| now - t < UPDATE_WITHIN);
         let every = Duration::from_secs(if waiting { 5 } else { 60 });
-        if v.polling || v.polled.is_some_and(|t| t.elapsed() < every) {
+        if v.polling {
+            return;
+        }
+        if let Some(left) = v.polled.and_then(|t| every.checked_sub(t.elapsed())) {
+            crate::shown::repaint_after(ctx, left); // (looked at again then, while shown)
             return;
         }
         v.polling = true;
@@ -474,7 +478,7 @@ pub(super) fn update_card(ui: &mut Ui, pal: &Pal, st: &VmStatus, v: &HelperView)
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if v.asked_update.is_some() {
-                    ui.add(egui::Spinner::new().size(14.0));
+                    ui.add(crate::shown::Spinner::new().size(14.0));
                 } else if old && st.updates && dialog_button(ui, pal, "download", "Update it", Look::Primary, true) {
                     clicked = true;
                 }

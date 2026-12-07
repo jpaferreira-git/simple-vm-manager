@@ -641,7 +641,7 @@ impl LicenseDialog {
         let mut action = LicenseAction::None;
         let busy = self.working.is_some();
         if self.probing || busy {
-            ctx.request_repaint_after(Duration::from_millis(250));
+            crate::shown::repaint_after(ctx, Duration::from_millis(250));
         }
         // what an alert is about: one of its servers, or else the pool
         let named = |m: &XenMessage| v.names.iter().find(|(u, _)| *u == m.obj_uuid).map(|(_, n)| n.clone()).unwrap_or_else(|| v.name.clone());
@@ -862,7 +862,7 @@ pub(crate) fn check_row(ui: &mut Ui, pal: &Pal, c: &Check, title_w: f32, spinnin
     let mark = Rect::from_center_size(pos2(r.min.x + 9.0, r.min.y + 15.0), vec2(15.0, 15.0));
     if spinning {
         let ui2 = &mut ui.new_child(egui::UiBuilder::new().max_rect(mark));
-        ui2.add(egui::Spinner::new().size(13.0));
+        ui2.add(crate::shown::Spinner::new().size(13.0));
     } else {
         match c.standing {
             Standing::Good => paint_glyph(p, mark, "check", pal.green),

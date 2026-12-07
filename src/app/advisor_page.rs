@@ -122,7 +122,7 @@ fn pool_checklist(ui: &mut Ui, pal: &Pal, sid: u32, name: &str, many: bool, v: O
     if checking {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            ui.add(egui::Spinner::new().size(13.0));
+            ui.add(crate::shown::Spinner::new().size(13.0));
             ui.label(egui::RichText::new(if st.claude { "The Helper VM is checking the pool, and Claude puts it in words: a minute or two…" } else { "The Helper VM is checking the pool: within a minute…" }).size(12.5).color(pal.ink_soft));
         });
     }
@@ -430,7 +430,7 @@ fn fix_ui(ui: &mut Ui, pal: &Pal, sid: u32, c: &Check, f: &Fix, v: &super::helpe
     ui.add_space(2.0);
     if v.fixing.as_deref() == Some(c.id.as_str()) {
         ui.horizontal(|ui| {
-            ui.add(egui::Spinner::new().size(13.0));
+            ui.add(crate::shown::Spinner::new().size(13.0));
             ui.label(egui::RichText::new("Doing it…").size(12.5).color(pal.ink_soft));
         });
         return;

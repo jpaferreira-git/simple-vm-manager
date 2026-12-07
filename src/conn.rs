@@ -1056,6 +1056,13 @@ pub struct RealConnection {
     clock: Mutex<Option<(String, Instant, i64)>>,
     id: AtomicU64,
     tls: Arc<native_tls::TlsConnector>,
+    /// For what's only read (calls named get_…, the records for the charts): it keeps its
+    /// connections to the servers open between calls, so the pool's look every 15 s doesn't open
+    /// twenty new ones (each a TLS handshake, the Wi-Fi woken each time). What changes something
+    /// goes on a connection of its own, as before (see `rpc`).
+    reader: ureq::Agent,
+    /// What each server last sent of its records, for the charts (see `rrd`).
+    rrd_kept: Mutex<HashMap<(String, bool), RrdKept>>,
     /// How many looks in a row each server (by reference) hasn't answered (see `knock_hosts`).
     silent: Mutex<HashMap<String, u32>>,
     /// Tests: a pretend server answering every call in place of the network.
@@ -1228,11 +1235,13 @@ impl RealConnection {
             }
         }
         // Certificates are accepted without the original's prompt in this simpler version.
-        let tls = native_tls::TlsConnector::builder()
-            .danger_accept_invalid_certs(true)
-            .danger_accept_invalid_hostnames(true)
-            .build()
-            .expect("TLS is available");
+        let tls = Arc::new(
+            native_tls::TlsConnector::builder()
+                .danger_accept_invalid_certs(true)
+                .danger_accept_invalid_hostnames(true)
+                .build()
+                .expect("TLS is available"),
+        );
         RealConnection {
             port,
             user: user.into(),
@@ -1241,7 +1250,14 @@ impl RealConnection {
             login: Mutex::new(()),
             clock: Mutex::new(None),
             id: AtomicU64::new(0),
-            tls: Arc::new(tls),
+            reader: ureq::AgentBuilder::new()
+                .tls_connector(tls.clone())
+                .timeout_connect(Duration::from_millis(CONNECT_TIMEOUT_MS))
+                .max_idle_connections_per_host(4) // (the pool's look and the charts can overlap)
+                .user_agent(concat!("SimpleVMManager/", env!("CARGO_PKG_VERSION")))
+                .build(),
+            tls,
+            rrd_kept: Mutex::new(HashMap::new()),
             silent: Mutex::new(HashMap::new()),
             #[cfg(test)]
             fake: Mutex::new(None),
@@ -1465,14 +1481,25 @@ impl RealConnection {
     }
 
     fn rpc(&self, host: &str, id: u64, method: &str, params: Vec<Value>, timeout_ms: u64) -> Result<Value, ApiError> {
-        let agent = ureq::AgentBuilder::new()
-            .tls_connector(self.tls.clone())
-            .timeout_connect(Duration::from_millis(CONNECT_TIMEOUT_MS.min(timeout_ms)))
-            .timeout(Duration::from_millis(timeout_ms))
-            .user_agent(concat!("SimpleVMManager/", env!("CARGO_PKG_VERSION")))
-            .build();
         let body = json!({"jsonrpc": "2.0", "method": method, "params": params, "id": id}).to_string();
-        let text = match agent.post(&self.url(host)).set("Content-Type", "application/json").send_string(&body) {
+        let send = |agent: &ureq::Agent| agent.post(&self.url(host)).set("Content-Type", "application/json").timeout(Duration::from_millis(timeout_ms)).send_string(&body);
+        // what only reads goes on a connection kept open (`reader`): one the server closed just as
+        // it was used is tried once more, on a new one
+        let read_only = method.rsplit('.').next().map_or(false, |m| m.starts_with("get_"));
+        let answer = if read_only {
+            match send(&self.reader) {
+                Err(e) if closed_under(&e) => send(&self.reader),
+                r => r,
+            }
+        } else {
+            let agent = ureq::AgentBuilder::new()
+                .tls_connector(self.tls.clone())
+                .timeout_connect(Duration::from_millis(CONNECT_TIMEOUT_MS.min(timeout_ms)))
+                .user_agent(concat!("SimpleVMManager/", env!("CARGO_PKG_VERSION")))
+                .build();
+            send(&agent)
+        };
+        let text = match answer {
             Ok(r) => r.into_string().map_err(|e| ApiError::other(e.to_string()))?,
             Err(ureq::Error::Status(code, r)) => {
                 let t = r.into_string().unwrap_or_default();
@@ -2144,36 +2171,55 @@ impl RealConnection {
     /// empty), every five seconds: its running VMs', and its own too when `host`; read by `read`,
     /// which says how many points it found. With none, the server's clock may be behind this
     /// computer's: asked again from its own time.
-    fn rrd<T>(&self, address: &str, host: bool, read: impl Fn(&str) -> (T, usize)) -> Result<T, ApiError> {
+    ///
+    /// What came is kept: the next time (every 5 s while a chart is shown), only what's new since
+    /// is asked for, a point or two instead of ten minutes of every VM's figures.
+    fn rrd<T>(&self, address: &str, host: bool, read: impl Fn(&[String], &[(i64, Vec<f64>)]) -> (T, usize)) -> Result<T, ApiError> {
         let get = self.rrd_getter(address, 15)?;
         let get = |start: i64| get(&format!("start={}&cf=AVERAGE&interval=5&host={}", start, host));
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
-        let mut text = get(now - 600)?;
-        let (mut got, mut n) = read(&text);
-        if n < 2 {
-            if let Some(end) = rrd_end(&text).filter(|e| (*e - now).abs() > 5) {
-                text = get(end - 600)?;
-                (got, n) = read(&text);
-            }
+        let key = (address.to_string(), host);
+        let kept = self.rrd_kept.lock().unwrap().remove(&key).filter(|k| k.at.elapsed() < RRD_KEPT_FOR);
+        let mut text = String::new();
+        let mut table = None;
+        if let Some(k) = kept {
+            text = get(k.newest() - RRD_STEP)?;
+            table = k.followed_by(&text);
         }
+        let table = match table {
+            Some(t) => t,
+            None => {
+                let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+                text = get(now - RRD_SPAN)?;
+                let mut t = RrdKept::of(&text, now);
+                if read(&t.legend, &t.rows).1 < 2 {
+                    if let Some(end) = rrd_end(&text).filter(|e| (*e - now).abs() > 5) {
+                        text = get(end - RRD_SPAN)?;
+                        t = RrdKept::of(&text, end);
+                    }
+                }
+                t
+            }
+        };
+        let (got, n) = read(&table.legend, &table.rows);
         if n < 2 {
             let head: String = text.trim().chars().take(160).collect();
             return Err(ApiError::other(format!("the server sent no figures for it ({} bytes): {}", text.len(), head)));
         }
+        self.rrd_kept.lock().unwrap().insert(key, table);
         Ok(got)
     }
 
     /// A way to ask the server at `address` (the coordinator when empty) for its records: an
     /// rrd_updates query (without the session) to its answer, waited for up to `secs`.
-    fn rrd_getter(&self, address: &str, secs: u64) -> Result<impl Fn(&str) -> Result<String, ApiError>, ApiError> {
+    fn rrd_getter(&self, address: &str, secs: u64) -> Result<impl Fn(&str) -> Result<String, ApiError> + '_, ApiError> {
         let (coordinator, session) = self.session(20_000)?;
         let at = if address.is_empty() { coordinator } else { address.to_string() };
         let at = if at.contains(':') && !at.starts_with('[') { format!("[{}]", at) } else { at };
         let port = if self.port == DEFAULT_PORT { String::new() } else { format!(":{}", self.port) };
-        let agent = ureq::AgentBuilder::new().tls_connector(self.tls.clone()).timeout_connect(Duration::from_secs(5)).timeout(Duration::from_secs(secs)).build();
+        let agent = &self.reader; // (a connection kept open: see `reader`)
         Ok(move |query: &str| -> Result<String, ApiError> {
             let url = format!("https://{}{}/rrd_updates?session_id={}&{}", at, port, session, query);
-            agent.get(&url).call().map_err(web_error)?.into_string().map_err(|e| ApiError::other(e.to_string()))
+            agent.get(&url).timeout(Duration::from_secs(secs)).call().map_err(web_error)?.into_string().map_err(|e| ApiError::other(e.to_string()))
         })
     }
 
@@ -2195,6 +2241,65 @@ impl RealConnection {
     fn all(&self, cls: &str, timeout_ms: u64) -> Result<Map<String, Value>, ApiError> {
         Ok(self.call(&format!("{}.get_all_records", cls), vec![], timeout_ms)?.as_object().cloned().unwrap_or_default())
     }
+}
+
+/// How much of a server's records the charts show, and how far apart their points are (seconds).
+const RRD_SPAN: i64 = 600;
+const RRD_STEP: i64 = 5;
+/// What a server sent of its records is built on for this long; after that (the charts weren't
+/// shown a while) the whole ten minutes are asked for again.
+const RRD_KEPT_FOR: Duration = Duration::from_secs(300);
+
+/// What a server last sent of its records (see `RealConnection::rrd`): its columns and its rows
+/// (gaps kept, oldest first), up to the server's own time at its end, and when it came.
+struct RrdKept {
+    legend: Vec<String>,
+    rows: Vec<(i64, Vec<f64>)>,
+    end: i64,
+    at: Instant,
+}
+
+impl RrdKept {
+    /// A whole answer (`now`: its end, when it doesn't say).
+    fn of(text: &str, now: i64) -> RrdKept {
+        let (legend, mut rows) = rrd_table_raw(text);
+        rows.sort_by_key(|r| r.0);
+        RrdKept { legend, rows, end: rrd_end(text).unwrap_or(now), at: Instant::now() }
+    }
+
+    /// Its newest point's time.
+    fn newest(&self) -> i64 {
+        self.rows.last().map_or(self.end, |r| r.0)
+    }
+
+    /// This followed by a newer answer (`text`, asked from a point before its newest, which the
+    /// server may have finished since): its rows in place of those from then on, the ones older
+    /// than the span let go. None when the columns aren't the same (a VM started or stopped
+    /// there) or the answer isn't understood: the whole span is asked for again then.
+    fn followed_by(mut self, text: &str) -> Option<RrdKept> {
+        let end = rrd_end(text)?;
+        let (legend, mut rows) = rrd_table_raw(text);
+        if legend != self.legend {
+            return None;
+        }
+        rows.sort_by_key(|r| r.0);
+        if let Some(from) = rows.first().map(|r| r.0) {
+            self.rows.retain(|r| r.0 < from);
+        }
+        self.rows.extend(rows);
+        self.rows.retain(|r| r.0 > end - RRD_SPAN);
+        (self.end, self.at) = (end, Instant::now());
+        Some(self)
+    }
+}
+
+/// The server closed the connection just as it was used again (a moment ureq's own check, before
+/// using a kept connection, can miss).
+fn closed_under(e: &ureq::Error) -> bool {
+    let ureq::Error::Transport(t) = e else { return false };
+    std::error::Error::source(t)
+        .and_then(|s| s.downcast_ref::<std::io::Error>())
+        .map_or(false, |io| matches!(io.kind(), std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::UnexpectedEof))
 }
 
 /// The calls that can take long and that the server can run as a task (an Async form): only
@@ -3448,16 +3553,16 @@ impl Connection for RealConnection {
     }
 
     fn vm_perf(&self, uuid: &str, address: &str) -> Result<Perf, ApiError> {
-        self.rrd(address, false, |text| {
-            let p = parse_rrd_updates(text, uuid);
+        self.rrd(address, false, |legend, rows| {
+            let p = perf_of(legend, rows, uuid);
             let n = p.times.len();
             (p, n)
         })
     }
 
     fn host_perf(&self, uuid: &str, address: &str) -> Result<HostPerf, ApiError> {
-        self.rrd(address, true, |text| {
-            let p = parse_host_rrd(text, uuid);
+        self.rrd(address, true, |legend, rows| {
+            let p = host_perf_of(legend, rows, uuid);
             let n = p.host.times.len();
             (p, n)
         })
@@ -7714,6 +7819,34 @@ impl Connection for DemoConnection {
 
 #[cfg(test)]
 mod tests {
+
+    /// An rrd_updates answer (JSON) with one VM's CPU at each time, up to `end`.
+    fn rrd_answer(legend: &[&str], end: i64, rows: &[(i64, f64)]) -> String {
+        let legend: Vec<String> = legend.iter().map(|l| format!("\"{}\"", l)).collect();
+        let data: Vec<String> = rows.iter().rev().map(|(t, v)| format!("{{\"t\":{},\"values\":[{}{}]}}", t, v, ",0".repeat(legend.len() - 1))).collect();
+        format!("{{\"meta\":{{\"end\":{},\"legend\":[{}]}},\"data\":[{}]}}", end, legend.join(","), data.join(","))
+    }
+
+    #[test]
+    fn charts_read_only_whats_new() {
+        let cols = ["AVERAGE:vm:u1:cpu0"];
+        let whole: Vec<(i64, f64)> = (0..120).map(|i| (1000 + i * 5, 0.1)).collect(); // 1000 … 1595
+        let k = RrdKept::of(&rrd_answer(&cols, 1595, &whole), 0);
+        assert_eq!((k.rows.len(), k.newest(), k.end), (120, 1595, 1595));
+        // asked from the point before the newest: that one (finished since) is replaced, two come
+        let k = k.followed_by(&rrd_answer(&cols, 1605, &[(1590, 0.2), (1595, 0.5), (1600, 0.3), (1605, 0.4)])).expect("same columns");
+        let times: Vec<i64> = k.rows.iter().map(|r| r.0).collect();
+        assert_eq!((times.len(), times[0], *times.last().unwrap(), k.end), (120, 1010, 1605, 1605)); // ten minutes kept
+        assert_eq!(k.rows.iter().find(|r| r.0 == 1595).unwrap().1[0], 0.5);
+        assert!(times.windows(2).all(|w| w[0] < w[1]));
+        let perf = perf_of(&k.legend, &k.rows, "u1");
+        assert_eq!((perf.times.len(), perf.cpu[perf.cpu.len() - 1]), (120, 0.4));
+        // nothing new yet: as it was
+        let k = k.followed_by(&rrd_answer(&cols, 1606, &[])).expect("same columns");
+        assert_eq!((k.rows.len(), k.newest()), (120, 1605));
+        // another VM started there: its columns came, so the whole ten minutes are read again
+        assert!(k.followed_by(&rrd_answer(&["AVERAGE:vm:u1:cpu0", "AVERAGE:vm:u2:cpu0"], 1610, &[(1610, 0.1)])).is_none());
+    }
 
     #[test]
     fn schedule_snapshot_names_read_as_dates() {

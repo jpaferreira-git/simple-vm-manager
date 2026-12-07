@@ -232,10 +232,10 @@ impl IsoDialog {
             }
             if let Some(what) = &self.busy {
                 ui.horizontal(|ui| {
-                    ui.add(egui::Spinner::new().size(14.0));
+                    ui.add(crate::shown::Spinner::new().size(14.0));
                     ui.label(egui::RichText::new(what.as_str()).color(pal.ink_soft));
                 });
-                ctx.request_repaint_after(Duration::from_millis(100));
+                crate::shown::repaint_after(ctx, Duration::from_millis(100));
             }
             if let Some(f) = self.failure.as_mut() {
                 failure_panel(ui, pal, f);
@@ -323,7 +323,7 @@ pub(crate) fn failure_panel(ui: &mut Ui, pal: &Pal, f: &mut Failure) {
                 f.copied = Some(Instant::now());
             }
             if copied {
-                ui.ctx().request_repaint_after(Duration::from_millis(250));
+                crate::shown::repaint_after(ui.ctx(), Duration::from_millis(250));
             }
         });
     });

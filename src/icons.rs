@@ -166,7 +166,7 @@ pub fn paint_icon(p: &Painter, rect: Rect, kind: IconKind, pal: &Pal, bg: Color3
             let turn = (p.ctx().input(|i| i.time) * 300.0 % 360.0) as f32;
             p.circle_stroke(o + vec2(8.0, 8.0), 5.8, Stroke::new(1.8_f32, col.gamma_multiply(0.22)));
             arc(p, o + vec2(8.0, 8.0), 5.8, turn, turn + 110.0, Stroke::new(1.9_f32, col));
-            p.ctx().request_repaint();
+            crate::shown::animate(p.ctx()); // (still while the window can't be seen)
         }
         IconKind::Sr => {
             p.add(Shape::ellipse_stroke(o + vec2(8.0, 4.0), vec2(5.8, 2.3), s));

@@ -109,7 +109,8 @@ impl App {
         let (conn, tx, ctx) = (s.conn.clone(), self.tx.clone(), ctx.clone());
         let key = format!("{}:{}", kind, rref);
         let e = self.field_records.entry((sid, key.clone())).or_default();
-        if e.loading || e.at.map_or(false, |t| t.elapsed() < Duration::from_millis(REFRESH_MS)) {
+        // (read again only while the window can be seen)
+        if e.loading || e.at.map_or(false, |t| t.elapsed() < Duration::from_millis(REFRESH_MS) || crate::shown::hidden()) {
             return;
         }
         e.loading = true;
@@ -167,7 +168,7 @@ impl App {
             }
             left.label(egui::RichText::new(if n == 1 { "1 found".to_string() } else { format!("{} found", n) }).size(12.5).color(pal.ink_soft));
         } else if first_read {
-            left.add(egui::Spinner::new().size(13.0));
+            left.add(crate::shown::Spinner::new().size(13.0));
             left.label(egui::RichText::new("Reading every field…").size(12.5).color(pal.ink_soft));
         } else if let Some(e) = &error {
             left.label(egui::RichText::new("Couldn't read every field").size(12.5).color(pal.orange)).on_hover_text(e.as_str());

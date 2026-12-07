@@ -27,6 +27,15 @@ const NEW_EVERY: Duration = Duration::from_secs(30);
 /// How often in full, for a pool that can't say what's new.
 const WHOLE_EVERY: Duration = Duration::from_secs(120);
 
+/// How often the new messages are read: less often while the window can't be seen.
+fn new_every() -> Duration {
+    if crate::shown::hidden() {
+        NEW_EVERY.max(crate::shown::HIDDEN_TICK)
+    } else {
+        NEW_EVERY
+    }
+}
+
 /// Where an alert comes from.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum Source {
@@ -178,7 +187,7 @@ impl App {
                 Some(c) if c.full_at.elapsed() >= if c.whole { WHOLE_EVERY } else { FULL_EVERY } => Some((s.id, s.conn.clone(), None)),
                 Some(c) if c.whole => None,
                 // (from the newest it has, by the server's own clock)
-                Some(c) if c.poll_at.elapsed() >= NEW_EVERY => Some((s.id, s.conn.clone(), Some(c.list.iter().map(|m| m.time).max().unwrap_or_else(|| unix_now() - 120) - 1))),
+                Some(c) if c.poll_at.elapsed() >= new_every() => Some((s.id, s.conn.clone(), Some(c.list.iter().map(|m| m.time).max().unwrap_or_else(|| unix_now() - 120) - 1))),
                 _ => None,
             })
             .collect();
@@ -191,6 +200,20 @@ impl App {
                 ctx.request_repaint();
             });
         }
+    }
+
+    /// When the next reading of a pool's messages is due (for the app to wake then): None when
+    /// none is, or one is under way.
+    pub(super) fn messages_due(&self) -> Option<Instant> {
+        self.servers
+            .iter()
+            .filter(|s| s.data.is_some() && s.state == ConnState::Connected && !self.messages_busy.contains(&s.id))
+            .map(|s| match self.messages.get(&s.id) {
+                None => Instant::now(),
+                Some(c) if c.whole => c.full_at + WHOLE_EVERY,
+                Some(c) => (c.full_at + FULL_EVERY).min(c.poll_at + new_every()),
+            })
+            .min()
     }
 
     /// A reading of a pool's messages: all of them in place of what it had, or new ones added.
@@ -784,7 +807,7 @@ pub(super) fn rules_window(ctx: &egui::Context, pal: &Pal, d: &mut RulesDialog) 
         match &d.read {
             None => {
                 ui.horizontal(|ui| {
-                    ui.add(egui::Spinner::new().size(14.0));
+                    ui.add(crate::shown::Spinner::new().size(14.0));
                     ui.label(egui::RichText::new("Reading what's set…").color(pal.ink_soft));
                 });
             }
