@@ -54,7 +54,7 @@ pub fn read_header(path: &Path) -> Result<XvaInfo, String> {
     let (compressed, xml) = if got >= 2 && magic[..2] == [0x1f, 0x8b] {
         (Some("gzip"), ova_xml(flate2::read::GzDecoder::new(f))?)
     } else if got == 4 && magic == [0x28, 0xb5, 0x2f, 0xfd] {
-        let z = ruzstd::StreamingDecoder::new(f).map_err(|_| NOT_XVA.to_string())?;
+        let z = ruzstd::decoding::StreamingDecoder::new(f).map_err(|_| NOT_XVA.to_string())?;
         (Some("zstd"), ova_xml(z)?)
     } else {
         (None, ova_xml(f)?)

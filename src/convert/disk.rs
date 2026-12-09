@@ -554,7 +554,7 @@ impl Disk for Qcow2 {
                     let raw = read_vec(self.r.as_mut(), host, csize)?;
                     let mut plain = vec![0u8; c as usize];
                     if self.zstd {
-                        let mut d = ruzstd::StreamingDecoder::new(&raw[..]).map_err(|e| bad(format!("A compressed cluster can't be read: {}", e)))?;
+                        let mut d = ruzstd::decoding::StreamingDecoder::new(&raw[..]).map_err(|e| bad(format!("A compressed cluster can't be read: {}", e)))?;
                         read_fill(&mut d, &mut plain)?;
                     } else {
                         read_fill(&mut flate2::read::DeflateDecoder::new(&raw[..]), &mut plain)?;

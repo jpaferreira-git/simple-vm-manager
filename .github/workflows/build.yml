@@ -45,3 +45,19 @@ jobs:
         with:
           files: simple-vm-manager-linux-x86_64.tar.gz
           body_path: release-notes.md
+
+  # Known vulnerabilities in the dependencies (the RustSec database), on every push and pull request.
+  audit:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo audit
+        # quick-xml (RUSTSEC-2026-0194, -0195) comes with the accessibility layer (accesskit, zbus):
+        # only a newer egui brings a fixed one, and it reads the system's own D-Bus descriptions.
+        run: |
+          cargo install cargo-audit --locked
+          cargo audit --ignore RUSTSEC-2026-0194 --ignore RUSTSEC-2026-0195
