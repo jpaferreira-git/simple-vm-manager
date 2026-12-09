@@ -28,7 +28,7 @@ pub const NOTES_KEY: &str = "svm-helper-notes";
 
 /// The Helper VM's version this app's own version comes with (helper-vm/svm-helper.py's VERSION, at
 /// this app's tag): an older one is offered an update to it.
-pub const LATEST: &str = "2.4.0";
+pub const LATEST: &str = "2.5.0";
 
 /// Whether version `a` ("2.0.3") is older than `b`.
 pub fn older(a: &str, b: &str) -> bool {

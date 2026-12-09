@@ -67,7 +67,7 @@ import urllib.parse
 import urllib.request
 import xmlrpc.client
 
-VERSION = "2.4.0"
+VERSION = "2.5.0"
 REPO = "jpaferreira-git/simple-vm-manager"
 CONF_DIR = os.environ.get("SVM_HELPER_CONF", "/etc/svm-helper")
 CONFIG = os.path.join(CONF_DIR, "config.json")
@@ -2376,6 +2376,13 @@ class Helper:
 COPY_JOB = "svm-copy"
 COPY_CLAIMED = "svm-copy-claimed"
 COPY_ERROR = "svm-copy-error"
+# The copy's secret names its task here, and holds its job under COPY_JOB: see copy_proven.
+COPY_FOR_TASK = "svm-copy-task"
+
+# What a copy's job may name: a server's name or address (never one starting with "-", which ssh
+# would take for one of its options), and a user.
+JOB_HOST = re.compile(r"^[A-Za-z0-9._:\[\]%-]{1,253}$")
+JOB_USER = re.compile(r"^[A-Za-z0-9._@-]{1,64}$")
 
 
 def askpass_script():
@@ -2416,7 +2423,7 @@ def open_source(job, password):
             "ssh", "-T", "-o", "BatchMode=no", "-o", "StrictHostKeyChecking=accept-new", "-o", "UserKnownHostsFile=" + known,
             "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=30", "-o", "NumberOfPasswordPrompts=1",
             "-o", "PubkeyAuthentication=no", "-o", "PreferredAuthentications=password,keyboard-interactive",
-            "-p", str(job.get("port") or 22), "-l", job.get("user") or "root", job["host"], job["command"],
+            "-p", str(job.get("port") or 22), "-l", job.get("user") or "root", "--", job["host"], job["command"],
         ]
         try:
             proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, start_new_session=True)
@@ -2476,17 +2483,67 @@ def copy_job(helper, task, job):
             p.close()
 
 
-def claim_copies(x, machine, running):
+def job_problem(job):
+    """What's wrong with a copy's job, or None: only what Simple VM Manager asks for is done."""
+    if not isinstance(job, dict):
+        return "not a job"
+    for k in ("vdi", "secret"):
+        if not isinstance(job.get(k), str) or not job[k]:
+            return "no %s" % k
+    kind = job.get("kind")
+    if kind == "http":
+        url = job.get("url")
+        if not isinstance(url, str) or not url.lower().startswith("https://"):
+            return "a source that isn't https://"
+    elif kind == "ssh":
+        host, user, port = job.get("host"), job.get("user") or "root", job.get("port") or 22
+        if not isinstance(host, str) or not JOB_HOST.match(host) or host.startswith("-"):
+            return "a server's address that isn't one"
+        if not isinstance(user, str) or not JOB_USER.match(user) or user.startswith("-"):
+            return "a user name that isn't one"
+        if not isinstance(port, int) or isinstance(port, bool) or not 0 < port < 65536:
+            return "a port that isn't one"
+        if not isinstance(job.get("command"), str) or not job["command"]:
+            return "no command"
+    else:
+        return "a copy of a kind not known (%s)" % kind
+    return None
+
+
+def copy_proven(x, task, job, text):
+    """Whether Simple VM Manager asked for this copy. Anyone logged in to the pool may make a task
+    and write in it, even with a read-only role; only a pool operator (or above) may make or change
+    a secret. So the app gives each copy a secret that names its task and holds its job word for
+    word, and a copy without one is left alone: it could have this helper (logged in as root)
+    write over any disk, or read any secret."""
+    try:
+        oc = x.secret.get_other_config(x.secret.get_by_uuid(job["secret"]))
+        mine = x.task.get_uuid(task)
+    except Exception:
+        return False
+    return bool(mine) and oc.get(COPY_FOR_TASK) == mine and oc.get(COPY_JOB) == text
+
+
+def claim_copies(x, machine, running, refused=None):
     """The copies Simple VM Manager asked for and nobody took yet: each claimed (a key XAPI adds
-    once only, so two helpers can't both take one). (task, job) of those claimed."""
+    once only, so two helpers can't both take one). (task, job) of those claimed. A copy it didn't
+    ask for (see copy_proven) is left alone, and said once (`refused`: the tasks said so far)."""
     out = []
+    refused = refused if refused is not None else set()
     for ref, t in x.task.get_all_records().items():
         oc = t.get("other_config") or {}
-        if COPY_JOB not in oc or COPY_CLAIMED in oc or t.get("status") != "pending" or ref in running:
+        if COPY_JOB not in oc or COPY_CLAIMED in oc or t.get("status") != "pending" or ref in running or ref in refused:
             continue
         try:
             job = json.loads(oc[COPY_JOB])
         except ValueError:
+            continue
+        why = job_problem(job)
+        if why is None and not copy_proven(x, ref, job, oc[COPY_JOB]):
+            why = "it doesn't come with Simple VM Manager's proof (an older Simple VM Manager, or not the app at all)"
+        if why:
+            refused.add(ref)
+            log("a disk copy asked for in task %s was left alone: %s" % (t.get("uuid") or ref, why))
             continue
         try:
             x.task.add_to_other_config(ref, COPY_CLAIMED, machine)
@@ -2501,6 +2558,7 @@ def copies(helper):
     carrying "svm-copy"), each run in its own thread."""
     machine = socket.gethostname()
     running = {}
+    refused = set()
     pool = None
     while not helper.stop.is_set():
         if not (helper.conf.get("pool") or {}).get("hosts"):
@@ -2509,7 +2567,7 @@ def copies(helper):
         try:
             if pool is None:
                 pool = Pool(helper.conf, helper.secrets).connect()
-            for ref, job in claim_copies(pool.x, machine, running):
+            for ref, job in claim_copies(pool.x, machine, running, refused):
                 t = threading.Thread(target=copy_job, args=(helper, ref, job), name="copy", daemon=True)
                 running[ref] = t
                 t.start()

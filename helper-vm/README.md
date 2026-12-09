@@ -103,6 +103,10 @@ Setup offers three ways for the helper to use Claude:
   read a Proxmox VM's disks that you convert, while it copies them.)
 - The service runs as the unprivileged user `svm-helper`, in a systemd sandbox. It can write
   only to its own folder.
+- It copies a converted VM's disk only when Simple VM Manager asked for it: the app gives each
+  copy a XenAPI secret that names the copy's task and holds its job word for word, which only a
+  pool operator (or above) can make. Anyone else logged in to the pool can write a task, but
+  such a copy is left alone. A copy's source must be `https://` or a plain server address.
 - It can't install anything itself. When the app asks for an update, it leaves the version in its
   folder, and `svm-helper-update.service` (`update.sh`, as root) installs it: only a released
   version of this repository, through the same `setup.sh`.
