@@ -1399,8 +1399,9 @@ impl App {
         let mut on: Vec<&HostInfo> = x.links.iter().filter(|l| l.1).filter_map(|l| d.host(&l.0)).filter(|h| h.is_up()).collect();
         on.sort_by_key(|h| h.is_master);
         let order = on.iter().map(|h| if h.is_master && d.is_pool() { format!("{} (the coordinator, last)", h.name) } else { h.name.clone() }).collect();
-        // a share mounted as files (NFS, SMB, ISO libraries) is let go of by hand on a server
-        let command = matches!(x.kind.as_str(), "nfs" | "iso" | "smb" | "cifs").then(|| format!("umount -f -l /run/sr-mount/{}", x.uuid));
+        // a share mounted as files (NFS, SMB, ISO libraries) is let go of by hand on a server (as
+        // root: only for a uuid that is one, never other text typed on its shell)
+        let command = (matches!(x.kind.as_str(), "nfs" | "iso" | "smb" | "cifs") && crate::reconnect::is_uuid(&x.uuid)).then(|| format!("umount -f -l /run/sr-mount/{}", x.uuid));
         let consoles = d.hosts.iter().filter(|h| !h.control_domain.is_empty()).map(|h| (h.rref.clone(), (h.control_domain.clone(), format!("XenServer {}", h.version)))).collect();
         let conn = self.server(dl.sid).map(|s| s.conn.clone());
         ReconnectView { found: true, users, stuck, order, busy: self.sr_busy.contains(&x.rref) && !self.reconnects.contains_key(&x.rref), command, consoles, conn }
@@ -10020,7 +10021,7 @@ impl App {
                             if dialog_button(ui, &pal, "close", "Close", Look::Plain, true) || ui.input(|i| i.key_pressed(Key::Escape)) {
                                 close = true;
                             }
-                            if !d.release.page.is_empty() && dialog_button(ui, &pal, "globe", "Open the release page", Look::Primary, true) {
+                            if crate::update::web_page(&d.release.page) && dialog_button(ui, &pal, "globe", "Open the release page", Look::Primary, true) {
                                 ctx.open_url(egui::OpenUrl::new_tab(&d.release.page));
                                 close = true;
                             }

@@ -423,3 +423,23 @@ fn step(ui: &mut Ui, pal: &Pal, n: u32, add: impl FnOnce(&mut Ui)) {
 fn soft(ui: &mut Ui, pal: &Pal, text: &str) {
     ui.add(egui::Label::new(egui::RichText::new(text).color(pal.ink_soft)).wrap());
 }
+
+/// A uuid as XAPI makes them (8-4-4-4-12 hex digits): what may be typed on a server's root shell
+/// in a command.
+pub fn is_uuid(u: &str) -> bool {
+    let b = u.as_bytes();
+    b.len() == 36 && b.iter().enumerate().all(|(i, c)| if matches!(i, 8 | 13 | 18 | 23) { *c == b'-' } else { c.is_ascii_hexdigit() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_uuid_is_typed() {
+        assert!(is_uuid("0f5a3c1e-8a7b-4c2d-9e10-2b3c4d5e6f70"));
+        for u in ["", "0f5a3c1e-8a7b-4c2d-9e10-2b3c4d5e6f7", "0f5a3c1e-8a7b-4c2d-9e10-2b3c4d5e6f70; reboot", "0f5a3c1e 8a7b-4c2d-9e10-2b3c4d5e6f70", "../../../../../../root-x-4c2d-9e10-x"] {
+            assert!(!is_uuid(u), "{}", u);
+        }
+    }
+}
