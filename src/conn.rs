@@ -5010,18 +5010,64 @@ impl Connection for RealConnection {
     }
 
     fn helper_settings(&self) -> Result<String, ApiError> {
-        let pool = self.all("pool", 30_000)?.keys().next().cloned().unwrap_or_default();
-        let oc = self.call("pool.get_other_config", vec![json!(pool)], 30_000)?;
-        Ok(s(&oc, crate::helper::KEY))
+        let t = 30_000;
+        let pool = self.all("pool", t)?.keys().next().cloned().unwrap_or_default();
+        let oc = self.call("pool.get_other_config", vec![json!(pool)], t)?;
+        let text = s(&oc, crate::helper::KEY);
+        // the channels' tokens and addresses, from their secret (read unnoted: they'd show in the
+        // job's log); without them when this user may not read it
+        let hidden = crate::helper::channels_secret(&text).and_then(|u| {
+            let r = self.call_raw("secret.get_by_uuid", vec![json!(u)], t).ok()?;
+            self.call_raw("secret.get_value", vec![r], t).ok().map(|v| val_str(&v))
+        });
+        Ok(match hidden {
+            Some(h) => crate::helper::with_hidden(&text, &h),
+            None => text,
+        })
     }
 
     fn save_helper_settings(&self, text: &str, autostart: &[(String, bool)]) -> Result<(), ApiError> {
         let t = 30_000;
         let pool = self.all("pool", t)?.keys().next().cloned().unwrap_or_default();
+        let oc = self.call("pool.get_other_config", vec![json!(pool)], t)?;
+        let old = crate::helper::channels_secret(&s(&oc, crate::helper::KEY));
+        // a Helper VM that reads the channels from a secret gets them there: any user of the pool
+        // reads other_config (an older one, or none yet, only from the settings themselves; the
+        // Helper VM moves them once it's updated)
+        let beat: Value = serde_json::from_str(&s(&oc, crate::helper::VM_KEY)).unwrap_or(Value::Null);
+        let hides = !crate::update::newer(crate::helper::HIDES_FROM, &s(&beat, "version"));
+        let (mut kept, hidden) = crate::helper::split_hidden(text);
+        let mut made = None;
+        if hides {
+            said("secret.create", &[json!({ "value": "…", "other_config": { "svm-helper": "where the Helper VM's alerts go" } })]);
+            let r = self.call_raw("secret.create", vec![json!({ "value": hidden, "other_config": { "svm-helper": "where the Helper VM's alerts go" } })], t)?;
+            let uuid = val_str(&self.call("secret.get_uuid", vec![r.clone()], t)?);
+            let mut v: Value = serde_json::from_str(&kept).unwrap_or(json!({}));
+            v[crate::helper::CHANNELS_SECRET] = json!(uuid);
+            kept = v.to_string();
+            made = Some(r);
+        } else {
+            let mut v: Value = serde_json::from_str(text).unwrap_or(json!({}));
+            if let Some(m) = v.as_object_mut() {
+                m.remove(crate::helper::CHANNELS_SECRET);
+            }
+            kept = v.to_string();
+        }
         let _ = self.call_raw("pool.remove_from_other_config", vec![json!(pool), json!(crate::helper::KEY)], t);
-        // (said without what it holds: tokens)
+        // (said without what it holds: tokens, when they're there)
         said("pool.add_to_other_config", &[json!(pool), json!(crate::helper::KEY), json!("…")]);
-        self.call_raw("pool.add_to_other_config", vec![json!(pool), json!(crate::helper::KEY), json!(text)], t)?;
+        if let Err(e) = self.call_raw("pool.add_to_other_config", vec![json!(pool), json!(crate::helper::KEY), json!(kept)], t) {
+            if let Some(r) = made {
+                let _ = self.call_raw("secret.destroy", vec![r], t);
+            }
+            return Err(e);
+        }
+        // the old secret, once the settings name the new one (or none)
+        if let Some(u) = old {
+            if let Ok(r) = self.call_raw("secret.get_by_uuid", vec![json!(u)], t) {
+                let _ = self.call("secret.destroy", vec![r], t);
+            }
+        }
         for (vm, on) in autostart {
             self.edit_vm(vm, &VmChange::AutoPowerOn(*on))?;
         }
@@ -8087,6 +8133,65 @@ mod tests {
         }
         // a quick call stays a call
         assert!(!runs_as_task("VM.clone", 30_000) && !runs_as_task("task.get_record", 120_000));
+    }
+
+    #[test]
+    fn alert_tokens_go_in_a_secret_for_a_helper_that_reads_them_there() {
+        use crate::helper::{Channel, Settings, CHANNELS_SECRET, KEY, VM_KEY};
+        let c = RealConnection::new("127.0.0.1", "root", "x");
+        let oc: Arc<Mutex<Map<String, Value>>> = Default::default();
+        let secrets: Arc<Mutex<Vec<(String, Option<String>)>>> = Default::default(); // uuid, value (None: destroyed)
+        let (o, sx) = (oc.clone(), secrets.clone());
+        *c.fake.lock().unwrap() = Some(Arc::new(move |method: &str, args: &[Value]| -> Result<Value, ApiError> {
+            let mut sx = sx.lock().unwrap();
+            Ok(match method {
+                "pool.get_all_records" => json!({ "OpaqueRef:pool": { "master": "OpaqueRef:h" } }),
+                "pool.get_other_config" => Value::Object(o.lock().unwrap().clone()),
+                "pool.remove_from_other_config" => {
+                    o.lock().unwrap().remove(&val_str(&args[1]));
+                    Value::Null
+                }
+                "pool.add_to_other_config" => {
+                    o.lock().unwrap().insert(val_str(&args[1]), args[2].clone());
+                    Value::Null
+                }
+                "secret.create" => {
+                    let u = format!("sec-{}", sx.len() + 1);
+                    sx.push((u, Some(s(&args[0], "value"))));
+                    json!(format!("OpaqueRef:sec-{}", sx.len()))
+                }
+                "secret.get_uuid" => json!(val_str(&args[0]).replace("OpaqueRef:", "")),
+                "secret.get_by_uuid" => json!(format!("OpaqueRef:{}", val_str(&args[0]))),
+                "secret.get_value" => json!(sx.iter().find(|x| format!("OpaqueRef:{}", x.0) == val_str(&args[0])).and_then(|x| x.1.clone()).unwrap_or_default()),
+                "secret.destroy" => {
+                    let u = val_str(&args[0]).replace("OpaqueRef:", "");
+                    sx.iter_mut().filter(|x| x.0 == u).for_each(|x| x.1 = None);
+                    Value::Null
+                }
+                _ => Value::Null,
+            })
+        }));
+        let mut x = Settings::default();
+        x.telegram = Channel { on: true, url: "123:abc".into(), extra: "-100".into() };
+        // a Helper VM before 2.5.0 reads them only in the settings
+        oc.lock().unwrap().insert(VM_KEY.into(), json!(json!({ "version": "2.4.0" }).to_string()));
+        c.save_helper_settings(&x.to_json(), &[]).unwrap();
+        assert!(s(&Value::Object(oc.lock().unwrap().clone()), KEY).contains("123:abc"));
+        assert!(secrets.lock().unwrap().is_empty());
+        // one from 2.5.0: in a secret, which the settings name
+        oc.lock().unwrap().insert(VM_KEY.into(), json!(json!({ "version": "2.5.0" }).to_string()));
+        c.save_helper_settings(&x.to_json(), &[]).unwrap();
+        let kept = s(&Value::Object(oc.lock().unwrap().clone()), KEY);
+        assert!(!kept.contains("123:abc"), "{}", kept);
+        assert_eq!(crate::helper::channels_secret(&kept).as_deref(), Some("sec-1"));
+        assert_eq!(Settings::parse(&c.helper_settings().unwrap()).telegram, x.telegram, "read back with the secret");
+        // saved again: a new secret, the old one taken away
+        c.save_helper_settings(&c.helper_settings().unwrap(), &[]).unwrap();
+        let kept = s(&Value::Object(oc.lock().unwrap().clone()), KEY);
+        assert_eq!(crate::helper::channels_secret(&kept).as_deref(), Some("sec-2"));
+        assert_eq!(secrets.lock().unwrap()[0].1, None);
+        assert!(!kept.contains(&format!("\"{}\":\"sec-1\"", CHANNELS_SECRET)));
+        assert_eq!(Settings::parse(&c.helper_settings().unwrap()).telegram, x.telegram);
     }
 
     #[test]

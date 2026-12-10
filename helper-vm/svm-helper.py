@@ -640,13 +640,80 @@ class Pool:
             conn.close()
 
 
-def read_settings(x, pool_ref):
-    """What the app's Helper tab sets: where alerts go, and the rest (JSON in the pool)."""
+# In the settings: the uuid of the XAPI secret that holds each channel's token and address. Any
+# user of the pool can read its other_config; only a pool operator (or above) a secret.
+CHANNELS_SECRET = "channels_secret"
+
+
+def raw_settings(x, pool_ref):
     try:
         v = json.loads(x.pool.get_other_config(pool_ref).get(SETTINGS_KEY, "") or "{}")
         return v if isinstance(v, dict) else {}
     except Exception:
         return {}
+
+
+def read_settings(x, pool_ref):
+    """What the app's Helper tab sets: where alerts go, and the rest (JSON in the pool), with the
+    channels' tokens and addresses from their secret."""
+    v = raw_settings(x, pool_ref)
+    uuid = v.get(CHANNELS_SECRET)
+    if uuid:
+        try:
+            hidden = json.loads(x.secret.get_value(x.secret.get_by_uuid(uuid)))
+        except Exception as e:
+            log("couldn't read where alerts go (its secret): %s" % short_error(e))
+            hidden = {}
+        v["channels"] = with_hidden(v.get("channels"), hidden)
+    return v
+
+
+def with_hidden(channels, hidden):
+    """The channels, their tokens and addresses from the secret: one typed in other_config (by an
+    app before 1.33) is newer, and stays."""
+    channels = channels if isinstance(channels, dict) else {}
+    hidden = hidden if isinstance(hidden, dict) else {}
+    out = {}
+    for k in set(channels) | set(hidden):
+        c = dict(hidden[k]) if isinstance(hidden.get(k), dict) else {}
+        for kk, vv in (channels.get(k) if isinstance(channels.get(k), dict) else {}).items():
+            if kk == "on" or vv not in ("", None):
+                c[kk] = vv
+        out[k] = c
+    return out
+
+
+def split_hidden(settings):
+    """(the settings with only each channel's on or off, each channel's token and address)."""
+    public = {k: v for k, v in settings.items() if k != CHANNELS_SECRET}
+    chans, hidden = {}, {}
+    for k, c in (settings.get("channels") or {}).items():
+        c = c if isinstance(c, dict) else {}
+        chans[k] = {"on": bool(c.get("on"))}
+        hidden[k] = {kk: vv for kk, vv in c.items() if kk != "on"}
+    public["channels"] = chans
+    return public, hidden
+
+
+def plain_tokens(settings):
+    """Whether a channel's token or address is in other_config itself (as an app before 1.33 and a
+    helper before 2.5 left it), where any user of the pool can read it."""
+    return any(vv not in ("", None) for c in (settings.get("channels") or {}).values() if isinstance(c, dict) for kk, vv in c.items() if kk != "on")
+
+
+def write_settings(x, pool_ref, settings):
+    """The settings saved in the pool: each channel's token and address in a new XAPI secret, the
+    old one taken away once the settings name the new one."""
+    old = raw_settings(x, pool_ref).get(CHANNELS_SECRET)
+    public, hidden = split_hidden(settings)
+    ref = x.secret.create({"value": json.dumps(hidden, sort_keys=True), "other_config": {"svm-helper": "where the Helper VM's alerts go"}})
+    public[CHANNELS_SECRET] = x.secret.get_uuid(ref)
+    write_other_config(x, "pool", pool_ref, SETTINGS_KEY, json.dumps(public, sort_keys=True))
+    if old and old != public[CHANNELS_SECRET]:
+        try:
+            x.secret.destroy(x.secret.get_by_uuid(old))
+        except Exception:
+            pass
 
 
 def write_other_config(x, cls, ref, key, value):
@@ -1037,6 +1104,13 @@ class Look:
         self.master = self.pool_rec.get("master")
         self.hosts = self.x.host.get_all_records()
         self.settings = read_settings(self.x, self.pool_ref)
+        if plain_tokens(raw_settings(self.x, self.pool_ref)):
+            # (left by an older app or helper: moved where only pool operators and up read it)
+            try:
+                write_settings(self.x, self.pool_ref, self.settings)
+                log("where alerts go (tokens, addresses) is now in a XAPI secret, out of the pool's other_config")
+            except Exception as e:
+                log("couldn't move where alerts go into a XAPI secret: %s" % short_error(e))
         self.claude = Claude(conf, secrets)
         state["settings"] = self.settings
         state["pool_name"] = self.pool_name
@@ -2986,7 +3060,7 @@ def setup_alerts(n, total, x, pool_ref, pool_name):
         now_level = int(settings.get("min_priority", 3))
         i = ui.pick("Which alerts reach you?", ["Critical and major only", "Warnings too (recommended)", "Everything, information too"], levels.index(now_level) if now_level in levels else 1)
         settings["min_priority"] = levels[i]
-    write_other_config(x, "pool", pool_ref, SETTINGS_KEY, json.dumps(settings, sort_keys=True))
+    write_settings(x, pool_ref, settings)
     ui.ok("Saved in the pool (Simple VM Manager's Helper tab shows the same)")
     if sends(settings):
         res = ui.spin("Sending a test alert", lambda: send(settings, "Hello from the Helper VM", "Alerts from your pool will reach you here.", 5, pool_name))

@@ -72,6 +72,7 @@ class FakePool:
             "P3": {"uuid": "u-p3", "SR": "S2", "host": "H2", "currently_attached": False},
         }
         self.vmss = {}
+        self.secrets = {}  # uuid: value
         self.server_local_offset = -3 * 3600
         o = self
         x = NS()
@@ -106,6 +107,22 @@ class FakePool:
         x.VMSS.get_all_records = lambda: o.vmss
         x.VMSS.get_name_label = lambda r: o.vmss[r]["name_label"]
         x.VMSS.get_by_uuid = lambda u: [k for k, v in o.vmss.items() if v["uuid"] == u][0]
+        x.secret = NS()
+
+        def secret_create(rec):
+            u = "sec-%d" % (len(o.secrets) + len(getattr(o, "gone", [])) + 1)
+            o.secrets[u] = rec["value"]
+            return "OpaqueRef:" + u
+
+        def secret_destroy(ref):
+            o.secrets.pop(ref[len("OpaqueRef:"):])
+            o.gone = getattr(o, "gone", []) + [ref]
+
+        x.secret.create = secret_create
+        x.secret.get_uuid = lambda ref: ref[len("OpaqueRef:"):]
+        x.secret.get_by_uuid = lambda u: "OpaqueRef:" + u if u in o.secrets else (_ for _ in ()).throw(KeyError("UUID_INVALID"))
+        x.secret.get_value = lambda ref: o.secrets[ref[len("OpaqueRef:"):]]
+        x.secret.destroy = secret_destroy
         x.message = NS()
         x.message.create = lambda name, prio, cls, uuid, body: o.messages.append({"name": name, "priority": prio, "cls": cls, "obj_uuid": uuid, "body": body, "timestamp": xmlrpc.client.DateTime(xd(time.time()))})
         x.message.get_since = lambda since: {str(i): m for i, m in enumerate(o.messages) if h.xen_epoch(m["timestamp"]) >= h.xen_epoch(since)}
@@ -645,6 +662,32 @@ class Advisor(unittest.TestCase):
             h.UPDATER = real
             if os.path.exists(request):
                 os.remove(request)
+
+    def test_where_alerts_go_is_kept_in_a_secret(self):
+        # any user of the pool reads its other_config: tokens and addresses go in a XAPI secret
+        fp = FakePool()
+        fp.other_config[h.SETTINGS_KEY] = json.dumps({"channels": {"telegram": {"on": True, "token": "123:abc", "chat": "-100"}, "ntfy": {"on": False, "url": "https://ntfy.sh/x", "token": ""}}, "min_priority": 2})
+        look = look_at(fp)
+        self.assertEqual(look.settings["channels"]["telegram"], {"on": True, "token": "123:abc", "chat": "-100"})
+        kept = json.loads(fp.other_config[h.SETTINGS_KEY])
+        self.assertEqual(kept["channels"], {"telegram": {"on": True}, "ntfy": {"on": False}})
+        self.assertEqual(kept["min_priority"], 2)
+        self.assertNotIn("123:abc", fp.other_config[h.SETTINGS_KEY])
+        self.assertEqual(json.loads(fp.secrets[kept[h.CHANNELS_SECRET]])["telegram"], {"token": "123:abc", "chat": "-100"})
+        # read again as it is: nothing moves
+        again = look_at(fp)
+        self.assertEqual(again.settings["channels"]["ntfy"], {"on": False, "url": "https://ntfy.sh/x", "token": ""})
+        self.assertEqual(list(fp.secrets), [kept[h.CHANNELS_SECRET]])
+        # an older app typed a new token in other_config: it's the newer one, and it moves too
+        kept["channels"]["telegram"] = {"on": True, "token": "456:def", "chat": ""}
+        fp.other_config[h.SETTINGS_KEY] = json.dumps(kept)
+        look = look_at(fp)
+        self.assertEqual(look.settings["channels"]["telegram"], {"on": True, "token": "456:def", "chat": "-100"})
+        self.assertEqual(len(fp.secrets), 1, "the old secret is taken away")
+        self.assertFalse(h.plain_tokens(h.raw_settings(fp.x, "POOL")))
+        # a secret that can't be read: the channels are there, without their tokens
+        fp.secrets.clear()
+        self.assertEqual(h.read_settings(fp.x, "POOL")["channels"]["telegram"], {"on": True})
 
     def test_an_update_is_a_release_and_root_answers_in_its_own_folder(self):
         self.assertIsNone(h.UPDATE_REF.fullmatch("main"))  # a branch moves: only a tag

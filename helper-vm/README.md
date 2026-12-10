@@ -117,7 +117,10 @@ Setup offers three ways for the helper to use Claude:
   you're done. The token stays on the VM: the page only says whether it worked.
 - The pool's password, and Claude's token or API key, are in `/etc/svm-helper/secrets.json`,
   readable only by root and the helper. Setup asks before it adds your user to the helper's group.
-- Where alerts go is kept in the pool's `other_config` (`svm-helper`), as before. The helper's
+- Where alerts go is kept in the pool's `other_config` (`svm-helper`), which any user of the
+  pool can read, but each channel's token and address are in a XAPI secret it names, which only
+  a pool operator (or above) can read. The helper moves them there by itself from the settings
+  an older app or helper left. The helper's
   heartbeat goes in `svm-helper-vm`, the Advisor's checklist in `svm-helper-advice`, what the
   app asks of it in `svm-helper-request`, and what you dismissed or explained on the Advisor in
   `svm-helper-notes`.

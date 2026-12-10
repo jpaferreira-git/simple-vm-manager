@@ -6,7 +6,9 @@
 //! page. Nothing of it is on the servers.
 //!
 //! It and this app talk through the pool's other_config:
-//! - "svm-helper": its settings, set in a pool's Helper tab (JSON; `Settings`);
+//! - "svm-helper": its settings, set in a pool's Helper tab (JSON; `Settings`), each alert
+//!   channel's token and address in a XAPI secret they name (only pool operators and up read a
+//!   secret; any user of the pool reads other_config);
 //! - "svm-helper-vm": its heartbeat, every five minutes (`VmStatus`);
 //! - "svm-helper-advice": the Advisor's checklist (`Advice`);
 //! - "svm-helper-request": what this app asks of it, {"advice": when, "test": when};
@@ -25,6 +27,51 @@ pub const ADVICE_KEY: &str = "svm-helper-advice";
 pub const REQUEST_KEY: &str = "svm-helper-request";
 /// What the owner said about the Advisor's checks.
 pub const NOTES_KEY: &str = "svm-helper-notes";
+
+/// In the settings: the uuid of the XAPI secret with each channel's token and address.
+pub const CHANNELS_SECRET: &str = "channels_secret";
+/// The first Helper VM that reads them there (an older one, only in the settings themselves).
+pub const HIDES_FROM: &str = "2.5.0";
+
+/// The secret the settings name, if any.
+pub fn channels_secret(text: &str) -> Option<String> {
+    serde_json::from_str::<Value>(text).ok().map(|v| s(&v, CHANNELS_SECRET)).filter(|u| !u.is_empty())
+}
+
+/// The settings with each channel's token and address from their secret (`hidden`): one typed in
+/// the settings themselves (by an older app) is newer, and stays. As svm-helper.py's with_hidden.
+pub fn with_hidden(text: &str, hidden: &str) -> String {
+    let Ok(Value::Object(mut all)) = serde_json::from_str::<Value>(text) else { return text.to_string() };
+    let hidden = serde_json::from_str::<Value>(hidden).ok().and_then(|v| v.as_object().cloned()).unwrap_or_default();
+    let shown = all.get("channels").and_then(|c| c.as_object()).cloned().unwrap_or_default();
+    let mut out = Map::new();
+    for k in shown.keys().chain(hidden.keys()) {
+        let mut c = hidden.get(k).and_then(|c| c.as_object()).cloned().unwrap_or_default();
+        for (kk, vv) in shown.get(k).and_then(|c| c.as_object()).cloned().unwrap_or_default() {
+            if kk == "on" || !(vv.is_null() || vv.as_str() == Some("")) {
+                c.insert(kk, vv);
+            }
+        }
+        out.insert(k.clone(), Value::Object(c));
+    }
+    all.insert("channels".into(), Value::Object(out));
+    Value::Object(all).to_string()
+}
+
+/// (the settings with only each channel's on or off and no secret named, each channel's token and
+/// address): as the pool keeps them for a Helper VM from HIDES_FROM.
+pub fn split_hidden(text: &str) -> (String, String) {
+    let Ok(Value::Object(mut all)) = serde_json::from_str::<Value>(text) else { return (text.to_string(), "{}".into()) };
+    all.remove(CHANNELS_SECRET);
+    let (mut shown, mut hidden) = (Map::new(), Map::new());
+    for (k, c) in all.get("channels").and_then(|c| c.as_object()).cloned().unwrap_or_default() {
+        let mut c = c.as_object().cloned().unwrap_or_default();
+        shown.insert(k.clone(), json!({ "on": c.remove("on").and_then(|o| o.as_bool()).unwrap_or(false) }));
+        hidden.insert(k, Value::Object(c));
+    }
+    all.insert("channels".into(), Value::Object(shown));
+    (Value::Object(all).to_string(), Value::Object(hidden).to_string())
+}
 
 /// The Helper VM's version this app's own version comes with (helper-vm/svm-helper.py's VERSION, at
 /// this app's tag): an older one is offered an update to it.
@@ -503,6 +550,33 @@ pub fn update_ref() -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn where_alerts_go_is_kept_in_a_secret() {
+        let mut x = Settings::default();
+        x.telegram = Channel { on: true, url: "123:abc".into(), extra: "-100".into() };
+        x.ntfy = Channel { on: false, url: "https://ntfy.sh/x".into(), extra: String::new() };
+        let (shown, hidden) = split_hidden(&x.to_json());
+        assert!(!shown.contains("123:abc") && !shown.contains("ntfy.sh"), "{}", shown);
+        assert!(Settings::parse(&shown).telegram.on && !Settings::parse(&shown).ntfy.on);
+        assert!(hidden.contains("123:abc") && !hidden.contains("\"on\""), "{}", hidden);
+        // the pool's settings name their secret; read back with it, they're as they were
+        let mut kept: Value = serde_json::from_str(&shown).unwrap();
+        kept[CHANNELS_SECRET] = json!("sec-1");
+        let kept = kept.to_string();
+        assert_eq!(channels_secret(&kept).as_deref(), Some("sec-1"));
+        assert_eq!(channels_secret(&x.to_json()), None);
+        let back = Settings::parse(&with_hidden(&kept, &hidden));
+        assert_eq!((back.telegram, back.ntfy), (x.telegram.clone(), x.ntfy.clone()));
+        // a token an older app typed in the settings is the newer one
+        let mut older: Value = serde_json::from_str(&kept).unwrap();
+        older["channels"]["telegram"]["token"] = json!("456:def");
+        older["channels"]["telegram"]["chat"] = json!("");
+        let back = Settings::parse(&with_hidden(&older.to_string(), &hidden));
+        assert_eq!((back.telegram.url.as_str(), back.telegram.extra.as_str()), ("456:def", "-100"));
+        // no secret to read (a user who may not): the channels, without their tokens
+        assert_eq!(Settings::parse(&with_hidden(&kept, "")).telegram, Channel { on: true, url: String::new(), extra: String::new() });
+    }
 
     #[test]
     fn a_fix_does_only_what_it_showed() {
