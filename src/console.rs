@@ -41,6 +41,26 @@ pub fn has_focus(ctx: &egui::Context) -> bool {
     ctx.memory(|m| m.focused().map_or(false, |id| id == screen_id() || id == dialog_screen_id()))
 }
 
+/// The biggest screen taken (8K): a console asking for more is broken or hostile, and the two
+/// copies of the screen kept would take gigabytes.
+const MAX_SIDE: usize = 8192;
+const MAX_PIXELS: usize = 8192 * 4608;
+/// A console's clipboard is taken up to this size; a bigger one is passed over as it comes.
+const MAX_CUT_TEXT: usize = 1 << 20;
+
+fn screen_fits(w: usize, h: usize) -> Result<(), String> {
+    if w > MAX_SIDE || h > MAX_SIDE || w * h > MAX_PIXELS {
+        return Err(format!("The console asked for a screen too big to show ({} x {}).", w, h));
+    }
+    Ok(())
+}
+
+/// The most a ZRLE rectangle takes, compressed or not: each pixel at most 4 bytes (a run of
+/// one), plus each 64x64 tile's kind and palette.
+fn zrle_cap(w: usize, h: usize) -> usize {
+    w * h * 4 + w.div_ceil(64) * h.div_ceil(64) * 384 + 65536
+}
+
 const RETRY_AFTER: Duration = Duration::from_secs(3); // a VM's screen goes away for a moment while it reboots
 const MAX_RETRIES: u32 = 10;
 const SCREEN_BG: Color32 = Color32::from_rgb(12, 12, 14);
@@ -324,6 +344,7 @@ fn run(conn: &dyn Connection, vm_ref: &str, shared: &Mutex<Shared>, rx: &mpsc::R
     }
     s.set_read_timeout(Some(Duration::from_secs(15))).map_err(io_err)?;
     let (w, h) = handshake(&mut s)?;
+    screen_fits(w as usize, h as usize)?;
     {
         let mut sh = shared.lock().unwrap();
         sh.screen = Some(Screen::new(w as usize, h as usize));
@@ -987,6 +1008,8 @@ enum Step {
 
 struct Parser {
     rects_left: Option<u16>,
+    /// Bytes still to pass over: a clipboard too big to take.
+    skip: usize,
     zlib: flate2::Decompress, // one zlib stream for the whole connection, as ZRLE requires
     resized: bool,
     /// Some of the screen has come (not only news such as its size).
@@ -1026,13 +1049,27 @@ impl Parser {
     }
 
     fn new() -> Parser {
-        Parser { rects_left: None, zlib: flate2::Decompress::new(true), resized: false, painted: false, this_painted: false, this_moved_only: true }
+        Parser { rects_left: None, skip: 0, zlib: flate2::Decompress::new(true), resized: false, painted: false, this_painted: false, this_moved_only: true }
     }
 
     fn step(&mut self, inb: &mut InBuf, shared: &Mutex<Shared>) -> Result<Step, String> {
+        if self.skip > 0 {
+            let n = inb.avail().len().min(self.skip);
+            if n == 0 {
+                return Ok(Step::NeedMore);
+            }
+            inb.consume(n);
+            self.skip -= n;
+            return Ok(Step::Progress);
+        }
         let a = inb.avail();
         let Some(left) = self.rects_left else {
             let Some(&kind) = a.first() else { return Ok(Step::NeedMore) };
+            if kind == 3 && a.len() >= 8 && be32(&a[4..8]) as usize > MAX_CUT_TEXT {
+                self.skip = be32(&a[4..8]) as usize;
+                inb.consume(8);
+                return Ok(Step::Progress);
+            }
             let need = match kind {
                 0 => 4, // FramebufferUpdate header
                 1 if a.len() >= 6 => 6 + 6 * be16(&a[4..6]) as usize, // colour map: unused with true colour
@@ -1070,10 +1107,18 @@ impl Parser {
         }
         let (x, y, w, h) = (be16(&a[0..2]) as usize, be16(&a[2..4]) as usize, be16(&a[4..6]) as usize, be16(&a[6..8]) as usize);
         let enc = be32(&a[8..12]) as i32;
+        // a picture is inside the screen (or nothing would stop it asking for gigabytes)
+        if !matches!(enc, ENC_DESKTOP_SIZE | ENC_QEMU_KEYS | ENC_POINTER_TYPE) {
+            let (sw, sh) = shared.lock().unwrap().screen.as_ref().map_or((0, 0), |sc| (sc.width, sc.height));
+            if x + w > sw || y + h > sh {
+                return Err("The console sent a picture outside its screen.".into());
+            }
+        }
         let body = match enc {
             ENC_RAW => w * h * 4,
             ENC_COPYRECT => 4,
             ENC_DESKTOP_SIZE | ENC_QEMU_KEYS | ENC_POINTER_TYPE => 0,
+            ENC_ZRLE if a.len() >= 16 && be32(&a[12..16]) as usize > zrle_cap(w, h) => return Err("The console sent a damaged picture.".into()),
             ENC_ZRLE if a.len() >= 16 => 4 + be32(&a[12..16]) as usize,
             ENC_ZRLE => return Ok(Step::NeedMore),
             // (its length shows only by going through its tiles)
@@ -1087,13 +1132,14 @@ impl Parser {
             return Ok(Step::NeedMore);
         }
         let data = &a[12..12 + body];
-        let inflated = if enc == ENC_ZRLE { Some(inflate(&mut self.zlib, &data[4..])?) } else { None };
+        let inflated = if enc == ENC_ZRLE { Some(inflate(&mut self.zlib, &data[4..], zrle_cap(w, h))?) } else { None };
         {
             let mut sh = shared.lock().unwrap();
             match enc {
                 ENC_QEMU_KEYS => sh.scancodes = true,
                 ENC_POINTER_TYPE => sh.absolute = Some(x != 0),
                 ENC_DESKTOP_SIZE => {
+                    screen_fits(w, h)?;
                     sh.screen = Some(Screen::new(w, h));
                     self.resized = true;
                 }
@@ -1108,7 +1154,13 @@ impl Parser {
                                 }
                             }
                         }
-                        ENC_COPYRECT => copy_rect(sc, be16(&data[0..2]) as usize, be16(&data[2..4]) as usize, x, y, w, h),
+                        ENC_COPYRECT => {
+                            let (sx, sy) = (be16(&data[0..2]) as usize, be16(&data[2..4]) as usize);
+                            if sx + w > sc.width || sy + h > sc.height {
+                                return Err("The console sent a picture outside its screen.".into());
+                            }
+                            copy_rect(sc, sx, sy, x, y, w, h)
+                        }
                         ENC_HEXTILE => {
                             hextile(data, w, h, Some((sc, x, y)));
                         }
@@ -1207,13 +1259,18 @@ fn copy_rect(sc: &mut Screen, sx: usize, sy: usize, x: usize, y: usize, w: usize
     }
 }
 
-fn inflate(z: &mut flate2::Decompress, input: &[u8]) -> Result<Vec<u8>, String> {
+/// The rectangle's bytes unpacked: at most `cap` of them (a few compressed bytes can unpack to
+/// gigabytes).
+fn inflate(z: &mut flate2::Decompress, input: &[u8], cap: usize) -> Result<Vec<u8>, String> {
     let bad = || "The console sent a damaged picture.".to_string();
-    let mut out: Vec<u8> = Vec::with_capacity(input.len() * 4 + 4096);
+    let mut out: Vec<u8> = Vec::with_capacity((input.len() * 4 + 4096).min(cap + 1));
     let mut pos = 0;
     loop {
+        if out.len() > cap {
+            return Err(bad());
+        }
         if out.len() == out.capacity() {
-            out.reserve(out.capacity().max(64 * 1024));
+            out.reserve_exact(out.capacity().max(64 * 1024).min(cap + 1 - out.len()).max(1));
         }
         let (in0, out0) = (z.total_in(), out.len());
         z.decompress_vec(&input[pos..], &mut out, flate2::FlushDecompress::Sync).map_err(|_| bad())?;
@@ -2853,6 +2910,61 @@ mod tests {
         assert!(matches!(p.step(&mut inb, &shared).unwrap(), Step::NeedMore));
         inb.data.extend_from_slice(&[9, 0, 8, 8, 8, 0]);
         assert!(matches!(p.step(&mut inb, &shared).unwrap(), Step::UpdateDone));
+    }
+
+    /// Runs every byte through: the first error, or None once all were taken.
+    fn all_of(p: &mut Parser, shared: &Mutex<Shared>, bytes: &[u8]) -> Option<String> {
+        let mut inb = InBuf::default();
+        inb.data.extend_from_slice(bytes);
+        loop {
+            match p.step(&mut inb, shared) {
+                Err(e) => return Some(e),
+                Ok(Step::NeedMore) => return None,
+                Ok(_) => {}
+            }
+        }
+    }
+
+    #[test]
+    fn a_console_cant_make_the_app_take_gigabytes() {
+        assert!(screen_fits(3840, 2160).is_ok() && screen_fits(7680, 4320).is_ok());
+        assert!(screen_fits(65535, 65535).is_err() && screen_fits(8193, 8).is_err());
+        let shared = Mutex::new(Shared::new(Status::Connected, Some(Screen::new(4, 2))));
+        // a raw picture far bigger than the screen: refused at once, not waited for (4 GB)
+        let e = all_of(&mut Parser::new(), &shared, &[0, 0, 0, 1, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0]);
+        assert_eq!(e.as_deref(), Some("The console sent a picture outside its screen."));
+        // one that starts inside and goes past its edge
+        assert!(all_of(&mut Parser::new(), &shared, &[0, 0, 0, 1, 0, 3, 0, 0, 0, 2, 0, 1, 0, 0, 0, 0]).is_some());
+        // a copy from outside the screen
+        assert!(all_of(&mut Parser::new(), &shared, &[0, 0, 0, 1, 0, 0, 0, 0, 0, 2, 0, 1, 0, 0, 0, 1, 0, 3, 0, 1]).is_some());
+        // a new size past 8K
+        let e = all_of(&mut Parser::new(), &shared, &[0, 0, 0, 1, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x21]);
+        assert!(e.unwrap().contains("too big"));
+        assert_eq!(shared.lock().unwrap().screen.as_ref().map(|s| s.width), Some(4), "the screen stays");
+        // a ZRLE picture whose length says more than it can hold
+        assert!(all_of(&mut Parser::new(), &shared, &[0, 0, 0, 1, 0, 0, 0, 0, 0, 4, 0, 2, 0, 0, 0, 16, 0x7f, 0xff, 0xff, 0xff]).is_some());
+        // a few compressed bytes that unpack to megabytes (a zip bomb)
+        let mut z = flate2::write::ZlibEncoder::new(vec![], flate2::Compression::best());
+        z.write_all(&vec![0u8; 8 << 20]).unwrap();
+        let bomb = z.finish().unwrap();
+        let mut m = vec![0, 0, 0, 1, 0, 0, 0, 0, 0, 4, 0, 2, 0, 0, 0, 16];
+        m.extend_from_slice(&(bomb.len() as u32).to_be_bytes());
+        m.extend_from_slice(&bomb);
+        assert_eq!(all_of(&mut Parser::new(), &shared, &m).as_deref(), Some("The console sent a damaged picture."));
+        // a clipboard over the limit is passed over as it comes, and what follows is read
+        let mut p = Parser::new();
+        let big = MAX_CUT_TEXT + 10;
+        let mut m = vec![3, 0, 0, 0];
+        m.extend_from_slice(&(big as u32).to_be_bytes());
+        assert_eq!(all_of(&mut p, &shared, &m), None);
+        for _ in 0..big / 4096 {
+            assert_eq!(all_of(&mut p, &shared, &[b'x'; 4096]), None);
+        }
+        let mut rest = vec![b'x'; big % 4096];
+        rest.extend_from_slice(&[0, 0, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 0, 0, 0, 9, 8, 7, 0]);
+        assert_eq!(all_of(&mut p, &shared, &rest), None);
+        assert_eq!((p.skip, p.update()), (0, Update::Painted));
+        assert!(shared.lock().unwrap().cut_text.is_none());
     }
 
     #[test]
