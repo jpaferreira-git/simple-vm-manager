@@ -463,6 +463,21 @@ impl Node {
         }
         self.children.iter().find_map(|c| c.find(key))
     }
+    /// The keys of this item and of everything under it that can be opened (that has something
+    /// shown inside), for Expand all / Collapse all.
+    fn branches(&self) -> Vec<String> {
+        let mut out = vec![];
+        self.branches_into(&mut out);
+        out
+    }
+    fn branches_into(&self, out: &mut Vec<String>) {
+        if self.children.iter().any(|c| !c.hidden) {
+            out.push(self.key.clone());
+            for c in self.children.iter().filter(|c| !c.hidden) {
+                c.branches_into(out);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -677,6 +692,8 @@ enum Intent {
     AlertRules(u32, &'static str, String, String, Watched),
     Select(String),
     Toggle(String),
+    /// Open (true) or close (false) these items of the tree: Expand all / Collapse all.
+    Unfold(Vec<String>, bool),
     Action(usize),
     AddServer,
     Demo,
@@ -4812,6 +4829,16 @@ impl App {
                         self.expanded.insert(k);
                     }
                 }
+                Intent::Unfold(keys, open) => {
+                    if open {
+                        self.expanded.extend(keys);
+                    } else {
+                        // All servers stays open: what's at the top is still seen
+                        for k in keys.iter().filter(|k| *k != "root") {
+                            self.expanded.remove(k);
+                        }
+                    }
+                }
                 Intent::Action(i) => self.request_action(i, sel),
                 Intent::AddServer => self.dialog = Dialog::AddServer { server: String::new(), user: "root".into(), password: String::new(), error: String::new(), remember: self.keychain != Some(false) },
                 Intent::RescanSr(sid, sr) => self.sr_job(sid, sr, false, ctx),
@@ -5900,23 +5927,41 @@ impl App {
                 }
             });
             ui.add_space(8.0);
-            // Infrastructure | Objects: a two-part switch, the chosen half raised.
-            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
-            ui.painter().rect_filled(r, Rounding::same(7.0), pal.rail);
-            let half = r.width() / 2.0;
-            for (i, (label, objects)) in [("Infrastructure", false), ("Objects", true)].into_iter().enumerate() {
-                let hr = Rect::from_min_size(pos2(r.min.x + i as f32 * half, r.min.y), vec2(half, r.height())).shrink(2.5);
-                let resp = ui.interact(hr, ui.id().with(("view", label)), Sense::click());
-                let on = self.objects_view == objects;
-                if on {
-                    ui.painter().rect(hr, Rounding::same(5.0), pal.surface, Stroke::new(1.0_f32, pal.border));
+            ui.horizontal(|ui| {
+                // Infrastructure | Objects: a two-part switch, the chosen half raised.
+                let (r, _) = ui.allocate_exact_size(vec2(ui.available_width() - 32.0, 28.0), Sense::hover());
+                ui.painter().rect_filled(r, Rounding::same(7.0), pal.rail);
+                let half = r.width() / 2.0;
+                for (i, (label, objects)) in [("Infrastructure", false), ("Objects", true)].into_iter().enumerate() {
+                    let hr = Rect::from_min_size(pos2(r.min.x + i as f32 * half, r.min.y), vec2(half, r.height())).shrink(2.5);
+                    let resp = ui.interact(hr, ui.id().with(("view", label)), Sense::click());
+                    let on = self.objects_view == objects;
+                    if on {
+                        ui.painter().rect(hr, Rounding::same(5.0), pal.surface, Stroke::new(1.0_f32, pal.border));
+                    }
+                    let col = if on || resp.hovered() { pal.ink } else { pal.ink_soft };
+                    ui.painter().text(hr.center(), Align2::CENTER_CENTER, label, FontId::proportional(12.5), col);
+                    if resp.clicked() {
+                        out.push(Intent::View(objects));
+                    }
                 }
-                let col = if on || resp.hovered() { pal.ink } else { pal.ink_soft };
-                ui.painter().text(hr.center(), Align2::CENTER_CENTER, label, FontId::proportional(12.5), col);
-                if resp.clicked() {
-                    out.push(Intent::View(objects));
+                // Expand all while anything is closed, Collapse all once everything is open (not
+                // while searching: everything found is shown open then)
+                let searching = !self.search.trim().is_empty();
+                let (closed, open) = self.unfold_state(tree);
+                // (nothing in the tree at all: shown as Expand all, greyed)
+                let more = !closed.is_empty() || open.is_empty();
+                let enabled = !searching && !(closed.is_empty() && open.is_empty());
+                let resp = unfold_button(ui, &pal, more, enabled);
+                let resp = if searching {
+                    resp.on_hover_text("While searching, everything found is shown open")
+                } else {
+                    resp.on_hover_text(if more { "Expand all" } else { "Collapse all" })
+                };
+                if enabled && resp.clicked() {
+                    out.push(if more { Intent::Unfold(closed, true) } else { Intent::Unfold(open, false) });
                 }
-            }
+            });
         });
         let tree_h = ui.available_height().max(50.0);
         egui::ScrollArea::both().max_height(tree_h).min_scrolled_height(tree_h).auto_shrink([false; 2]).show(ui, |ui| {
@@ -5951,6 +5996,14 @@ impl App {
                 out.push(Intent::AddServer);
             }
         });
+    }
+
+    /// Of the items of `tree` that can be opened: those closed now, and those open (but All
+    /// servers, which Collapse all leaves open).
+    fn unfold_state(&self, tree: &Node) -> (Vec<String>, Vec<String>) {
+        let (closed, mut open): (Vec<String>, Vec<String>) = tree.branches().into_iter().partition(|k| !self.expanded.contains(k));
+        open.retain(|k| k != "root");
+        (closed, open)
     }
 
     fn tree_ui(&self, ui: &mut Ui, node: &Node, depth: usize, out: &mut Vec<Intent>) {
@@ -6192,6 +6245,20 @@ impl App {
                 if ui.button("Connect to Demo Server").clicked() {
                     out.push(Intent::Demo);
                     ui.close_menu();
+                }
+                if node.kind == Kind::Root {
+                    // the whole tree, like the button beside Infrastructure | Objects
+                    let searching = !self.search.trim().is_empty();
+                    let (closed, open) = self.unfold_state(node);
+                    ui.separator();
+                    if ui.add_enabled(!searching && !closed.is_empty(), egui::Button::new("Expand All")).clicked() {
+                        out.push(Intent::Unfold(closed, true));
+                        ui.close_menu();
+                    }
+                    if ui.add_enabled(!searching && !open.is_empty(), egui::Button::new("Collapse All")).clicked() {
+                        out.push(Intent::Unfold(open, false));
+                        ui.close_menu();
+                    }
                 }
             }
             _ => {
@@ -12780,6 +12847,24 @@ fn chevron_button(ui: &mut Ui, pal: &Pal, left: bool) -> egui::Response {
     resp
 }
 
+/// The small button beside Infrastructure | Objects that opens everything in the tree (two
+/// chevrons pointing away from a line) or closes it again (pointing at it).
+fn unfold_button(ui: &mut Ui, pal: &Pal, more: bool, enabled: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(24.0, 28.0), if enabled { Sense::click() } else { Sense::hover() });
+    let p = ui.painter();
+    if enabled && resp.hovered() {
+        p.rect_filled(rect, Rounding::same(5.0), pal.hover);
+    }
+    let c = rect.center();
+    let s = Stroke::new(1.6_f32, if enabled { pal.ink_soft } else { pal.ink_faint });
+    p.line_segment([pos2(c.x - 5.5, c.y), pos2(c.x + 5.5, c.y)], s);
+    let (tip, ends) = if more { (7.5f32, 4.0f32) } else { (3.0f32, 6.5f32) };
+    for d in [-1.0f32, 1.0] {
+        p.add(egui::Shape::line(vec![pos2(c.x - 3.5, c.y + d * ends), pos2(c.x, c.y + d * tip), pos2(c.x + 3.5, c.y + d * ends)], s));
+    }
+    resp
+}
+
 enum RailIcon {
     Icon(IconKind),
     Tool(&'static str),
@@ -13136,6 +13221,24 @@ fn setup_fonts(ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expand_all_opens_only_what_has_something_shown_inside() {
+        let n = |key: &str| Node::new(key.into(), key.into(), IconKind::Folder, Kind::Folder, None, None);
+        let mut root = n("root");
+        let mut pool = n("srv:1");
+        let mut host = n("host:1:a");
+        host.children.push(n("vm:1:a"));
+        pool.children.push(host);
+        pool.children.push(n("host:1:b")); // nothing on it: nothing to open
+        let mut nets = n("folder:1:nets");
+        nets.children.push(n("net:1:a"));
+        nets.hidden = true; // not drawn: not opened either
+        pool.children.push(nets);
+        root.children.push(pool);
+        assert_eq!(root.branches(), vec!["root", "srv:1", "host:1:a"]);
+        assert!(n("root").branches().is_empty());
+    }
 
     #[test]
     fn generalize_commands_run_the_scripts_in_the_repository() {
