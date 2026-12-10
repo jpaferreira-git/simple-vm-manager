@@ -985,6 +985,10 @@ fn order_button(ui: &mut Ui, pal: &Pal, sign: &str, enabled: bool, tip: &str) ->
 
 /// Opens a link in the system's browser.
 pub(super) fn open_url(url: &str) {
+    // (on Windows through cmd, which would take a & in it as a second command)
+    if !crate::update::web_page(url) || url.contains(['&', '|', '<', '>', '^', '%']) {
+        return;
+    }
     #[cfg(target_os = "linux")]
     let _ = std::process::Command::new("xdg-open").arg(url).spawn();
     #[cfg(target_os = "macos")]

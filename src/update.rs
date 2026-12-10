@@ -16,6 +16,13 @@ const PROGRAM: &str = "simple-vm-manager";
 /// page is offered instead).
 pub const ASSET: Option<&str> = if cfg!(all(target_os = "linux", target_arch = "x86_64")) { Some("simple-vm-manager-linux-x86_64.tar.gz") } else { None };
 
+/// A link that may be opened in the browser: a web page over HTTPS, nothing else (a link from a
+/// server or from GitHub's answer could be a file:// or an app's own scheme, which the system
+/// would hand to whatever program takes it).
+pub fn web_page(url: &str) -> bool {
+    url.len() > 8 && url.get(..8).map_or(false, |p| p.eq_ignore_ascii_case("https://")) && !url.chars().any(|c| c.is_whitespace() || c.is_control() || c == '"')
+}
+
 /// A release on GitHub: its version ("1.9.0"), its page, and this platform's file (link, size).
 #[derive(Clone, Debug, Default)]
 pub struct Release {
@@ -139,6 +146,15 @@ pub fn unpack(archive: impl Read, target: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_web_pages_open() {
+        assert!(web_page("https://docs.xenserver.com/en-us/xenserver/8/update"));
+        assert!(web_page("HTTPS://github.com/x/y/releases/tag/v1.33.0"));
+        for u in ["", "https://", "http://example.com", "file:///etc/passwd", "smb://nas/share", "ms-msdt:/id x", "https://a.com/x y", "https://a.com/\"x", "javascript:alert(1)", "ééééééééé"] {
+            assert!(!web_page(u), "{}", u);
+        }
+    }
 
     #[test]
     fn versions() {
