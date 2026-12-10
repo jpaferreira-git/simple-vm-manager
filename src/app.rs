@@ -448,8 +448,8 @@ struct Node {
     /// Shown after the name in a softer colour, and not searched (who's logged in to a connection).
     note: String,
     children: Vec<Node>,
-    /// In the tree but not drawn (Templates and Virtual Networks, on the toolbar's pages instead):
-    /// its pages still open.
+    /// In the tree but not drawn (storage, Templates and Virtual Networks, on the toolbar's pages
+    /// instead): its pages still open.
     hidden: bool,
 }
 
@@ -3204,7 +3204,6 @@ impl App {
                                 self.dialog = Dialog::None;
                             }
                             self.refresh_soon(sid);
-                            self.expanded.insert(format!("folder:{}:srs", sid));
                             if st.make_default {
                                 // (it's in the pool once the pool's read again: its name said here)
                                 self.make_default(sid, sr, Some(st.name.clone()), ctx);
@@ -3282,7 +3281,6 @@ impl App {
                             if let Some(s) = self.server_mut(sid) {
                                 s.next_refresh = Instant::now(); // show it right away
                             }
-                            self.expanded.insert(format!("folder:{}:srs", sid));
                         }
                         Err(e) => {
                             self.job_done(&format!("isolib:{}:{}", sid, lib.name), sid, &server, None, &lib.name, &format!("Couldn't create ISO library '{}': {}", lib.name, e.message()), "Failed");
@@ -4421,10 +4419,7 @@ impl App {
                         match self.shot_show.as_str() {
                             "home" | "iso-library" | "vm-storage" | "new-storage" | "new-storage-inside" | "new-storage-error" => self.select("root".into()),
                             "storage" | "pool" | "pool-details" | "pool-updates" | "pool-updating" | "pool-update-stopped" | "pool-upgrade" | "pool-upgrade-checked" | "pool-upgrade-blocked" | "pool-upgrading" | "pool-upgrade-by-hand" | "status-report" | "root-password" | "pool-actions" | "helper" | "license" | "license-renewed" | "license-changed" | "license-details" | "license-change" => self.select(format!("srv:{}", id)),
-                            "isos" | "iso-disconnect" | "iso-delete" | "iso-describe" | "iso-upload" | "iso-upload-choose" | "iso-upload-web" | "iso-upload-done" | "sr-unmounted" | "sr-detached" | "sr-auto-repair" | "sr-repair-failed" => {
-                                self.expanded.insert(format!("folder:{}:srs", id));
-                                self.select(format!("sr:{}:sr-iso", id));
-                            }
+                            "isos" | "iso-disconnect" | "iso-delete" | "iso-describe" | "iso-upload" | "iso-upload-choose" | "iso-upload-web" | "iso-upload-done" | "sr-unmounted" | "sr-detached" | "sr-auto-repair" | "sr-repair-failed" => self.select(format!("sr:{}:sr-iso", id)),
                             "search" | "logs" => self.select("root".into()),
                             "host-down" => self.select(format!("host:{}:host-b", id)),
                             "host-slow-restart" => {
@@ -4451,10 +4446,7 @@ impl App {
                             "move-vm-local" | "vm-usb" => self.select(format!("vm:{}:vm-mail", id)),
                             // (Web Server: running)
                             "vm-actions" | "console-actions" | "console-actions-windows" => self.select(format!("vm:{}:vm-web", id)),
-                            "sr-shared" | "sr-stuck" | "sr-reconnect" | "sr-reconnect-address" | "sr-reconnect-steps" | "sr-reconnecting" | "sr-reconnected" | "sr-reconnect-held" => {
-                                self.expanded.insert(format!("folder:{}:srs", id));
-                                self.select(format!("sr:{}:sr-nfs", id));
-                            }
+                            "sr-shared" | "sr-stuck" | "sr-reconnect" | "sr-reconnect-address" | "sr-reconnect-steps" | "sr-reconnecting" | "sr-reconnected" | "sr-reconnect-held" => self.select(format!("sr:{}:sr-nfs", id)),
                             "vm-bios" => self.select(format!("vm:{}:vm-db", id)),
                             "objects" => {
                                 self.objects_view = true;
@@ -4716,17 +4708,23 @@ impl App {
                 let vm_node = |v: &VmInfo| Node::new(format!("vm:{}:{}", id, v.rref), Self::vm_text(s, v), Self::vm_icon(s, v), Kind::Vm, Some(id), Some(v.rref.clone()));
                 let mut tpls: Vec<Node> = d.user_templates.iter().map(|t| template_node(id, s, t)).collect();
                 tpls.sort_by_key(|n| n.text.to_lowercase());
-                let sr_node = |x: &SrInfo| Node::new(format!("sr:{}:{}", id, x.rref), x.name.clone(), sr_icon(d, x, self.sr_busy.contains(&x.rref)), Kind::Sr, Some(id), Some(x.rref.clone()));
+                // storage isn't drawn: it's on the VM Storage and ISO Library pages, and on the
+                // server's and the pool's Overview
+                let sr_node = |x: &SrInfo| {
+                    let mut n = Node::new(format!("sr:{}:{}", id, x.rref), x.name.clone(), sr_icon(d, x, self.sr_busy.contains(&x.rref)), Kind::Sr, Some(id), Some(x.rref.clone()));
+                    n.hidden = true;
+                    n
+                };
                 let folder = |what: &str, label: &str, kids: Vec<Node>| {
                     let mut f = Node::new(format!("folder:{}:{}", id, what), format!("{} ({})", label, kids.len()), IconKind::Folder, Kind::Folder, Some(id), Some(what.to_string()));
                     f.children = kids;
-                    // templates and networks have their own pages on the toolbar
-                    f.hidden = what == "tpls" || what == "nets";
+                    // storage, templates and networks have their own pages on the toolbar
+                    f.hidden = matches!(what, "srs" | "tpls" | "nets");
                     f
                 };
-                // Each server holds its VMs and then its own storage (local disks, DVD drives, USB);
-                // the pool holds the VMs that aren't running anywhere, then the shared storage and the
-                // networks, each in a folder.
+                // Each server holds its VMs (and, not drawn, its own storage: local disks, DVD
+                // drives, USB); the pool holds the VMs that aren't running anywhere (and, not drawn,
+                // the shared storage, the templates and the networks, each in a folder).
                 let mut top;
                 if d.is_pool() {
                     let icon = if s.state == ConnState::Reconnecting { IconKind::ServerDown } else { IconKind::Pool };
@@ -12897,11 +12895,13 @@ fn rail_icon(ui: &mut Ui, pal: &Pal, icon: RailIcon, active: bool) -> egui::Resp
 }
 
 /// Keeps only items whose name holds the search text, with the folders above them.
+/// Search: keeps what matches and what holds something shown that matches (what isn't drawn, as
+/// storage, doesn't keep its server in the list).
 fn prune(nodes: &mut Vec<Node>, f: &str) {
     for n in nodes.iter_mut() {
         prune(&mut n.children, f);
     }
-    nodes.retain(|n| !n.children.is_empty() || n.text.to_lowercase().contains(f));
+    nodes.retain(|n| n.children.iter().any(|c| !c.hidden) || n.text.to_lowercase().contains(f));
 }
 
 fn unix_now() -> i64 {
