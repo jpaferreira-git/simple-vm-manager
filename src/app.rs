@@ -563,6 +563,9 @@ enum Dialog {
     AddServer { server: String, user: String, password: String, error: String, remember: bool },
     Confirm { action: usize, sid: u32, vm: String, title: String, text: String },
     Message { title: String, text: String },
+    /// A server showed another certificate than the one it had (pins.rs): its address, the
+    /// certificate pinned and the one shown (SHA-256s). Trust the new one, or not.
+    CertChanged { host: String, old: String, new: String },
     Iso(Box<IsoDialog>),
     NewStorage(Box<StorageDialog>),
     Upload(Box<UploadDialog>),
@@ -3104,6 +3107,12 @@ impl App {
             self.on_wake(now);
         }
         self.last_tick = (now, SystemTime::now());
+        // a server whose certificate changed: asked about once nothing else is open
+        if matches!(self.dialog, Dialog::None) {
+            if let Some((host, old, new)) = crate::pins::changed() {
+                self.dialog = Dialog::CertChanged { host, old, new };
+            }
+        }
         for s in self.servers.iter_mut() {
             if !s.fetching && now >= s.next_refresh && s.state != ConnState::Disconnected {
                 s.fetching = true;
@@ -4477,7 +4486,9 @@ impl App {
                     }
                     self.add_log(id, &host, None, &host, &format!("Couldn't connect to {}: {}", host, msg), "Failed");
                     if !shot {
-                        if e.code == "SESSION_AUTHENTICATION_FAILED" {
+                        if e.code == crate::conn::CERT_CHANGED {
+                            // (Dialog::CertChanged asks about it)
+                        } else if e.code == "SESSION_AUTHENTICATION_FAILED" {
                             self.remove_server(id, false);
                             self.dialog = Dialog::AddServer { server: host, user, password: String::new(), error: msg, remember: self.keychain != Some(false) };
                         } else {
@@ -7095,7 +7106,12 @@ impl App {
                     ],
                 ));
                 let status = format!("{:?}{}", s.state, s.error.as_ref().map(|e| format!(": {}", e)).unwrap_or_default());
-                secs.push(("Connection".into(), vec![row("Connected to", s.conn.hostname()), row("Logged in as", s.conn.username()), row("Status", status)]));
+                let mut c = vec![row("Connected to", s.conn.hostname()), row("Logged in as", s.conn.username()), row("Status", status)];
+                // the certificate it's held to (pins.rs), to compare with the server's own screen
+                if let Some(fp) = crate::pins::pinned(&s.conn.hostname()) {
+                    c.push(row("Certificate (SHA-256)", crate::pins::shown(&fp)));
+                }
+                secs.push(("Connection".into(), c));
                 secs.push(("Resources".into(), vec![row("Storage repositories", d.srs.len().to_string()), row("Networks", d.networks.len().to_string())]));
             }
             Kind::Host => {
@@ -8999,6 +9015,8 @@ impl App {
 
     fn dialogs(&mut self, ctx: &egui::Context) {
         let mut close = false;
+        // from Certificate Changed: the address, and the certificate trusted (None: not trusted)
+        let mut cert: Option<(String, Option<String>)> = None;
         let mut add: Option<(String, String, String, bool)> = None;
         let mut iso: Option<(u32, IsoLibrary)> = None;
         let mut reattach: Option<(u32, String, IsoLibrary)> = None;
@@ -10275,6 +10293,31 @@ impl App {
                     });
                 }
             },
+            Dialog::CertChanged { host, old, new } => {
+                dialog_window(ctx, "Certificate Changed").show(ctx, |ui| {
+                    ui.set_max_width(460.0);
+                    ui.label(egui::RichText::new(format!("{} isn't showing the certificate it had before.", host)).strong());
+                    ui.add_space(4.0);
+                    ui.add(egui::Label::new("Nothing was sent to it. If you renewed its certificate, or reinstalled the server, trust the new one. If not, don't: someone between this computer and the server may be posing as it, to take the password.").wrap());
+                    ui.add_space(6.0);
+                    // (to compare with the server's own, for who wants to)
+                    egui::CollapsingHeader::new(egui::RichText::new("The certificates").size(12.5).color(pal.ink_soft)).id_salt("cert-changed-fps").default_open(false).show(ui, |ui| {
+                        for (what, fp) in [("Before", old.as_str()), ("Now", new.as_str())] {
+                            ui.label(egui::RichText::new(what).size(12.0).color(pal.ink_soft));
+                            ui.label(egui::RichText::new(crate::pins::shown(fp)).font(FontId::monospace(10.5)).color(pal.ink_soft));
+                        }
+                    });
+                    ui.add_space(10.0);
+                    dialog_buttons(ui, |ui| {
+                        if dialog_button(ui, &pal, "check", "Trust the New Certificate", Look::Primary, true) {
+                            cert = Some((host.clone(), Some(new.clone())));
+                        }
+                        if dialog_button(ui, &pal, "close", "Don't Trust It", Look::Plain, true) || ui.input(|i| i.key_pressed(Key::Escape)) {
+                            cert = Some((host.clone(), None));
+                        }
+                    });
+                });
+            }
             Dialog::Message { title, text } => {
                 dialog_window(ctx, title.as_str()).show(ctx, |ui| {
                     ui.set_max_width(420.0);
@@ -10407,6 +10450,24 @@ impl App {
                     let sid = d.sid;
                     self.upgrade_pool(sid, plan, ctx);
                 }
+            }
+        }
+        if let Some((host, trusted)) = cert {
+            close = true;
+            match trusted {
+                Some(fp) => {
+                    crate::pins::trust(&host, &fp);
+                    let sid = self.servers.iter().find(|s| s.conn.hostname().eq_ignore_ascii_case(&host)).map_or(0, |s| s.id);
+                    self.add_log(sid, &host, None, &host, &format!("Trusted {}'s new certificate", host), "Done");
+                    // the servers not connected try again now
+                    for s in self.servers.iter_mut().filter(|s| s.state != ConnState::Connected) {
+                        s.next_refresh = Instant::now();
+                        if s.state == ConnState::Disconnected {
+                            s.state = ConnState::Connecting;
+                        }
+                    }
+                }
+                None => crate::pins::dismiss(&host),
             }
         }
         if close {
@@ -10804,6 +10865,7 @@ impl eframe::App for App {
             self.shot_dialog = true;
             match self.shot_show.as_str() {
                 "add-server" => out.push(Intent::AddServer),
+                "cert-changed" => self.dialog = Dialog::CertChanged { host: "192.168.60.2".into(), old: crate::pins::fingerprint(b"before"), new: crate::pins::fingerprint(b"now") },
                 "confirm" => out.extend(ACTIONS.iter().position(|a| a.confirm && self.can_run(a, &sel)).map(Intent::Action)),
                 "about" => out.push(Intent::About),
                 "sr-detached" | "sr-repair-failed" => out.extend(sel.sid.map(|sid| Intent::RepairSr(sid, "sr-iso".into()))),

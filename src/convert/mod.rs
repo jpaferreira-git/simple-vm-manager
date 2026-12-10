@@ -466,11 +466,10 @@ pub fn base64_decode(text: &str) -> Vec<u8> {
 }
 
 /// An HTTP agent for a source's own server: its certificate is usually its own (self-signed),
-/// and taken as it is, as with the pool's servers.
+/// pinned as first seen, as with the pool's servers (pins.rs).
 pub fn agent(read_secs: u64) -> ureq::Agent {
-    let tls = native_tls::TlsConnector::builder().danger_accept_invalid_certs(true).danger_accept_invalid_hostnames(true).build().expect("TLS");
     ureq::AgentBuilder::new()
-        .tls_connector(std::sync::Arc::new(tls))
+        .tls_connector(crate::pins::PinnedTls::new())
         .timeout_connect(std::time::Duration::from_secs(15))
         .timeout_read(std::time::Duration::from_secs(read_secs))
         .timeout_write(std::time::Duration::from_secs(60))

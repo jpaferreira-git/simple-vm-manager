@@ -328,6 +328,9 @@ fn args_text(args: &[Value]) -> String {
 /// A login's error code when the pool's servers point to a coordinator that doesn't answer; its
 /// address is the detail.
 pub const COORDINATOR_DOWN: &str = "COORDINATOR_DOWN";
+/// A server showed another certificate than the one pinned for its address (pins.rs): the
+/// address, and the message. Nothing was sent; the app asks whether to trust the new one.
+pub const CERT_CHANGED: &str = "CERT_CHANGED";
 /// A server's other_config keys for maintenance mode, as XenCenter writes them: the mark, and the
 /// VMs (uuids, with commas) it moved off, shut down, or suspended.
 const MAINT: &str = "MAINTENANCE_MODE";
@@ -389,6 +392,7 @@ impl ApiError {
             "VM_MISSING_PV_DRIVERS" => "The VM needs its guest tools installed for a clean shut down or suspend.".into(),
             "HOST_NOT_ENOUGH_FREE_MEMORY" => "No server has enough free memory to start the VM.".into(),
             "CONNECTION" => self.details.join(" "),
+            CERT_CHANGED => self.details.get(1).cloned().unwrap_or_else(|| "The server's certificate changed.".into()),
             LOST_CONTACT => format!(
                 "{} stopped answering for {} seconds (it may have lost power), so this was given up on. When it's back, check what's there: the app offers to delete anything it left half made.",
                 self.details.first().map(String::as_str).unwrap_or("The server"),
@@ -1056,7 +1060,9 @@ pub struct RealConnection {
     /// The coordinator's clock offset from UTC as last read: which server, when, the seconds.
     clock: Mutex<Option<(String, Instant, i64)>>,
     id: AtomicU64,
-    tls: Arc<native_tls::TlsConnector>,
+    /// TLS taking the servers' own certificates, each checked against the one pinned for its
+    /// address (pins.rs).
+    tls: Arc<crate::pins::PinnedTls>,
     /// For what's only read (calls named get_…, the records for the charts): it keeps its
     /// connections to the servers open between calls, so the pool's look every 15 s doesn't open
     /// twenty new ones (each a TLS handshake, the Wi-Fi woken each time). What changes something
@@ -1235,14 +1241,8 @@ impl RealConnection {
                 }
             }
         }
-        // Certificates are accepted without the original's prompt in this simpler version.
-        let tls = Arc::new(
-            native_tls::TlsConnector::builder()
-                .danger_accept_invalid_certs(true)
-                .danger_accept_invalid_hostnames(true)
-                .build()
-                .expect("TLS is available"),
-        );
+        // a server's own certificate, pinned as first seen: another one later stops the connection
+        let tls = crate::pins::PinnedTls::new();
         RealConnection {
             port,
             user: user.into(),
@@ -1509,7 +1509,10 @@ impl RealConnection {
                 }
                 t
             }
-            Err(e) => return Err(ApiError::other(e.to_string())),
+            Err(e) => return Err(match crate::pins::in_error(&e) {
+                Some(c) => ApiError { code: CERT_CHANGED.into(), details: vec![c.host.clone(), c.to_string()] },
+                None => ApiError::other(e.to_string()),
+            }),
         };
         let v: Value = serde_json::from_str(&text).map_err(|_| ApiError::other("The server sent an answer this app doesn't understand."))?;
         if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
@@ -4895,6 +4898,15 @@ impl Connection for RealConnection {
 
     fn renew_certificate(&self, host: &str, internal: bool) -> Result<Option<i64>, ApiError> {
         let method = if internal { "host.refresh_server_certificate" } else { "host.reset_server_certificate" };
+        if !internal {
+            // its new certificate is this app's doing: taken and pinned as it comes (at its
+            // address, and at the name this app connects to it by, when it's the coordinator)
+            crate::pins::expect_new(&val_str(&self.call("host.get_address", vec![json!(host)], 30_000)?));
+            let master = self.all("pool", 30_000)?.values().map(|p| s(p, "master")).next().unwrap_or_default();
+            if master == host {
+                crate::pins::expect_new(&self.state.lock().unwrap().host);
+            }
+        }
         match self.call(method, vec![json!(host)], 180_000) {
             Ok(_) => {}
             // it restarts its HTTPS to take the new one: the answer may be lost with it
@@ -5103,7 +5115,10 @@ impl Connection for RealConnection {
         let port = port.unwrap_or(if host == conn_host { self.port } else { DEFAULT_PORT });
         let tcp = tcp_connect(&host, port)?;
         let _ = tcp.set_read_timeout(Some(Duration::from_secs(15)));
-        let mut tls = self.tls.connect(&host, tcp).map_err(|e| ApiError::other(format!("Couldn't open a secure connection for the console ({}).", e)))?;
+        let mut tls = self.tls.open(&host, tcp).map_err(|e| match crate::pins::in_error(&e) {
+            Some(c) => ApiError { code: CERT_CHANGED.into(), details: vec![c.host.clone(), c.to_string()] },
+            None => ApiError::other(format!("Couldn't open a secure connection for the console ({}).", e)),
+        })?;
         let sep = if path.contains('?') { '&' } else { '?' };
         let request = format!("CONNECT {}{}session_id={} HTTP/1.0\r\n\r\n", path, sep, session);
         tls.write_all(request.as_bytes()).and_then(|_| tls.flush()).map_err(|e| ApiError::other(format!("Couldn't ask for the console ({}).", e)))?;
@@ -8133,6 +8148,82 @@ mod tests {
         }
         // a quick call stays a call
         assert!(!runs_as_task("VM.clone", 30_000) && !runs_as_task("task.get_record", 120_000));
+    }
+
+    /// A pretend XAPI over HTTPS on 127.0.0.1 with a certificate made with openssl (one of
+    /// `names`, the one `now` says), answering every call; None without openssl.
+    fn https_xapi(names: &[&str], now: Arc<AtomicU64>) -> Option<u16> {
+        let dir = std::env::temp_dir().join(format!("svm-pins-{}-{}", std::process::id(), names.join("")));
+        std::fs::create_dir_all(&dir).ok()?;
+        let mut ids = vec![];
+        for n in names {
+            let (key, crt) = (dir.join(format!("{}.key", n)), dir.join(format!("{}.crt", n)));
+            let ok = std::process::Command::new("openssl")
+                .args(["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=127.0.0.1", "-keyout"])
+                .arg(&key)
+                .arg("-out")
+                .arg(&crt)
+                .stderr(std::process::Stdio::null())
+                .status()
+                .ok()?
+                .success();
+            if !ok {
+                return None;
+            }
+            ids.push(native_tls::Identity::from_pkcs8(&std::fs::read(&crt).ok()?, &std::fs::read(&key).ok()?).ok()?);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let l = std::net::TcpListener::bind("127.0.0.1:0").ok()?;
+        let port = l.local_addr().ok()?.port();
+        std::thread::spawn(move || {
+            for s in l.incoming().flatten() {
+                let acceptor = native_tls::TlsAcceptor::new(ids[now.load(Ordering::Relaxed) as usize].clone()).unwrap();
+                let Ok(mut t) = acceptor.accept(s) else { continue };
+                let mut req = vec![];
+                let mut b = [0u8; 4096];
+                while let Ok(n) = t.read(&mut b) {
+                    req.extend_from_slice(&b[..n]);
+                    let text = String::from_utf8_lossy(&req).to_string();
+                    if let Some(i) = text.find("\r\n\r\n") {
+                        let len = text.lines().find_map(|l| l.to_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0))).unwrap_or(0);
+                        if req.len() >= i + 4 + len || n == 0 {
+                            break;
+                        }
+                    }
+                    if n == 0 {
+                        break;
+                    }
+                }
+                let body = r#"{"jsonrpc":"2.0","result":"OpaqueRef:x","id":1}"#;
+                let _ = write!(t, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                let _ = t.shutdown();
+            }
+        });
+        Some(port)
+    }
+
+    #[test]
+    fn a_server_showing_another_certificate_is_refused() {
+        let now = Arc::new(AtomicU64::new(0));
+        let Some(port) = https_xapi(&["a", "b"], now.clone()) else {
+            eprintln!("skipped: needs openssl");
+            return;
+        };
+        crate::pins::forget("127.0.0.1");
+        let c = RealConnection::new(&format!("127.0.0.1:{}", port), "root", "x");
+        assert_eq!(val_str(&c.call("VM.get_uuid", vec![json!("OpaqueRef:vm")], 10_000).unwrap()), "OpaqueRef:x", "the first certificate is taken");
+        let first = crate::pins::pinned("127.0.0.1").expect("pinned");
+        // the server now shows another one: nothing is sent, and the owner is asked
+        now.store(1, Ordering::Relaxed);
+        let e = c.call("VM.get_uuid", vec![json!("OpaqueRef:vm")], 10_000).unwrap_err();
+        assert_eq!(e.code, CERT_CHANGED, "{:?}", e);
+        assert!(e.message().contains("posing as it"), "{}", e.message());
+        let (host, old, new) = crate::pins::changed().filter(|c| c.0 == "127.0.0.1").expect("asked about");
+        assert_eq!((host.as_str(), old.as_str()), ("127.0.0.1", first.as_str()));
+        // trusted: it works again
+        crate::pins::trust(&host, &new);
+        assert!(c.call("VM.get_uuid", vec![json!("OpaqueRef:vm")], 10_000).is_ok());
+        crate::pins::forget("127.0.0.1");
     }
 
     #[test]
