@@ -304,6 +304,25 @@ pub struct Fix {
     pub names: Vec<String>,
 }
 
+impl Fix {
+    /// Whether `real`, an object's own name in the pool, is the one this fix showed for it: the
+    /// fix comes from the pool's other_config, and what's done is what was shown, or nothing. As
+    /// the Helper VM words them (advisor_checks in svm-helper.py): the VM ("autostart"), "VM
+    /// (ISO)" ("eject"), "VM: snapshot (N days old)" (`real` is "VM: snapshot"), "disk (size,
+    /// on storage)".
+    pub fn names_it(&self, shown: &str, real: &str) -> bool {
+        match self.action.as_str() {
+            "autostart" => shown == real,
+            _ => shown.starts_with(&format!("{} (", real)),
+        }
+    }
+
+    /// Each object with the name it was shown by; None when they don't pair up.
+    pub fn pairs(&self) -> Option<Vec<(&str, &str)>> {
+        (self.uuids.len() == self.names.len()).then(|| self.uuids.iter().map(String::as_str).zip(self.names.iter().map(String::as_str)).collect())
+    }
+}
+
 /// The Advisor's checklist, as the Helper VM left it in the pool.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Advice {
@@ -484,6 +503,23 @@ pub fn update_ref() -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fix_does_only_what_it_showed() {
+        let f = |action: &str, names: &[&str]| Fix { action: action.into(), uuids: names.iter().map(|_| "u".to_string()).collect(), names: names.iter().map(|n| n.to_string()).collect() };
+        assert!(f("autostart", &["Plex"]).names_it("Plex", "Plex"));
+        assert!(!f("autostart", &["Plex"]).names_it("Plex", "dc01"));
+        assert!(f("eject", &["Plex (ubuntu.iso)"]).names_it("Plex (ubuntu.iso)", "Plex"));
+        assert!(!f("eject", &["Plex (ubuntu.iso)"]).names_it("Plex (ubuntu.iso)", "Ple"));
+        assert!(f("delete_snapshots", &[]).names_it("Plex: before update (40 days old)", "Plex: before update"));
+        assert!(!f("delete_snapshots", &[]).names_it("Plex: before update (40 days old)", "dc01: before update"));
+        assert!(f("delete_disks", &[]).names_it("no name (20 GB, on Local storage)", "no name"));
+        assert!(!f("delete_disks", &[]).names_it("old disk (20 GB, on Local storage)", "dc01 C:"));
+        let mut odd = f("delete_disks", &["a (1 GB, on x)"]);
+        odd.uuids.push("u2".into());
+        assert_eq!(odd.pairs(), None, "a uuid without its name");
+        assert_eq!(f("eject", &["Plex (x.iso)"]).pairs(), Some(vec![("u", "Plex (x.iso)")]));
+    }
 
     #[test]
     fn settings_round_trip_and_defaults() {

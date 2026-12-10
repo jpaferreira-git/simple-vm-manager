@@ -706,10 +706,11 @@ pub trait Connection: Send + Sync {
     /// Asks the Helper VM for `what` ("advice": the Advisor's check now; "test": a test alert),
     /// as asked at `now`: it answers within its next minute.
     fn helper_ask(&self, what: &str, now: i64) -> Result<(), ApiError>;
-    /// One of the Advisor's fixes (see advisor_page.rs) on the objects with those uuids: "autostart"
+    /// One of the Advisor's fixes (see advisor_page.rs) on the objects with its uuids: "autostart"
     /// (VMs start with their server), "eject" (their DVD drive emptied), "delete_snapshots",
-    /// "delete_disks" (disks no VM uses). Each object is checked again first. What was done.
-    fn advisor_fix(&self, action: &str, uuids: &[String]) -> Result<String, ApiError>;
+    /// "delete_disks" (disks no VM uses). Each object is checked again first, and left alone
+    /// unless it still has the name the Advisor showed for it. What was done.
+    fn advisor_fix(&self, fix: &crate::helper::Fix) -> Result<String, ApiError>;
     /// The Helper VM's settings, as the pool keeps them ("" when there are none).
     fn helper_settings(&self) -> Result<String, ApiError>;
     /// Saves them; then each VM (`autostart`: VM, on) starts with its server by itself or not:
@@ -4937,17 +4938,26 @@ impl Connection for RealConnection {
         Ok(text)
     }
 
-    fn advisor_fix(&self, action: &str, uuids: &[String]) -> Result<String, ApiError> {
+    fn advisor_fix(&self, fix: &crate::helper::Fix) -> Result<String, ApiError> {
         let t = 30_000;
+        let action = fix.action.as_str();
+        let pairs = fix.pairs().ok_or_else(|| ApiError::other("The Advisor's fix is damaged: ask it to check again."))?;
         let mut done = 0;
-        for u in uuids {
+        for &(u, shown) in &pairs {
+            let name = |class: &str, r: &str| -> Result<String, ApiError> { Ok(val_str(&self.call(&format!("{}.get_name_label", class), vec![json!(r)], t)?)) };
             match action {
                 "autostart" => {
                     let vm = val_str(&self.call("VM.get_by_uuid", vec![json!(u)], t)?);
+                    if !fix.names_it(shown, &name("VM", &vm)?) {
+                        continue;
+                    }
                     self.edit_vm(&vm, &VmChange::AutoPowerOn(true))?;
                 }
                 "eject" => {
                     let vm = val_str(&self.call("VM.get_by_uuid", vec![json!(u)], t)?);
+                    if !fix.names_it(shown, &name("VM", &vm)?) {
+                        continue;
+                    }
                     for vbd in self.call("VM.get_VBDs", vec![json!(vm)], t)?.as_array().cloned().unwrap_or_default() {
                         if val_str(&self.call("VBD.get_type", vec![vbd.clone()], t)?) == "CD" && !self.call("VBD.get_empty", vec![vbd.clone()], t)?.as_bool().unwrap_or(true) {
                             self.call("VBD.eject", vec![vbd], 120_000)?;
@@ -4960,6 +4970,11 @@ impl Connection for RealConnection {
                     if !self.call("VM.get_is_a_snapshot", vec![json!(snap)], t)?.as_bool().unwrap_or(false) {
                         continue;
                     }
+                    let of = val_str(&self.call("VM.get_snapshot_of", vec![json!(snap)], t)?);
+                    let vm = self.call_raw("VM.get_name_label", vec![json!(of)], t).map(|v| val_str(&v)).unwrap_or_default();
+                    if !fix.names_it(shown, &format!("{}: {}", vm, name("VM", &snap)?)) {
+                        continue;
+                    }
                     self.delete_snapshot(&snap)?;
                 }
                 "delete_disks" => {
@@ -4969,13 +4984,17 @@ impl Connection for RealConnection {
                     if used || self.call("VDI.get_is_a_snapshot", vec![json!(vdi)], t)?.as_bool().unwrap_or(true) {
                         continue;
                     }
+                    let own = name("VDI", &vdi)?;
+                    if !fix.names_it(shown, if own.is_empty() { "no name" } else { &own }) {
+                        continue;
+                    }
                     self.call("VDI.destroy", vec![json!(vdi)], 300_000)?;
                 }
                 _ => return Err(ApiError::other(format!("Not something this app can fix: {}", action))),
             }
             done += 1;
         }
-        Ok(format!("{} of {}", done, uuids.len()))
+        Ok(format!("{} of {}", done, pairs.len()))
     }
 
     fn helper_ask(&self, what: &str, now: i64) -> Result<(), ApiError> {
@@ -7790,7 +7809,8 @@ impl Connection for DemoConnection {
         }
         Ok(())
     }
-    fn advisor_fix(&self, action: &str, uuids: &[String]) -> Result<String, ApiError> {
+    fn advisor_fix(&self, fix: &crate::helper::Fix) -> Result<String, ApiError> {
+        let (action, uuids) = (fix.action.as_str(), &fix.uuids);
         said(&format!("advisor fix: {}", action), &uuids.iter().map(|u| json!(u)).collect::<Vec<_>>());
         demo_work(600);
         let mut d = self.data.lock().unwrap();
@@ -8067,6 +8087,35 @@ mod tests {
         }
         // a quick call stays a call
         assert!(!runs_as_task("VM.clone", 30_000) && !runs_as_task("task.get_record", 120_000));
+    }
+
+    #[test]
+    fn an_advisor_fix_does_only_what_it_showed() {
+        let c = RealConnection::new("127.0.0.1", "root", "x");
+        let log: Arc<Mutex<Vec<(String, Vec<Value>)>>> = Default::default();
+        let l = log.clone();
+        *c.fake.lock().unwrap() = Some(Arc::new(move |method: &str, args: &[Value]| -> Result<Value, ApiError> {
+            l.lock().unwrap().push((method.to_string(), args.to_vec()));
+            let a0 = args.first().map(val_str).unwrap_or_default();
+            Ok(match method {
+                "VDI.get_by_uuid" => json!(format!("OpaqueRef:{}", a0)),
+                "VDI.get_VBDs" => json!([]),
+                "VDI.get_is_a_snapshot" => json!(false),
+                "VDI.get_name_label" if a0 == "OpaqueRef:d-1" => json!("old disk"),
+                "VDI.get_name_label" => json!("dc01 C:"),
+                m if m.starts_with("Async.") => json!("OpaqueRef:task"),
+                "task.get_status" => json!("success"),
+                "task.get_record" => json!({ "status": "success", "result": "" }),
+                _ => Value::Null,
+            })
+        }));
+        // the pool's note says two old disks; the second is really dc01's
+        let fix = crate::helper::Fix { action: "delete_disks".into(), uuids: vec!["d-1".into(), "d-2".into()], names: vec!["old disk (20 GB, on Local storage)".into(), "spare (8 GB, on Local storage)".into()] };
+        assert_eq!(c.advisor_fix(&fix).unwrap(), "1 of 2");
+        let gone: Vec<String> = log.lock().unwrap().iter().filter(|(m, _)| m.ends_with("VDI.destroy")).map(|(_, a)| val_str(&a[0])).collect();
+        assert_eq!(gone, vec!["OpaqueRef:d-1"]);
+        let damaged = crate::helper::Fix { names: vec![], ..fix };
+        assert!(c.advisor_fix(&damaged).is_err(), "uuids without the names shown for them");
     }
 
     #[test]

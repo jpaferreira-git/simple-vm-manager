@@ -373,8 +373,7 @@ impl App {
         let v = self.helper.entry(sid).or_default();
         v.fixing = Some(id);
         v.fix_note = None;
-        let (action, uuids) = (fix.action.clone(), fix.uuids.clone());
-        self.helper_job(sid, Did::Fixed, Some(text), move |c| c.advisor_fix(&action, &uuids), ctx);
+        self.helper_job(sid, Did::Fixed, Some(text), move |c| c.advisor_fix(&fix), ctx);
     }
 
     /// The Helper tab of pool `sel`.
