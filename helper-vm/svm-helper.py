@@ -279,15 +279,22 @@ def log(text):
         print(text, flush=True)
     path = os.path.join(STATE_DIR, "helper.log")
     try:
-        with open(path, "a") as f:
+        with open_here(path, "a") as f:
             f.write(line + "\n")
         if os.path.getsize(path) > 1024 * 1024:
             with open(path) as f:
                 lines = f.readlines()
-            with open(path, "w") as f:
+            with open_here(path, "w") as f:
                 f.writelines(lines[len(lines) // 2:])
     except OSError:
         pass
+
+
+def open_here(path, mode):
+    """A file opened for writing without following a link in its place: setup, as root, writes
+    in the helper's folder too, where the helper's user could leave a link to a file of root's."""
+    flags = {"a": os.O_APPEND, "w": os.O_TRUNC}[mode] | os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW
+    return os.fdopen(os.open(path, flags, 0o660), mode)
 
 
 def log_tail(n=20):
@@ -309,7 +316,7 @@ def load_json(path, default):
 
 def save_json(path, data, mode=0o660):
     tmp = path + ".new"
-    with open(tmp, "w") as f:
+    with open_here(tmp, "w") as f:
         json.dump(data, f, indent=1, sort_keys=True)
     os.chmod(tmp, mode)
     os.replace(tmp, path)
@@ -879,11 +886,20 @@ class Claude:
             return self.fail("Claude Code isn't installed for the helper (sudo svm-helper setup)")
         home = tempfile.mkdtemp(prefix="svm-claude-")
         env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": home, "LANG": "C.UTF-8", "CLAUDE_CODE_OAUTH_TOKEN": self.token, "DISABLE_AUTOUPDATER": "1"}
+        who = {}
+        if os.geteuid() == 0:  # setup trying the token: Claude Code is the helper's user's, so it runs as that user, never as root
+            try:
+                u = pwd.getpwnam(USER)
+            except KeyError:
+                u = None
+            if u:
+                os.chown(home, u.pw_uid, u.pw_gid)
+                who = {"user": u.pw_uid, "group": u.pw_gid, "extra_groups": []}
         args = [binary, "-p", "--output-format", "json", "--tools", "", "--no-session-persistence", "--strict-mcp-config", "--disable-slash-commands", "--system-prompt", system, "--effort", effort]
         if self.cli_model:
             args += ["--model", self.cli_model]
         try:
-            r = subprocess.run(args, input=prompt, capture_output=True, text=True, timeout=900, env=env, cwd=home)
+            r = subprocess.run(args, input=prompt, capture_output=True, text=True, timeout=900, env=env, cwd=home, **who)
         except subprocess.TimeoutExpired:
             return self.fail("Claude Code took too long")
         except OSError as e:
@@ -1405,7 +1421,8 @@ def heartbeat(look, started, force=False):
     st = look.state
     adv = load_json(state_path("advice"), {})
     test = load_json(state_path("test"), {})
-    fresh = max(adv.get("at", 0), test.get("at", 0), load_json(state_path("update"), {}).get("at", 0)) > st.get("beat_at", 0) or st.get("beat_version") != VERSION
+    upd = update_result()
+    fresh = max(adv.get("at", 0), test.get("at", 0), upd.get("at", 0)) > st.get("beat_at", 0) or st.get("beat_version") != VERSION
     if not force and not fresh and look.now - st.get("beat_at", 0) < 300:
         return
     st["beat_at"], st["beat_version"] = look.now, VERSION
@@ -1428,7 +1445,6 @@ def heartbeat(look, started, force=False):
     }
     if test:
         news["test"] = test
-    upd = load_json(state_path("update"), {})
     if upd:
         news["update"] = upd
     try:
@@ -2143,8 +2159,17 @@ def request_record(pool_rec):
     return v if isinstance(v, dict) else {}
 
 
-UPDATE_REF = re.compile(r"main|v\d+\.\d+\.\d+")
+UPDATE_REF = re.compile(r"v\d+\.\d+\.\d+")  # a released version: never a branch
 UPDATER = os.path.join(APP_DIR, "update.sh")  # run as root by svm-helper-update.service
+# where update.sh (as root) leaves how an update went: a folder of root's, which the helper reads
+UPDATE_DONE = os.path.join(os.environ.get("SVM_HELPER_UPDATES", "/var/lib/svm-helper-update"), "update.json")
+
+
+def update_result():
+    """How the last update went. update.sh before 2.5.0 left it in the helper's own folder: the
+    one that updates to this version does, once."""
+    done = [d for d in (load_json(UPDATE_DONE, {}), load_json(state_path("update"), {})) if d]
+    return max(done, key=lambda d: d.get("at") if isinstance(d.get("at"), (int, float)) else 0) if done else {}
 
 
 def can_update():
@@ -3410,7 +3435,7 @@ def install_claude_code():
     """Claude Code installed (or brought up to date) for the helper's user, in its own folder."""
     os.makedirs(CLAUDE_HOME, exist_ok=True)
     u = pwd.getpwnam(USER)
-    os.chown(CLAUDE_HOME, u.pw_uid, u.pw_gid)
+    os.chown(CLAUDE_HOME, u.pw_uid, u.pw_gid, follow_symlinks=False)  # a link there stays the helper's own
     subprocess.run(["runuser", "-u", USER, "--", "env", "HOME=" + CLAUDE_HOME, "bash", "-c", "curl -fsSL https://claude.ai/install.sh | bash"], check=True, capture_output=True, timeout=900, cwd=CLAUDE_HOME)
     if not claude_bin():
         raise PoolError("it installed, but its command isn't where it should be")
@@ -3575,7 +3600,7 @@ def cmd_setup(args):
         die("Stopped. What was answered is kept; run 'sudo svm-helper setup' to go on.")
     except Exception as e:
         try:
-            with open(os.path.join(STATE_DIR, "setup-error.log"), "a") as f:
+            with open_here(os.path.join(STATE_DIR, "setup-error.log"), "a") as f:
                 f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + traceback.format_exc() + "\n")
         except OSError:
             pass

@@ -646,6 +646,51 @@ class Advisor(unittest.TestCase):
             if os.path.exists(request):
                 os.remove(request)
 
+    def test_an_update_is_a_release_and_root_answers_in_its_own_folder(self):
+        self.assertIsNone(h.UPDATE_REF.fullmatch("main"))  # a branch moves: only a tag
+        real = h.UPDATE_DONE
+        h.UPDATE_DONE = os.path.join(TMP, "updates", "update.json")
+        os.makedirs(os.path.dirname(h.UPDATE_DONE), exist_ok=True)
+        old = h.state_path("update")
+        try:
+            self.assertEqual(h.update_result(), {})
+            h.save_json(old, {"ref": "v1.32.1", "at": 100, "ok": True})  # by update.sh before 2.5.0
+            self.assertEqual(h.update_result()["ref"], "v1.32.1")
+            h.save_json(h.UPDATE_DONE, {"ref": "v1.33.0", "at": 200, "ok": False})
+            self.assertEqual(h.update_result()["ref"], "v1.33.0")
+        finally:
+            h.UPDATE_DONE = real
+            for p in (old, os.path.join(TMP, "updates", "update.json")):
+                if os.path.exists(p):
+                    os.remove(p)
+
+    def test_no_write_goes_through_a_link_in_the_helpers_folder(self):
+        # setup runs as root and writes in this folder too: a link the helper's user left there
+        # must not take root's write to another file
+        target = os.path.join(TMP, "roots-own-file")
+        with open(target, "w") as f:
+            f.write("root's\n")
+        log = os.path.join(h.STATE_DIR, "helper.log")
+        kept = log + ".kept"
+        if os.path.exists(log):
+            os.replace(log, kept)
+        state = h.state_path("linked")
+        try:
+            os.symlink(target, log)
+            h.log("a line")
+            os.symlink(target, state + ".new")
+            with self.assertRaises(OSError):
+                h.save_json(state, {"x": 1})
+            with self.assertRaises(OSError):
+                h.open_here(log, "a")
+            self.assertEqual(open(target).read(), "root's\n")
+        finally:
+            for p in (log, state + ".new"):
+                if os.path.lexists(p):
+                    os.remove(p)
+            if os.path.exists(kept):
+                os.replace(kept, log)
+
     def test_claude_words_them(self):
         checks = [{"id": "clocks", "topic": "servers", "status": "bad", "title": "Clock off: godofredo (4 min)", "note": "English note", "objects": ["godofredo (4 min)"]}, {"id": "memory", "topic": "servers", "status": "ok", "title": "Every server has memory to spare", "note": "", "objects": []}]
         answer = 'Aqui está:\n```json\n{"checks": {"clocks": {"title": "Relógio errado: godofredo (4 min)", "note": "Ligue o NTP."}, "memory": {"title": "Todos têm memória"}, "nope": {"title": "x"}}, "more": [{"topic": "vms", "status": "warn", "title": "dc01 tem 1 vCPU só", "note": "..."}, {"topic": "elsewhere", "status": "warn", "title": "ignored"}]}\n```'

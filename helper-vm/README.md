@@ -109,7 +109,10 @@ Setup offers three ways for the helper to use Claude:
   such a copy is left alone. A copy's source must be `https://` or a plain server address.
 - It can't install anything itself. When the app asks for an update, it leaves the version in its
   folder, and `svm-helper-update.service` (`update.sh`, as root) installs it: only a released
-  version of this repository, through the same `setup.sh`.
+  version of this repository (a tag, never a branch), through the same `setup.sh`. Root moves
+  the request out of the helper's folder before it reads it and answers in a folder of its own,
+  and setup never follows a link there or runs Claude Code as root, so the helper's user can't
+  point root at another file.
 - While you sign in to Claude, setup serves that one page, at a random link, and stops when
   you're done. The token stays on the VM: the page only says whether it worked.
 - The pool's password, and Claude's token or API key, are in `/etc/svm-helper/secrets.json`,
