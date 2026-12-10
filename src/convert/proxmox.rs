@@ -429,7 +429,8 @@ pub fn ssh_spawn(host: &str, user: &str, password: &str, remote: &str) -> Result
     if let Some(k) = known {
         c.arg("-o").arg(format!("UserKnownHostsFile={}", k));
     }
-    c.arg("-l").arg(user).arg(host).arg(remote);
+    // (after "--", an address starting with "-" can't be taken for one of ssh's options)
+    c.arg("-l").arg(user).arg("--").arg(host).arg(remote);
     c.env("SSH_ASKPASS", exe).env("SSH_ASKPASS_REQUIRE", "force").env(ASKPASS, "1").env(ASKPASS_SECRET, password);
     if std::env::var_os("DISPLAY").is_none() {
         c.env("DISPLAY", ":0");

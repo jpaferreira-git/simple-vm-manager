@@ -287,6 +287,9 @@ pub struct HelperPoll {
 /// given (see helper-vm's copy service).
 pub const HELPER_VM_KEY: &str = "svm-helper-vm";
 pub const COPY_JOB: &str = "svm-copy";
+/// The copy's secret's other_config key naming its task (with COPY_JOB there too: the proof that
+/// this app asked for it, see `helper_copy_start`).
+pub const COPY_FOR_TASK: &str = "svm-copy-task";
 pub const COPY_CLAIMED: &str = "svm-copy-claimed";
 pub const COPY_ERROR: &str = "svm-copy-error";
 

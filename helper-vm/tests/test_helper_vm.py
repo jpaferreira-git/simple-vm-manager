@@ -215,27 +215,112 @@ class Copies(unittest.TestCase):
         finally:
             os.environ["PATH"] = old
 
-    def test_each_copy_is_claimed_once(self):
-        tasks = {
-            "T1": {"status": "pending", "other_config": {"svm-copy": json.dumps({"kind": "http"})}},
-            "T2": {"status": "pending", "other_config": {"svm-copy": "{}", "svm-copy-claimed": "other"}},
-            "T3": {"status": "success", "other_config": {"svm-copy": "{}"}},
-            "T4": {"status": "pending", "other_config": {}},
-        }
-
+    @staticmethod
+    def pretend_pool(tasks, secrets):
+        """XenAPI's task and secret calls on these tasks (ref: record) and secrets (uuid: other_config)."""
         def add(ref, k, v):
             if k in tasks[ref]["other_config"]:
                 raise Exception("MAP_DUPLICATE_KEY")
             tasks[ref]["other_config"][k] = v
 
+        def by_uuid(u):
+            if u not in secrets:
+                raise Exception("UUID_INVALID")
+            return "OpaqueRef:" + u
+
         x = NS()
         x.task = NS()
         x.task.get_all_records = lambda: tasks
         x.task.add_to_other_config = add
+        x.task.get_uuid = lambda ref: tasks[ref]["uuid"]
+        x.secret = NS()
+        x.secret.get_by_uuid = by_uuid
+        x.secret.get_other_config = lambda ref: secrets[ref[len("OpaqueRef:"):]]
+        return x
+
+    @staticmethod
+    def asked(task_uuid, job):
+        """A task as Simple VM Manager makes it: its job, and the job's secret naming the task and
+        holding the job word for word."""
+        text = json.dumps(job)
+        return {"uuid": task_uuid, "status": "pending", "other_config": {"svm-copy": text}}, {"svm-copy-task": task_uuid, "svm-copy": text}
+
+    JOB = {"v": 2, "kind": "ssh", "host": "pve.lan", "port": 22, "user": "root", "command": "cat /dev/x", "size": 5, "vdi": "vdi-1", "secret": "s-1", "address": "", "format": "raw"}
+
+    def test_each_copy_is_claimed_once(self):
+        t1, s1 = self.asked("t-1", self.JOB)
+        tasks = {
+            "T1": t1,
+            "T2": {"uuid": "t-2", "status": "pending", "other_config": {"svm-copy": "{}", "svm-copy-claimed": "other"}},
+            "T3": {"uuid": "t-3", "status": "success", "other_config": {"svm-copy": "{}"}},
+            "T4": {"uuid": "t-4", "status": "pending", "other_config": {}},
+        }
+        x = self.pretend_pool(tasks, {"s-1": s1})
         got = h.claim_copies(x, "svm-helper", {})
-        self.assertEqual(got, [("T1", {"kind": "http"})])
+        self.assertEqual(got, [("T1", self.JOB)])
         self.assertEqual(tasks["T1"]["other_config"]["svm-copy-claimed"], "svm-helper")
         self.assertEqual(h.claim_copies(x, "another", {}), [])
+
+    def test_a_copy_the_app_didnt_ask_for_is_left_alone(self):
+        # anyone logged in to the pool can make a task with a job in it, but not the secret that
+        # proves the app asked for it
+        own, own_secret = self.asked("t-1", self.JOB)
+        evil = dict(self.JOB, vdi="the-domain-controller", url="https://evil.example/disk.raw", kind="http", secret="s-1")
+        tasks = {
+            # no secret at all
+            "A": {"uuid": "t-a", "status": "pending", "other_config": {"svm-copy": json.dumps(dict(self.JOB, secret="s-none"))}},
+            # the app's real secret, but for another task
+            "B": {"uuid": "t-b", "status": "pending", "other_config": {"svm-copy": json.dumps(evil)}},
+            # the app's task, its job changed after the app wrote it
+            "C": own,
+        }
+        tasks["C"]["other_config"]["svm-copy"] = json.dumps(dict(self.JOB, vdi="the-domain-controller"))
+        x = self.pretend_pool(tasks, {"s-1": own_secret})
+        refused = set()
+        self.assertEqual(h.claim_copies(x, "svm-helper", {}, refused), [])
+        self.assertEqual(refused, {"A", "B", "C"})
+        self.assertTrue(all("svm-copy-claimed" not in t["other_config"] for t in tasks.values()), "none claimed")
+
+    def test_a_job_that_isnt_one_is_left_alone(self):
+        bad = [
+            dict(self.JOB, host="-oKnownHostsCommand=/bin/sh -c id"),  # an ssh option, not a server
+            dict(self.JOB, host="pve.lan; reboot"),
+            dict(self.JOB, user="-oProxyCommand=x"),
+            dict(self.JOB, port="22 -oX=y"),
+            dict(self.JOB, kind="http", url="http://esxi.lan/folder/x-flat.vmdk"),  # not https
+            dict(self.JOB, kind="file"),
+            dict(self.JOB, vdi=""),
+        ]
+        for job in bad:
+            self.assertIsNotNone(h.job_problem(job), job)
+        self.assertIsNone(h.job_problem(self.JOB))
+        self.assertIsNone(h.job_problem(dict(self.JOB, host="[fe80::1%eth0]")))
+        self.assertIsNone(h.job_problem({"kind": "http", "url": "https://esxi.lan/folder/a-flat.vmdk?dcPath=ha-datacenter&dsName=ds1", "user": "root", "size": 1, "vdi": "v", "secret": "s"}))
+        # even with the app's proof (a pool operator could write one)
+        for i, job in enumerate(bad):
+            t, sec = self.asked("t-%d" % i, dict(job, secret="s-%d" % i))
+            x = self.pretend_pool({"T": t}, {"s-%d" % i: sec})
+            self.assertEqual(h.claim_copies(x, "svm-helper", {}), [], job)
+
+    def test_ssh_never_takes_the_address_for_an_option(self):
+        # what open_source runs: the address after "--"
+        bin_dir = os.path.join(TMP, "bin-args")
+        os.makedirs(bin_dir, exist_ok=True)
+        fake = os.path.join(bin_dir, "ssh")
+        said = os.path.join(TMP, "ssh-args")
+        with open(fake, "w") as f:
+            f.write('#!/bin/sh\nprintf "%%s\\n" "$@" > %s\necho 0\n' % said)
+        os.chmod(fake, 0o755)
+        old = os.environ["PATH"]
+        os.environ["PATH"] = bin_dir + os.pathsep + old
+        try:
+            src, size, end = h.open_source(dict(self.JOB, size=0), "secret")
+            end()
+        finally:
+            os.environ["PATH"] = old
+        with open(said) as f:
+            args = f.read().splitlines()
+        self.assertEqual(args[-3:], ["--", "pve.lan", "cat /dev/x"])
 
 
 class Logic(unittest.TestCase):

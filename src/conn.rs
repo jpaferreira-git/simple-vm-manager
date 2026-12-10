@@ -4784,12 +4784,24 @@ impl Connection for RealConnection {
             let vdi_uuid = val_str(&self.call("VDI.get_uuid", vec![json!(vdi)], t)?);
             let task = self.call("task.create", vec![json!(label), json!("A disk copy for the Helper VM (Simple VM Manager)")], t)?.as_str().unwrap_or_default().to_string();
             let mut j = job.clone();
-            j["v"] = json!(1);
+            j["v"] = json!(2);
             j["vdi"] = json!(vdi_uuid);
             j["secret"] = json!(secret_uuid);
             j["address"] = json!(address.unwrap_or(""));
             j["format"] = json!("raw");
-            if let Err(e) = self.call("task.add_to_other_config", vec![json!(task), json!(crate::convert::COPY_JOB), json!(j.to_string())], t) {
+            let text = j.to_string();
+            let handed = (|| -> Result<(), ApiError> {
+                // The proof that this app asked for the copy: anyone logged in to the pool may make a
+                // task and write in it, even with a read-only role, but only a pool operator (or
+                // above) may make or change a secret. So the copy's secret names its task and holds
+                // its job word for word, and the Helper VM takes no copy without that.
+                let task_uuid = val_str(&self.call("task.get_uuid", vec![json!(task)], t)?);
+                self.call("secret.add_to_other_config", vec![json!(secret), json!(crate::convert::COPY_FOR_TASK), json!(task_uuid)], t)?;
+                self.call("secret.add_to_other_config", vec![json!(secret), json!(crate::convert::COPY_JOB), json!(text)], t)?;
+                self.call("task.add_to_other_config", vec![json!(task), json!(crate::convert::COPY_JOB), json!(text)], t)?;
+                Ok(())
+            })();
+            if let Err(e) = handed {
                 let _ = self.call("task.destroy", vec![json!(task)], t);
                 return Err(e);
             }
@@ -8055,6 +8067,39 @@ mod tests {
         }
         // a quick call stays a call
         assert!(!runs_as_task("VM.clone", 30_000) && !runs_as_task("task.get_record", 120_000));
+    }
+
+    #[test]
+    fn a_helper_copy_comes_with_its_proof() {
+        let c = RealConnection::new("127.0.0.1", "root", "x");
+        let log: Arc<Mutex<Vec<(String, Vec<Value>)>>> = Default::default();
+        let l = log.clone();
+        *c.fake.lock().unwrap() = Some(Arc::new(move |method: &str, args: &[Value]| -> Result<Value, ApiError> {
+            l.lock().unwrap().push((method.to_string(), args.to_vec()));
+            Ok(match method {
+                "secret.create" => json!("OpaqueRef:secret"),
+                "secret.get_uuid" => json!("s-1"),
+                "VDI.get_uuid" => json!("v-1"),
+                "task.create" => json!("OpaqueRef:task"),
+                "task.get_uuid" => json!("t-1"),
+                _ => Value::Null,
+            })
+        }));
+        let job = json!({ "kind": "ssh", "host": "pve.lan", "port": 22, "user": "root", "command": "cat /dev/x", "size": 5 });
+        let (task, secret) = c.helper_copy_start("OpaqueRef:vdi", None, &job, "s3cret", "dc01 disk 1").unwrap();
+        assert_eq!((task.as_str(), secret.as_str()), ("OpaqueRef:task", "OpaqueRef:secret"));
+        let log = log.lock().unwrap();
+        let writes: Vec<(String, String, String)> = log.iter().filter(|(m, _)| m.ends_with("add_to_other_config")).map(|(m, a)| (m.clone(), val_str(&a[1]), val_str(&a[2]))).collect();
+        // the secret names the task and holds the job word for word, before the task has the job
+        // (the Helper VM takes no copy without that: anyone logged in may write in a task)
+        assert_eq!(writes.len(), 3, "{:?}", writes);
+        assert_eq!((writes[0].0.as_str(), writes[0].1.as_str(), writes[0].2.as_str()), ("secret.add_to_other_config", "svm-copy-task", "t-1"));
+        assert_eq!((writes[1].0.as_str(), writes[1].1.as_str()), ("secret.add_to_other_config", "svm-copy"));
+        assert_eq!((writes[2].0.as_str(), writes[2].1.as_str()), ("task.add_to_other_config", "svm-copy"));
+        assert_eq!(writes[1].2, writes[2].2);
+        let j: Value = serde_json::from_str(&writes[2].2).unwrap();
+        assert_eq!((j["v"].as_i64(), s(&j, "secret").as_str(), s(&j, "vdi").as_str(), s(&j, "host").as_str()), (Some(2), "s-1", "v-1", "pve.lan"));
+        assert!(!writes[2].2.contains("s3cret"), "the password is only the secret's value");
     }
 
     #[test]
