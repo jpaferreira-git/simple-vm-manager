@@ -6,7 +6,9 @@
 //! page. Nothing of it is on the servers.
 //!
 //! It and this app talk through the pool's other_config:
-//! - "svm-helper": its settings, set in a pool's Helper tab (JSON; `Settings`);
+//! - "svm-helper": its settings, set in a pool's Helper tab (JSON; `Settings`), each alert
+//!   channel's token and address in a XAPI secret they name (only pool operators and up read a
+//!   secret; any user of the pool reads other_config);
 //! - "svm-helper-vm": its heartbeat, every five minutes (`VmStatus`);
 //! - "svm-helper-advice": the Advisor's checklist (`Advice`);
 //! - "svm-helper-request": what this app asks of it, {"advice": when, "test": when};
@@ -26,6 +28,51 @@ pub const REQUEST_KEY: &str = "svm-helper-request";
 /// What the owner said about the Advisor's checks.
 pub const NOTES_KEY: &str = "svm-helper-notes";
 
+/// In the settings: the uuid of the XAPI secret with each channel's token and address.
+pub const CHANNELS_SECRET: &str = "channels_secret";
+/// The first Helper VM that reads them there (an older one, only in the settings themselves).
+pub const HIDES_FROM: &str = "2.5.0";
+
+/// The secret the settings name, if any.
+pub fn channels_secret(text: &str) -> Option<String> {
+    serde_json::from_str::<Value>(text).ok().map(|v| s(&v, CHANNELS_SECRET)).filter(|u| !u.is_empty())
+}
+
+/// The settings with each channel's token and address from their secret (`hidden`): one typed in
+/// the settings themselves (by an older app) is newer, and stays. As svm-helper.py's with_hidden.
+pub fn with_hidden(text: &str, hidden: &str) -> String {
+    let Ok(Value::Object(mut all)) = serde_json::from_str::<Value>(text) else { return text.to_string() };
+    let hidden = serde_json::from_str::<Value>(hidden).ok().and_then(|v| v.as_object().cloned()).unwrap_or_default();
+    let shown = all.get("channels").and_then(|c| c.as_object()).cloned().unwrap_or_default();
+    let mut out = Map::new();
+    for k in shown.keys().chain(hidden.keys()) {
+        let mut c = hidden.get(k).and_then(|c| c.as_object()).cloned().unwrap_or_default();
+        for (kk, vv) in shown.get(k).and_then(|c| c.as_object()).cloned().unwrap_or_default() {
+            if kk == "on" || !(vv.is_null() || vv.as_str() == Some("")) {
+                c.insert(kk, vv);
+            }
+        }
+        out.insert(k.clone(), Value::Object(c));
+    }
+    all.insert("channels".into(), Value::Object(out));
+    Value::Object(all).to_string()
+}
+
+/// (the settings with only each channel's on or off and no secret named, each channel's token and
+/// address): as the pool keeps them for a Helper VM from HIDES_FROM.
+pub fn split_hidden(text: &str) -> (String, String) {
+    let Ok(Value::Object(mut all)) = serde_json::from_str::<Value>(text) else { return (text.to_string(), "{}".into()) };
+    all.remove(CHANNELS_SECRET);
+    let (mut shown, mut hidden) = (Map::new(), Map::new());
+    for (k, c) in all.get("channels").and_then(|c| c.as_object()).cloned().unwrap_or_default() {
+        let mut c = c.as_object().cloned().unwrap_or_default();
+        shown.insert(k.clone(), json!({ "on": c.remove("on").and_then(|o| o.as_bool()).unwrap_or(false) }));
+        hidden.insert(k, Value::Object(c));
+    }
+    all.insert("channels".into(), Value::Object(shown));
+    (Value::Object(all).to_string(), Value::Object(hidden).to_string())
+}
+
 /// The Helper VM's version this app's own version comes with (helper-vm/svm-helper.py's VERSION, at
 /// this app's tag): an older one is offered an update to it.
 pub const LATEST: &str = "2.5.0";
@@ -41,9 +88,11 @@ pub fn about_url() -> String {
     format!("https://github.com/{}/tree/main/helper-vm#readme", crate::update::REPO)
 }
 
-/// The commands that set it up, in a Linux VM's terminal (Debian, Ubuntu, Fedora, Rocky, Arch).
+/// The commands that set it up, in a Linux VM's terminal (Debian, Ubuntu, Fedora, Rocky, Arch):
+/// this version's, from its tag (which doesn't move, unlike main), as root.
 pub fn setup_commands() -> [String; 2] {
-    [format!("wget -O setup.sh https://raw.githubusercontent.com/{}/main/helper-vm/setup.sh", crate::update::REPO), "sudo bash setup.sh".to_string()]
+    let tag = format!("v{}", env!("CARGO_PKG_VERSION"));
+    [format!("wget -O setup.sh https://raw.githubusercontent.com/{}/{}/helper-vm/setup.sh", crate::update::REPO, tag), format!("sudo SVM_HELPER_REF={} bash setup.sh", tag)]
 }
 
 /// Where alerts can go: on or off, its address (or Telegram's bot token), and a second field
@@ -304,6 +353,25 @@ pub struct Fix {
     pub names: Vec<String>,
 }
 
+impl Fix {
+    /// Whether `real`, an object's own name in the pool, is the one this fix showed for it: the
+    /// fix comes from the pool's other_config, and what's done is what was shown, or nothing. As
+    /// the Helper VM words them (advisor_checks in svm-helper.py): the VM ("autostart"), "VM
+    /// (ISO)" ("eject"), "VM: snapshot (N days old)" (`real` is "VM: snapshot"), "disk (size,
+    /// on storage)".
+    pub fn names_it(&self, shown: &str, real: &str) -> bool {
+        match self.action.as_str() {
+            "autostart" => shown == real,
+            _ => shown.starts_with(&format!("{} (", real)),
+        }
+    }
+
+    /// Each object with the name it was shown by; None when they don't pair up.
+    pub fn pairs(&self) -> Option<Vec<(&str, &str)>> {
+        (self.uuids.len() == self.names.len()).then(|| self.uuids.iter().map(String::as_str).zip(self.names.iter().map(String::as_str)).collect())
+    }
+}
+
 /// The Advisor's checklist, as the Helper VM left it in the pool.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Advice {
@@ -478,12 +546,56 @@ pub fn update_ref() -> Result<String, String> {
     if latest != own && has_latest(&latest)? {
         return Ok(latest);
     }
-    Err(format!("its version {} isn't on GitHub yet: it comes out with the next release of Simple VM Manager.", LATEST))
+    Err(format!("version {} comes out with the next release of Simple VM Manager (it isn't on GitHub yet).", LATEST))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn where_alerts_go_is_kept_in_a_secret() {
+        let mut x = Settings::default();
+        x.telegram = Channel { on: true, url: "123:abc".into(), extra: "-100".into() };
+        x.ntfy = Channel { on: false, url: "https://ntfy.sh/x".into(), extra: String::new() };
+        let (shown, hidden) = split_hidden(&x.to_json());
+        assert!(!shown.contains("123:abc") && !shown.contains("ntfy.sh"), "{}", shown);
+        assert!(Settings::parse(&shown).telegram.on && !Settings::parse(&shown).ntfy.on);
+        assert!(hidden.contains("123:abc") && !hidden.contains("\"on\""), "{}", hidden);
+        // the pool's settings name their secret; read back with it, they're as they were
+        let mut kept: Value = serde_json::from_str(&shown).unwrap();
+        kept[CHANNELS_SECRET] = json!("sec-1");
+        let kept = kept.to_string();
+        assert_eq!(channels_secret(&kept).as_deref(), Some("sec-1"));
+        assert_eq!(channels_secret(&x.to_json()), None);
+        let back = Settings::parse(&with_hidden(&kept, &hidden));
+        assert_eq!((back.telegram, back.ntfy), (x.telegram.clone(), x.ntfy.clone()));
+        // a token an older app typed in the settings is the newer one
+        let mut older: Value = serde_json::from_str(&kept).unwrap();
+        older["channels"]["telegram"]["token"] = json!("456:def");
+        older["channels"]["telegram"]["chat"] = json!("");
+        let back = Settings::parse(&with_hidden(&older.to_string(), &hidden));
+        assert_eq!((back.telegram.url.as_str(), back.telegram.extra.as_str()), ("456:def", "-100"));
+        // no secret to read (a user who may not): the channels, without their tokens
+        assert_eq!(Settings::parse(&with_hidden(&kept, "")).telegram, Channel { on: true, url: String::new(), extra: String::new() });
+    }
+
+    #[test]
+    fn a_fix_does_only_what_it_showed() {
+        let f = |action: &str, names: &[&str]| Fix { action: action.into(), uuids: names.iter().map(|_| "u".to_string()).collect(), names: names.iter().map(|n| n.to_string()).collect() };
+        assert!(f("autostart", &["Plex"]).names_it("Plex", "Plex"));
+        assert!(!f("autostart", &["Plex"]).names_it("Plex", "dc01"));
+        assert!(f("eject", &["Plex (ubuntu.iso)"]).names_it("Plex (ubuntu.iso)", "Plex"));
+        assert!(!f("eject", &["Plex (ubuntu.iso)"]).names_it("Plex (ubuntu.iso)", "Ple"));
+        assert!(f("delete_snapshots", &[]).names_it("Plex: before update (40 days old)", "Plex: before update"));
+        assert!(!f("delete_snapshots", &[]).names_it("Plex: before update (40 days old)", "dc01: before update"));
+        assert!(f("delete_disks", &[]).names_it("no name (20 GB, on Local storage)", "no name"));
+        assert!(!f("delete_disks", &[]).names_it("old disk (20 GB, on Local storage)", "dc01 C:"));
+        let mut odd = f("delete_disks", &["a (1 GB, on x)"]);
+        odd.uuids.push("u2".into());
+        assert_eq!(odd.pairs(), None, "a uuid without its name");
+        assert_eq!(f("eject", &["Plex (x.iso)"]).pairs(), Some(vec![("u", "Plex (x.iso)")]));
+    }
 
     #[test]
     fn settings_round_trip_and_defaults() {

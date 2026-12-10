@@ -279,15 +279,22 @@ def log(text):
         print(text, flush=True)
     path = os.path.join(STATE_DIR, "helper.log")
     try:
-        with open(path, "a") as f:
+        with open_here(path, "a") as f:
             f.write(line + "\n")
         if os.path.getsize(path) > 1024 * 1024:
             with open(path) as f:
                 lines = f.readlines()
-            with open(path, "w") as f:
+            with open_here(path, "w") as f:
                 f.writelines(lines[len(lines) // 2:])
     except OSError:
         pass
+
+
+def open_here(path, mode):
+    """A file opened for writing without following a link in its place: setup, as root, writes
+    in the helper's folder too, where the helper's user could leave a link to a file of root's."""
+    flags = {"a": os.O_APPEND, "w": os.O_TRUNC}[mode] | os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW
+    return os.fdopen(os.open(path, flags, 0o660), mode)
 
 
 def log_tail(n=20):
@@ -309,7 +316,7 @@ def load_json(path, default):
 
 def save_json(path, data, mode=0o660):
     tmp = path + ".new"
-    with open(tmp, "w") as f:
+    with open_here(tmp, "w") as f:
         json.dump(data, f, indent=1, sort_keys=True)
     os.chmod(tmp, mode)
     os.replace(tmp, path)
@@ -633,13 +640,80 @@ class Pool:
             conn.close()
 
 
-def read_settings(x, pool_ref):
-    """What the app's Helper tab sets: where alerts go, and the rest (JSON in the pool)."""
+# In the settings: the uuid of the XAPI secret that holds each channel's token and address. Any
+# user of the pool can read its other_config; only a pool operator (or above) a secret.
+CHANNELS_SECRET = "channels_secret"
+
+
+def raw_settings(x, pool_ref):
     try:
         v = json.loads(x.pool.get_other_config(pool_ref).get(SETTINGS_KEY, "") or "{}")
         return v if isinstance(v, dict) else {}
     except Exception:
         return {}
+
+
+def read_settings(x, pool_ref):
+    """What the app's Helper tab sets: where alerts go, and the rest (JSON in the pool), with the
+    channels' tokens and addresses from their secret."""
+    v = raw_settings(x, pool_ref)
+    uuid = v.get(CHANNELS_SECRET)
+    if uuid:
+        try:
+            hidden = json.loads(x.secret.get_value(x.secret.get_by_uuid(uuid)))
+        except Exception as e:
+            log("couldn't read where alerts go (its secret): %s" % short_error(e))
+            hidden = {}
+        v["channels"] = with_hidden(v.get("channels"), hidden)
+    return v
+
+
+def with_hidden(channels, hidden):
+    """The channels, their tokens and addresses from the secret: one typed in other_config (by an
+    app before 1.33) is newer, and stays."""
+    channels = channels if isinstance(channels, dict) else {}
+    hidden = hidden if isinstance(hidden, dict) else {}
+    out = {}
+    for k in set(channels) | set(hidden):
+        c = dict(hidden[k]) if isinstance(hidden.get(k), dict) else {}
+        for kk, vv in (channels.get(k) if isinstance(channels.get(k), dict) else {}).items():
+            if kk == "on" or vv not in ("", None):
+                c[kk] = vv
+        out[k] = c
+    return out
+
+
+def split_hidden(settings):
+    """(the settings with only each channel's on or off, each channel's token and address)."""
+    public = {k: v for k, v in settings.items() if k != CHANNELS_SECRET}
+    chans, hidden = {}, {}
+    for k, c in (settings.get("channels") or {}).items():
+        c = c if isinstance(c, dict) else {}
+        chans[k] = {"on": bool(c.get("on"))}
+        hidden[k] = {kk: vv for kk, vv in c.items() if kk != "on"}
+    public["channels"] = chans
+    return public, hidden
+
+
+def plain_tokens(settings):
+    """Whether a channel's token or address is in other_config itself (as an app before 1.33 and a
+    helper before 2.5 left it), where any user of the pool can read it."""
+    return any(vv not in ("", None) for c in (settings.get("channels") or {}).values() if isinstance(c, dict) for kk, vv in c.items() if kk != "on")
+
+
+def write_settings(x, pool_ref, settings):
+    """The settings saved in the pool: each channel's token and address in a new XAPI secret, the
+    old one taken away once the settings name the new one."""
+    old = raw_settings(x, pool_ref).get(CHANNELS_SECRET)
+    public, hidden = split_hidden(settings)
+    ref = x.secret.create({"value": json.dumps(hidden, sort_keys=True), "other_config": {"svm-helper": "where the Helper VM's alerts go"}})
+    public[CHANNELS_SECRET] = x.secret.get_uuid(ref)
+    write_other_config(x, "pool", pool_ref, SETTINGS_KEY, json.dumps(public, sort_keys=True))
+    if old and old != public[CHANNELS_SECRET]:
+        try:
+            x.secret.destroy(x.secret.get_by_uuid(old))
+        except Exception:
+            pass
 
 
 def write_other_config(x, cls, ref, key, value):
@@ -879,11 +953,20 @@ class Claude:
             return self.fail("Claude Code isn't installed for the helper (sudo svm-helper setup)")
         home = tempfile.mkdtemp(prefix="svm-claude-")
         env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": home, "LANG": "C.UTF-8", "CLAUDE_CODE_OAUTH_TOKEN": self.token, "DISABLE_AUTOUPDATER": "1"}
+        who = {}
+        if os.geteuid() == 0:  # setup trying the token: Claude Code is the helper's user's, so it runs as that user, never as root
+            try:
+                u = pwd.getpwnam(USER)
+            except KeyError:
+                u = None
+            if u:
+                os.chown(home, u.pw_uid, u.pw_gid)
+                who = {"user": u.pw_uid, "group": u.pw_gid, "extra_groups": []}
         args = [binary, "-p", "--output-format", "json", "--tools", "", "--no-session-persistence", "--strict-mcp-config", "--disable-slash-commands", "--system-prompt", system, "--effort", effort]
         if self.cli_model:
             args += ["--model", self.cli_model]
         try:
-            r = subprocess.run(args, input=prompt, capture_output=True, text=True, timeout=900, env=env, cwd=home)
+            r = subprocess.run(args, input=prompt, capture_output=True, text=True, timeout=900, env=env, cwd=home, **who)
         except subprocess.TimeoutExpired:
             return self.fail("Claude Code took too long")
         except OSError as e:
@@ -1021,6 +1104,13 @@ class Look:
         self.master = self.pool_rec.get("master")
         self.hosts = self.x.host.get_all_records()
         self.settings = read_settings(self.x, self.pool_ref)
+        if plain_tokens(raw_settings(self.x, self.pool_ref)):
+            # (left by an older app or helper: moved where only pool operators and up read it)
+            try:
+                write_settings(self.x, self.pool_ref, self.settings)
+                log("where alerts go (tokens, addresses) is now in a XAPI secret, out of the pool's other_config")
+            except Exception as e:
+                log("couldn't move where alerts go into a XAPI secret: %s" % short_error(e))
         self.claude = Claude(conf, secrets)
         state["settings"] = self.settings
         state["pool_name"] = self.pool_name
@@ -1405,7 +1495,8 @@ def heartbeat(look, started, force=False):
     st = look.state
     adv = load_json(state_path("advice"), {})
     test = load_json(state_path("test"), {})
-    fresh = max(adv.get("at", 0), test.get("at", 0), load_json(state_path("update"), {}).get("at", 0)) > st.get("beat_at", 0) or st.get("beat_version") != VERSION
+    upd = update_result()
+    fresh = max(adv.get("at", 0), test.get("at", 0), upd.get("at", 0)) > st.get("beat_at", 0) or st.get("beat_version") != VERSION
     if not force and not fresh and look.now - st.get("beat_at", 0) < 300:
         return
     st["beat_at"], st["beat_version"] = look.now, VERSION
@@ -1428,7 +1519,6 @@ def heartbeat(look, started, force=False):
     }
     if test:
         news["test"] = test
-    upd = load_json(state_path("update"), {})
     if upd:
         news["update"] = upd
     try:
@@ -2143,8 +2233,17 @@ def request_record(pool_rec):
     return v if isinstance(v, dict) else {}
 
 
-UPDATE_REF = re.compile(r"main|v\d+\.\d+\.\d+")
+UPDATE_REF = re.compile(r"v\d+\.\d+\.\d+")  # a released version: never a branch
 UPDATER = os.path.join(APP_DIR, "update.sh")  # run as root by svm-helper-update.service
+# where update.sh (as root) leaves how an update went: a folder of root's, which the helper reads
+UPDATE_DONE = os.path.join(os.environ.get("SVM_HELPER_UPDATES", "/var/lib/svm-helper-update"), "update.json")
+
+
+def update_result():
+    """How the last update went. update.sh before 2.5.0 left it in the helper's own folder: the
+    one that updates to this version does, once."""
+    done = [d for d in (load_json(UPDATE_DONE, {}), load_json(state_path("update"), {})) if d]
+    return max(done, key=lambda d: d.get("at") if isinstance(d.get("at"), (int, float)) else 0) if done else {}
 
 
 def can_update():
@@ -2961,7 +3060,7 @@ def setup_alerts(n, total, x, pool_ref, pool_name):
         now_level = int(settings.get("min_priority", 3))
         i = ui.pick("Which alerts reach you?", ["Critical and major only", "Warnings too (recommended)", "Everything, information too"], levels.index(now_level) if now_level in levels else 1)
         settings["min_priority"] = levels[i]
-    write_other_config(x, "pool", pool_ref, SETTINGS_KEY, json.dumps(settings, sort_keys=True))
+    write_settings(x, pool_ref, settings)
     ui.ok("Saved in the pool (Simple VM Manager's Helper tab shows the same)")
     if sends(settings):
         res = ui.spin("Sending a test alert", lambda: send(settings, "Hello from the Helper VM", "Alerts from your pool will reach you here.", 5, pool_name))
@@ -3410,7 +3509,7 @@ def install_claude_code():
     """Claude Code installed (or brought up to date) for the helper's user, in its own folder."""
     os.makedirs(CLAUDE_HOME, exist_ok=True)
     u = pwd.getpwnam(USER)
-    os.chown(CLAUDE_HOME, u.pw_uid, u.pw_gid)
+    os.chown(CLAUDE_HOME, u.pw_uid, u.pw_gid, follow_symlinks=False)  # a link there stays the helper's own
     subprocess.run(["runuser", "-u", USER, "--", "env", "HOME=" + CLAUDE_HOME, "bash", "-c", "curl -fsSL https://claude.ai/install.sh | bash"], check=True, capture_output=True, timeout=900, cwd=CLAUDE_HOME)
     if not claude_bin():
         raise PoolError("it installed, but its command isn't where it should be")
@@ -3575,7 +3674,7 @@ def cmd_setup(args):
         die("Stopped. What was answered is kept; run 'sudo svm-helper setup' to go on.")
     except Exception as e:
         try:
-            with open(os.path.join(STATE_DIR, "setup-error.log"), "a") as f:
+            with open_here(os.path.join(STATE_DIR, "setup-error.log"), "a") as f:
                 f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + traceback.format_exc() + "\n")
         except OSError:
             pass

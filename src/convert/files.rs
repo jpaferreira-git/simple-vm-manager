@@ -76,7 +76,7 @@ pub fn read_file(path: &Path) -> Result<Vec<SourceVm>, String> {
             let xml = std::fs::read_to_string(path).map_err(|e| format!("{}: {}", path.display(), e))?;
             let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
             parse_ovf(&xml, &path.display().to_string(), &file_name(path), &mut |href| {
-                let p = dir.join(href);
+                let p = disk::inside(&dir, href)?;
                 let len = std::fs::metadata(&p).map(|m| m.len()).ok()?;
                 Some((DiskAt::File(p), len))
             })

@@ -1,0 +1,26 @@
+# Once a month, a pull request for each kind of dependency that has newer versions: the Rust
+# crates, the Helper VM's Python packages (helper-vm/requirements.txt) and the build's actions.
+# Security fixes come as soon as they are known. Nothing merges by itself.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      crates:
+        patterns: ["*"]
+  - package-ecosystem: pip
+    directory: /helper-vm
+    schedule:
+      interval: monthly
+    groups:
+      helper:
+        patterns: ["*"]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]

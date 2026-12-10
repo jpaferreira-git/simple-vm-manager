@@ -424,6 +424,9 @@ fn owner_ui(ui: &mut Ui, pal: &Pal, sid: u32, c: &Check, v: &super::helper_page:
 #[allow(clippy::too_many_arguments)]
 fn fix_ui(ui: &mut Ui, pal: &Pal, sid: u32, c: &Check, f: &Fix, v: &super::helper_page::HelperView, d: Option<&PoolData>, out: &mut Vec<Intent>) {
     let (label, question, deletes) = fix_words(f);
+    if question.is_some() && f.pairs().map_or(true, |p| p.is_empty()) {
+        return; // its objects and their names don't pair up: nothing to ask about
+    }
     let asking_id = egui::Id::new(("advisor-confirm", sid, c.id.as_str()));
     let asking = ui.data(|x| x.get_temp::<bool>(asking_id)).unwrap_or(false);
     let busy = v.fixing.is_some();

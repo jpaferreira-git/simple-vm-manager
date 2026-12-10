@@ -563,6 +563,9 @@ enum Dialog {
     AddServer { server: String, user: String, password: String, error: String, remember: bool },
     Confirm { action: usize, sid: u32, vm: String, title: String, text: String },
     Message { title: String, text: String },
+    /// A server showed another certificate than the one it had (pins.rs): its address, the
+    /// certificate pinned and the one shown (SHA-256s). Trust the new one, or not.
+    CertChanged { host: String, old: String, new: String },
     Iso(Box<IsoDialog>),
     NewStorage(Box<StorageDialog>),
     Upload(Box<UploadDialog>),
@@ -1399,8 +1402,9 @@ impl App {
         let mut on: Vec<&HostInfo> = x.links.iter().filter(|l| l.1).filter_map(|l| d.host(&l.0)).filter(|h| h.is_up()).collect();
         on.sort_by_key(|h| h.is_master);
         let order = on.iter().map(|h| if h.is_master && d.is_pool() { format!("{} (the coordinator, last)", h.name) } else { h.name.clone() }).collect();
-        // a share mounted as files (NFS, SMB, ISO libraries) is let go of by hand on a server
-        let command = matches!(x.kind.as_str(), "nfs" | "iso" | "smb" | "cifs").then(|| format!("umount -f -l /run/sr-mount/{}", x.uuid));
+        // a share mounted as files (NFS, SMB, ISO libraries) is let go of by hand on a server (as
+        // root: only for a uuid that is one, never other text typed on its shell)
+        let command = (matches!(x.kind.as_str(), "nfs" | "iso" | "smb" | "cifs") && crate::reconnect::is_uuid(&x.uuid)).then(|| format!("umount -f -l /run/sr-mount/{}", x.uuid));
         let consoles = d.hosts.iter().filter(|h| !h.control_domain.is_empty()).map(|h| (h.rref.clone(), (h.control_domain.clone(), format!("XenServer {}", h.version)))).collect();
         let conn = self.server(dl.sid).map(|s| s.conn.clone());
         ReconnectView { found: true, users, stuck, order, busy: self.sr_busy.contains(&x.rref) && !self.reconnects.contains_key(&x.rref), command, consoles, conn }
@@ -1564,13 +1568,14 @@ impl App {
     /// Downloads the new version into this copy's place, in the background.
     fn install_update(&mut self, ctx: &egui::Context) {
         let Dialog::Update(d) = &mut self.dialog else { return };
-        let (Some(exe), Some((url, size))) = (d.exe.clone(), d.release.download.clone()) else { return };
+        let (Some(exe), Some((url, size)), Some(sig)) = (d.exe.clone(), d.release.download.clone(), d.release.signature.clone()) else { return };
+        let version = d.release.version.clone();
         let t = Arc::new(Transfer::default());
         d.transfer = Some(t.clone());
         d.error = None;
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let result = update::install(&url, size, &exe, &t).map(|_| exe);
+            let result = update::install(&url, &sig, &version, size, &exe, &t).map(|_| exe);
             let _ = tx.send(Msg::UpdateInstalled { result });
             ctx.request_repaint();
         });
@@ -3103,6 +3108,12 @@ impl App {
             self.on_wake(now);
         }
         self.last_tick = (now, SystemTime::now());
+        // a server whose certificate changed: asked about once nothing else is open
+        if matches!(self.dialog, Dialog::None) {
+            if let Some((host, old, new)) = crate::pins::changed() {
+                self.dialog = Dialog::CertChanged { host, old, new };
+            }
+        }
         for s in self.servers.iter_mut() {
             if !s.fetching && now >= s.next_refresh && s.state != ConnState::Disconnected {
                 s.fetching = true;
@@ -4476,7 +4487,9 @@ impl App {
                     }
                     self.add_log(id, &host, None, &host, &format!("Couldn't connect to {}: {}", host, msg), "Failed");
                     if !shot {
-                        if e.code == "SESSION_AUTHENTICATION_FAILED" {
+                        if e.code == crate::conn::CERT_CHANGED {
+                            // (Dialog::CertChanged asks about it)
+                        } else if e.code == "SESSION_AUTHENTICATION_FAILED" {
                             self.remove_server(id, false);
                             self.dialog = Dialog::AddServer { server: host, user, password: String::new(), error: msg, remember: self.keychain != Some(false) };
                         } else {
@@ -7094,7 +7107,12 @@ impl App {
                     ],
                 ));
                 let status = format!("{:?}{}", s.state, s.error.as_ref().map(|e| format!(": {}", e)).unwrap_or_default());
-                secs.push(("Connection".into(), vec![row("Connected to", s.conn.hostname()), row("Logged in as", s.conn.username()), row("Status", status)]));
+                let mut c = vec![row("Connected to", s.conn.hostname()), row("Logged in as", s.conn.username()), row("Status", status)];
+                // the certificate it's held to (pins.rs), to compare with the server's own screen
+                if let Some(fp) = crate::pins::pinned(&s.conn.hostname()) {
+                    c.push(row("Certificate (SHA-256)", crate::pins::shown(&fp)));
+                }
+                secs.push(("Connection".into(), c));
                 secs.push(("Resources".into(), vec![row("Storage repositories", d.srs.len().to_string()), row("Networks", d.networks.len().to_string())]));
             }
             Kind::Host => {
@@ -8998,6 +9016,8 @@ impl App {
 
     fn dialogs(&mut self, ctx: &egui::Context) {
         let mut close = false;
+        // from Certificate Changed: the address, and the certificate trusted (None: not trusted)
+        let mut cert: Option<(String, Option<String>)> = None;
         let mut add: Option<(String, String, String, bool)> = None;
         let mut iso: Option<(u32, IsoLibrary)> = None;
         let mut reattach: Option<(u32, String, IsoLibrary)> = None;
@@ -9971,7 +9991,7 @@ impl App {
                         }
                     });
                     ui.add_space(10.0);
-                    let can = d.exe.is_some() && d.release.download.is_some();
+                    let can = d.exe.is_some() && d.release.download.is_some() && d.release.signature.is_some();
                     if let Some(t) = &d.transfer {
                         // downloading: the bar, then "starting"
                         let (sent, total) = (t.sent.load(Ordering::Relaxed), t.total.load(Ordering::Relaxed).max(1));
@@ -9985,6 +10005,8 @@ impl App {
                     } else if !can {
                         let why = if d.release.download.is_none() {
                             "There's no ready-made copy for this kind of computer: get it from the release page."
+                        } else if d.release.signature.is_none() {
+                            "This version isn't signed yet (that comes a few minutes after it's out): try again in a little while."
                         } else {
                             "This copy can't update itself: it was installed by the system's package manager, or runs from a build of the source. Update it the way you installed it, e.g. in your copy of the source: git pull && makepkg -si (or ./install.sh)."
                         };
@@ -10020,7 +10042,7 @@ impl App {
                             if dialog_button(ui, &pal, "close", "Close", Look::Plain, true) || ui.input(|i| i.key_pressed(Key::Escape)) {
                                 close = true;
                             }
-                            if !d.release.page.is_empty() && dialog_button(ui, &pal, "globe", "Open the release page", Look::Primary, true) {
+                            if crate::update::web_page(&d.release.page) && dialog_button(ui, &pal, "globe", "Open the release page", Look::Primary, true) {
                                 ctx.open_url(egui::OpenUrl::new_tab(&d.release.page));
                                 close = true;
                             }
@@ -10274,6 +10296,31 @@ impl App {
                     });
                 }
             },
+            Dialog::CertChanged { host, old, new } => {
+                dialog_window(ctx, "Certificate Changed").show(ctx, |ui| {
+                    ui.set_max_width(460.0);
+                    ui.label(egui::RichText::new(format!("{} isn't showing the certificate it had before.", host)).strong());
+                    ui.add_space(4.0);
+                    ui.add(egui::Label::new("Nothing was sent to it. If you renewed its certificate, or reinstalled the server, trust the new one. If not, don't: someone between this computer and the server may be posing as it, to take the password.").wrap());
+                    ui.add_space(6.0);
+                    // (to compare with the server's own, for who wants to)
+                    egui::CollapsingHeader::new(egui::RichText::new("The certificates").size(12.5).color(pal.ink_soft)).id_salt("cert-changed-fps").default_open(false).show(ui, |ui| {
+                        for (what, fp) in [("Before", old.as_str()), ("Now", new.as_str())] {
+                            ui.label(egui::RichText::new(what).size(12.0).color(pal.ink_soft));
+                            ui.label(egui::RichText::new(crate::pins::shown(fp)).font(FontId::monospace(10.5)).color(pal.ink_soft));
+                        }
+                    });
+                    ui.add_space(10.0);
+                    dialog_buttons(ui, |ui| {
+                        if dialog_button(ui, &pal, "check", "Trust the New Certificate", Look::Primary, true) {
+                            cert = Some((host.clone(), Some(new.clone())));
+                        }
+                        if dialog_button(ui, &pal, "close", "Don't Trust It", Look::Plain, true) || ui.input(|i| i.key_pressed(Key::Escape)) {
+                            cert = Some((host.clone(), None));
+                        }
+                    });
+                });
+            }
             Dialog::Message { title, text } => {
                 dialog_window(ctx, title.as_str()).show(ctx, |ui| {
                     ui.set_max_width(420.0);
@@ -10406,6 +10453,24 @@ impl App {
                     let sid = d.sid;
                     self.upgrade_pool(sid, plan, ctx);
                 }
+            }
+        }
+        if let Some((host, trusted)) = cert {
+            close = true;
+            match trusted {
+                Some(fp) => {
+                    crate::pins::trust(&host, &fp);
+                    let sid = self.servers.iter().find(|s| s.conn.hostname().eq_ignore_ascii_case(&host)).map_or(0, |s| s.id);
+                    self.add_log(sid, &host, None, &host, &format!("Trusted {}'s new certificate", host), "Done");
+                    // the servers not connected try again now
+                    for s in self.servers.iter_mut().filter(|s| s.state != ConnState::Connected) {
+                        s.next_refresh = Instant::now();
+                        if s.state == ConnState::Disconnected {
+                            s.state = ConnState::Connecting;
+                        }
+                    }
+                }
+                None => crate::pins::dismiss(&host),
             }
         }
         if close {
@@ -10803,6 +10868,7 @@ impl eframe::App for App {
             self.shot_dialog = true;
             match self.shot_show.as_str() {
                 "add-server" => out.push(Intent::AddServer),
+                "cert-changed" => self.dialog = Dialog::CertChanged { host: "192.168.60.2".into(), old: crate::pins::fingerprint(b"before"), new: crate::pins::fingerprint(b"now") },
                 "confirm" => out.extend(ACTIONS.iter().position(|a| a.confirm && self.can_run(a, &sel)).map(Intent::Action)),
                 "about" => out.push(Intent::About),
                 "sr-detached" | "sr-repair-failed" => out.extend(sel.sid.map(|sid| Intent::RepairSr(sid, "sr-iso".into()))),
@@ -11148,7 +11214,7 @@ impl eframe::App for App {
                 // (and its Actions open over it)
                 "console" | "console-actions" | "console-actions-windows" => out.push(Intent::Tab(Tab::Console)),
                 "update" | "update-progress" => {
-                    let release = update::Release { version: "9.9.0".into(), page: "https://github.com/jpaferreira-git/simple-vm-manager/releases".into(), download: Some(("https://example.invalid/a.tar.gz".into(), 9_540_306)) };
+                    let release = update::Release { version: "9.9.0".into(), page: "https://github.com/jpaferreira-git/simple-vm-manager/releases".into(), download: Some(("https://example.invalid/a.tar.gz".into(), 9_540_306)), signature: Some("https://example.invalid/a.tar.gz.minisig".into()) };
                     let transfer = (self.shot_show == "update-progress").then(|| {
                         let t = Arc::new(Transfer::default());
                         t.total.store(9_540_306, Ordering::Relaxed);
@@ -12373,7 +12439,9 @@ fn generalize_page() -> String {
 /// TLS 1.2 named, as older Windows PowerShell doesn't use it by itself) or Linux's (curl, or wget
 /// where there's no curl, as on Debian).
 fn generalize_command(windows: bool) -> String {
-    let raw = format!("https://raw.githubusercontent.com/{}/main/generalize", crate::update::REPO);
+    // (from this version's tag, which doesn't move, not from main: what's run as root is what this
+    // version was released with)
+    let raw = format!("https://raw.githubusercontent.com/{}/v{}/generalize", crate::update::REPO, env!("CARGO_PKG_VERSION"));
     if windows {
         format!("powershell -NoProfile -Command \"[Net.ServicePointManager]::SecurityProtocol='Tls12'; irm -UseBasicParsing {}/windows.ps1 | iex\"", raw)
     } else {
@@ -13072,8 +13140,9 @@ mod tests {
     #[test]
     fn generalize_commands_run_the_scripts_in_the_repository() {
         let (win, linux) = (generalize_command(true), generalize_command(false));
-        assert!(win.ends_with("/main/generalize/windows.ps1 | iex\""), "{}", win);
-        assert!(linux.contains("/main/generalize/linux.sh;") && linux.ends_with("| sudo bash"), "{}", linux);
+        let at = format!("/v{}/generalize/", env!("CARGO_PKG_VERSION"));
+        assert!(win.ends_with(&format!("{}windows.ps1 | iex\"", at)), "{}", win);
+        assert!(linux.contains(&format!("{}linux.sh;", at)) && linux.ends_with("| sudo bash"), "{}", linux);
         // the scripts are there, at those paths (copies of the app out there use them)
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("generalize");
         assert!(dir.join("windows.ps1").is_file() && dir.join("linux.sh").is_file());

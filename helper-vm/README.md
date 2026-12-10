@@ -109,12 +109,18 @@ Setup offers three ways for the helper to use Claude:
   such a copy is left alone. A copy's source must be `https://` or a plain server address.
 - It can't install anything itself. When the app asks for an update, it leaves the version in its
   folder, and `svm-helper-update.service` (`update.sh`, as root) installs it: only a released
-  version of this repository, through the same `setup.sh`.
+  version of this repository (a tag, never a branch), through the same `setup.sh`. Root moves
+  the request out of the helper's folder before it reads it and answers in a folder of its own,
+  and setup never follows a link there or runs Claude Code as root, so the helper's user can't
+  point root at another file.
 - While you sign in to Claude, setup serves that one page, at a random link, and stops when
   you're done. The token stays on the VM: the page only says whether it worked.
 - The pool's password, and Claude's token or API key, are in `/etc/svm-helper/secrets.json`,
   readable only by root and the helper. Setup asks before it adds your user to the helper's group.
-- Where alerts go is kept in the pool's `other_config` (`svm-helper`), as before. The helper's
+- Where alerts go is kept in the pool's `other_config` (`svm-helper`), which any user of the
+  pool can read, but each channel's token and address are in a XAPI secret it names, which only
+  a pool operator (or above) can read. The helper moves them there by itself from the settings
+  an older app or helper left. The helper's
   heartbeat goes in `svm-helper-vm`, the Advisor's checklist in `svm-helper-advice`, what the
   app asks of it in `svm-helper-request`, and what you dismissed or explained on the Advisor in
   `svm-helper-notes`.

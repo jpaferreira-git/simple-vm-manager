@@ -884,8 +884,9 @@ fn update_row(ui: &mut Ui, pal: &Pal, u: &UpdateInfo, last: bool) {
         p.line_segment([pos2(r.min.x + 10.0, r.max.y - 0.5), pos2(r.max.x - 10.0, r.max.y - 0.5)], egui::Stroke::new(1.0_f32, pal.border.gamma_multiply(0.6)));
     }
     let tip = if u.description.is_empty() { u.summary.clone() } else { format!("{}\n\n{}", u.summary, u.description) };
-    let resp = resp.on_hover_text(if u.url.is_empty() { tip } else { format!("{}\n\nClick to open its page.", tip) });
-    if resp.clicked() {
+    let page = crate::update::web_page(&u.url);
+    let resp = resp.on_hover_text(if !page { tip } else { format!("{}\n\nClick to open its page.", tip) });
+    if resp.clicked() && page {
         ui.ctx().open_url(egui::OpenUrl::new_tab(&u.url));
     }
 }

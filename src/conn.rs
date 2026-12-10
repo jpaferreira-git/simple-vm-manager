@@ -328,6 +328,9 @@ fn args_text(args: &[Value]) -> String {
 /// A login's error code when the pool's servers point to a coordinator that doesn't answer; its
 /// address is the detail.
 pub const COORDINATOR_DOWN: &str = "COORDINATOR_DOWN";
+/// A server showed another certificate than the one pinned for its address (pins.rs): the
+/// address, and the message. Nothing was sent; the app asks whether to trust the new one.
+pub const CERT_CHANGED: &str = "CERT_CHANGED";
 /// A server's other_config keys for maintenance mode, as XenCenter writes them: the mark, and the
 /// VMs (uuids, with commas) it moved off, shut down, or suspended.
 const MAINT: &str = "MAINTENANCE_MODE";
@@ -389,6 +392,7 @@ impl ApiError {
             "VM_MISSING_PV_DRIVERS" => "The VM needs its guest tools installed for a clean shut down or suspend.".into(),
             "HOST_NOT_ENOUGH_FREE_MEMORY" => "No server has enough free memory to start the VM.".into(),
             "CONNECTION" => self.details.join(" "),
+            CERT_CHANGED => self.details.get(1).cloned().unwrap_or_else(|| "The server's certificate changed.".into()),
             LOST_CONTACT => format!(
                 "{} stopped answering for {} seconds (it may have lost power), so this was given up on. When it's back, check what's there: the app offers to delete anything it left half made.",
                 self.details.first().map(String::as_str).unwrap_or("The server"),
@@ -706,10 +710,11 @@ pub trait Connection: Send + Sync {
     /// Asks the Helper VM for `what` ("advice": the Advisor's check now; "test": a test alert),
     /// as asked at `now`: it answers within its next minute.
     fn helper_ask(&self, what: &str, now: i64) -> Result<(), ApiError>;
-    /// One of the Advisor's fixes (see advisor_page.rs) on the objects with those uuids: "autostart"
+    /// One of the Advisor's fixes (see advisor_page.rs) on the objects with its uuids: "autostart"
     /// (VMs start with their server), "eject" (their DVD drive emptied), "delete_snapshots",
-    /// "delete_disks" (disks no VM uses). Each object is checked again first. What was done.
-    fn advisor_fix(&self, action: &str, uuids: &[String]) -> Result<String, ApiError>;
+    /// "delete_disks" (disks no VM uses). Each object is checked again first, and left alone
+    /// unless it still has the name the Advisor showed for it. What was done.
+    fn advisor_fix(&self, fix: &crate::helper::Fix) -> Result<String, ApiError>;
     /// The Helper VM's settings, as the pool keeps them ("" when there are none).
     fn helper_settings(&self) -> Result<String, ApiError>;
     /// Saves them; then each VM (`autostart`: VM, on) starts with its server by itself or not:
@@ -1055,7 +1060,9 @@ pub struct RealConnection {
     /// The coordinator's clock offset from UTC as last read: which server, when, the seconds.
     clock: Mutex<Option<(String, Instant, i64)>>,
     id: AtomicU64,
-    tls: Arc<native_tls::TlsConnector>,
+    /// TLS taking the servers' own certificates, each checked against the one pinned for its
+    /// address (pins.rs).
+    tls: Arc<crate::pins::PinnedTls>,
     /// For what's only read (calls named get_…, the records for the charts): it keeps its
     /// connections to the servers open between calls, so the pool's look every 15 s doesn't open
     /// twenty new ones (each a TLS handshake, the Wi-Fi woken each time). What changes something
@@ -1234,14 +1241,8 @@ impl RealConnection {
                 }
             }
         }
-        // Certificates are accepted without the original's prompt in this simpler version.
-        let tls = Arc::new(
-            native_tls::TlsConnector::builder()
-                .danger_accept_invalid_certs(true)
-                .danger_accept_invalid_hostnames(true)
-                .build()
-                .expect("TLS is available"),
-        );
+        // a server's own certificate, pinned as first seen: another one later stops the connection
+        let tls = crate::pins::PinnedTls::new();
         RealConnection {
             port,
             user: user.into(),
@@ -1508,7 +1509,10 @@ impl RealConnection {
                 }
                 t
             }
-            Err(e) => return Err(ApiError::other(e.to_string())),
+            Err(e) => return Err(match crate::pins::in_error(&e) {
+                Some(c) => ApiError { code: CERT_CHANGED.into(), details: vec![c.host.clone(), c.to_string()] },
+                None => ApiError::other(e.to_string()),
+            }),
         };
         let v: Value = serde_json::from_str(&text).map_err(|_| ApiError::other("The server sent an answer this app doesn't understand."))?;
         if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
@@ -4894,6 +4898,15 @@ impl Connection for RealConnection {
 
     fn renew_certificate(&self, host: &str, internal: bool) -> Result<Option<i64>, ApiError> {
         let method = if internal { "host.refresh_server_certificate" } else { "host.reset_server_certificate" };
+        if !internal {
+            // its new certificate is this app's doing: taken and pinned as it comes (at its
+            // address, and at the name this app connects to it by, when it's the coordinator)
+            crate::pins::expect_new(&val_str(&self.call("host.get_address", vec![json!(host)], 30_000)?));
+            let master = self.all("pool", 30_000)?.values().map(|p| s(p, "master")).next().unwrap_or_default();
+            if master == host {
+                crate::pins::expect_new(&self.state.lock().unwrap().host);
+            }
+        }
         match self.call(method, vec![json!(host)], 180_000) {
             Ok(_) => {}
             // it restarts its HTTPS to take the new one: the answer may be lost with it
@@ -4937,17 +4950,26 @@ impl Connection for RealConnection {
         Ok(text)
     }
 
-    fn advisor_fix(&self, action: &str, uuids: &[String]) -> Result<String, ApiError> {
+    fn advisor_fix(&self, fix: &crate::helper::Fix) -> Result<String, ApiError> {
         let t = 30_000;
+        let action = fix.action.as_str();
+        let pairs = fix.pairs().ok_or_else(|| ApiError::other("The Advisor's fix is damaged: ask it to check again."))?;
         let mut done = 0;
-        for u in uuids {
+        for &(u, shown) in &pairs {
+            let name = |class: &str, r: &str| -> Result<String, ApiError> { Ok(val_str(&self.call(&format!("{}.get_name_label", class), vec![json!(r)], t)?)) };
             match action {
                 "autostart" => {
                     let vm = val_str(&self.call("VM.get_by_uuid", vec![json!(u)], t)?);
+                    if !fix.names_it(shown, &name("VM", &vm)?) {
+                        continue;
+                    }
                     self.edit_vm(&vm, &VmChange::AutoPowerOn(true))?;
                 }
                 "eject" => {
                     let vm = val_str(&self.call("VM.get_by_uuid", vec![json!(u)], t)?);
+                    if !fix.names_it(shown, &name("VM", &vm)?) {
+                        continue;
+                    }
                     for vbd in self.call("VM.get_VBDs", vec![json!(vm)], t)?.as_array().cloned().unwrap_or_default() {
                         if val_str(&self.call("VBD.get_type", vec![vbd.clone()], t)?) == "CD" && !self.call("VBD.get_empty", vec![vbd.clone()], t)?.as_bool().unwrap_or(true) {
                             self.call("VBD.eject", vec![vbd], 120_000)?;
@@ -4960,6 +4982,11 @@ impl Connection for RealConnection {
                     if !self.call("VM.get_is_a_snapshot", vec![json!(snap)], t)?.as_bool().unwrap_or(false) {
                         continue;
                     }
+                    let of = val_str(&self.call("VM.get_snapshot_of", vec![json!(snap)], t)?);
+                    let vm = self.call_raw("VM.get_name_label", vec![json!(of)], t).map(|v| val_str(&v)).unwrap_or_default();
+                    if !fix.names_it(shown, &format!("{}: {}", vm, name("VM", &snap)?)) {
+                        continue;
+                    }
                     self.delete_snapshot(&snap)?;
                 }
                 "delete_disks" => {
@@ -4969,13 +4996,17 @@ impl Connection for RealConnection {
                     if used || self.call("VDI.get_is_a_snapshot", vec![json!(vdi)], t)?.as_bool().unwrap_or(true) {
                         continue;
                     }
+                    let own = name("VDI", &vdi)?;
+                    if !fix.names_it(shown, if own.is_empty() { "no name" } else { &own }) {
+                        continue;
+                    }
                     self.call("VDI.destroy", vec![json!(vdi)], 300_000)?;
                 }
                 _ => return Err(ApiError::other(format!("Not something this app can fix: {}", action))),
             }
             done += 1;
         }
-        Ok(format!("{} of {}", done, uuids.len()))
+        Ok(format!("{} of {}", done, pairs.len()))
     }
 
     fn helper_ask(&self, what: &str, now: i64) -> Result<(), ApiError> {
@@ -4991,18 +5022,64 @@ impl Connection for RealConnection {
     }
 
     fn helper_settings(&self) -> Result<String, ApiError> {
-        let pool = self.all("pool", 30_000)?.keys().next().cloned().unwrap_or_default();
-        let oc = self.call("pool.get_other_config", vec![json!(pool)], 30_000)?;
-        Ok(s(&oc, crate::helper::KEY))
+        let t = 30_000;
+        let pool = self.all("pool", t)?.keys().next().cloned().unwrap_or_default();
+        let oc = self.call("pool.get_other_config", vec![json!(pool)], t)?;
+        let text = s(&oc, crate::helper::KEY);
+        // the channels' tokens and addresses, from their secret (read unnoted: they'd show in the
+        // job's log); without them when this user may not read it
+        let hidden = crate::helper::channels_secret(&text).and_then(|u| {
+            let r = self.call_raw("secret.get_by_uuid", vec![json!(u)], t).ok()?;
+            self.call_raw("secret.get_value", vec![r], t).ok().map(|v| val_str(&v))
+        });
+        Ok(match hidden {
+            Some(h) => crate::helper::with_hidden(&text, &h),
+            None => text,
+        })
     }
 
     fn save_helper_settings(&self, text: &str, autostart: &[(String, bool)]) -> Result<(), ApiError> {
         let t = 30_000;
         let pool = self.all("pool", t)?.keys().next().cloned().unwrap_or_default();
+        let oc = self.call("pool.get_other_config", vec![json!(pool)], t)?;
+        let old = crate::helper::channels_secret(&s(&oc, crate::helper::KEY));
+        // a Helper VM that reads the channels from a secret gets them there: any user of the pool
+        // reads other_config (an older one, or none yet, only from the settings themselves; the
+        // Helper VM moves them once it's updated)
+        let beat: Value = serde_json::from_str(&s(&oc, crate::helper::VM_KEY)).unwrap_or(Value::Null);
+        let hides = !crate::update::newer(crate::helper::HIDES_FROM, &s(&beat, "version"));
+        let (mut kept, hidden) = crate::helper::split_hidden(text);
+        let mut made = None;
+        if hides {
+            said("secret.create", &[json!({ "value": "…", "other_config": { "svm-helper": "where the Helper VM's alerts go" } })]);
+            let r = self.call_raw("secret.create", vec![json!({ "value": hidden, "other_config": { "svm-helper": "where the Helper VM's alerts go" } })], t)?;
+            let uuid = val_str(&self.call("secret.get_uuid", vec![r.clone()], t)?);
+            let mut v: Value = serde_json::from_str(&kept).unwrap_or(json!({}));
+            v[crate::helper::CHANNELS_SECRET] = json!(uuid);
+            kept = v.to_string();
+            made = Some(r);
+        } else {
+            let mut v: Value = serde_json::from_str(text).unwrap_or(json!({}));
+            if let Some(m) = v.as_object_mut() {
+                m.remove(crate::helper::CHANNELS_SECRET);
+            }
+            kept = v.to_string();
+        }
         let _ = self.call_raw("pool.remove_from_other_config", vec![json!(pool), json!(crate::helper::KEY)], t);
-        // (said without what it holds: tokens)
+        // (said without what it holds: tokens, when they're there)
         said("pool.add_to_other_config", &[json!(pool), json!(crate::helper::KEY), json!("…")]);
-        self.call_raw("pool.add_to_other_config", vec![json!(pool), json!(crate::helper::KEY), json!(text)], t)?;
+        if let Err(e) = self.call_raw("pool.add_to_other_config", vec![json!(pool), json!(crate::helper::KEY), json!(kept)], t) {
+            if let Some(r) = made {
+                let _ = self.call_raw("secret.destroy", vec![r], t);
+            }
+            return Err(e);
+        }
+        // the old secret, once the settings name the new one (or none)
+        if let Some(u) = old {
+            if let Ok(r) = self.call_raw("secret.get_by_uuid", vec![json!(u)], t) {
+                let _ = self.call("secret.destroy", vec![r], t);
+            }
+        }
         for (vm, on) in autostart {
             self.edit_vm(vm, &VmChange::AutoPowerOn(*on))?;
         }
@@ -5038,7 +5115,10 @@ impl Connection for RealConnection {
         let port = port.unwrap_or(if host == conn_host { self.port } else { DEFAULT_PORT });
         let tcp = tcp_connect(&host, port)?;
         let _ = tcp.set_read_timeout(Some(Duration::from_secs(15)));
-        let mut tls = self.tls.connect(&host, tcp).map_err(|e| ApiError::other(format!("Couldn't open a secure connection for the console ({}).", e)))?;
+        let mut tls = self.tls.open(&host, tcp).map_err(|e| match crate::pins::in_error(&e) {
+            Some(c) => ApiError { code: CERT_CHANGED.into(), details: vec![c.host.clone(), c.to_string()] },
+            None => ApiError::other(format!("Couldn't open a secure connection for the console ({}).", e)),
+        })?;
         let sep = if path.contains('?') { '&' } else { '?' };
         let request = format!("CONNECT {}{}session_id={} HTTP/1.0\r\n\r\n", path, sep, session);
         tls.write_all(request.as_bytes()).and_then(|_| tls.flush()).map_err(|e| ApiError::other(format!("Couldn't ask for the console ({}).", e)))?;
@@ -7790,7 +7870,8 @@ impl Connection for DemoConnection {
         }
         Ok(())
     }
-    fn advisor_fix(&self, action: &str, uuids: &[String]) -> Result<String, ApiError> {
+    fn advisor_fix(&self, fix: &crate::helper::Fix) -> Result<String, ApiError> {
+        let (action, uuids) = (fix.action.as_str(), &fix.uuids);
         said(&format!("advisor fix: {}", action), &uuids.iter().map(|u| json!(u)).collect::<Vec<_>>());
         demo_work(600);
         let mut d = self.data.lock().unwrap();
@@ -8067,6 +8148,170 @@ mod tests {
         }
         // a quick call stays a call
         assert!(!runs_as_task("VM.clone", 30_000) && !runs_as_task("task.get_record", 120_000));
+    }
+
+    /// A pretend XAPI over HTTPS on 127.0.0.1 with a certificate made with openssl (one of
+    /// `names`, the one `now` says), answering every call; None without openssl.
+    fn https_xapi(names: &[&str], now: Arc<AtomicU64>) -> Option<u16> {
+        let dir = std::env::temp_dir().join(format!("svm-pins-{}-{}", std::process::id(), names.join("")));
+        std::fs::create_dir_all(&dir).ok()?;
+        let mut ids = vec![];
+        for n in names {
+            let (key, crt) = (dir.join(format!("{}.key", n)), dir.join(format!("{}.crt", n)));
+            let ok = std::process::Command::new("openssl")
+                .args(["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=127.0.0.1", "-keyout"])
+                .arg(&key)
+                .arg("-out")
+                .arg(&crt)
+                .stderr(std::process::Stdio::null())
+                .status()
+                .ok()?
+                .success();
+            if !ok {
+                return None;
+            }
+            ids.push(native_tls::Identity::from_pkcs8(&std::fs::read(&crt).ok()?, &std::fs::read(&key).ok()?).ok()?);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let l = std::net::TcpListener::bind("127.0.0.1:0").ok()?;
+        let port = l.local_addr().ok()?.port();
+        std::thread::spawn(move || {
+            for s in l.incoming().flatten() {
+                let acceptor = native_tls::TlsAcceptor::new(ids[now.load(Ordering::Relaxed) as usize].clone()).unwrap();
+                let Ok(mut t) = acceptor.accept(s) else { continue };
+                let mut req = vec![];
+                let mut b = [0u8; 4096];
+                while let Ok(n) = t.read(&mut b) {
+                    req.extend_from_slice(&b[..n]);
+                    let text = String::from_utf8_lossy(&req).to_string();
+                    if let Some(i) = text.find("\r\n\r\n") {
+                        let len = text.lines().find_map(|l| l.to_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0))).unwrap_or(0);
+                        if req.len() >= i + 4 + len || n == 0 {
+                            break;
+                        }
+                    }
+                    if n == 0 {
+                        break;
+                    }
+                }
+                let body = r#"{"jsonrpc":"2.0","result":"OpaqueRef:x","id":1}"#;
+                let _ = write!(t, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                let _ = t.shutdown();
+            }
+        });
+        Some(port)
+    }
+
+    #[test]
+    fn a_server_showing_another_certificate_is_refused() {
+        let now = Arc::new(AtomicU64::new(0));
+        let Some(port) = https_xapi(&["a", "b"], now.clone()) else {
+            eprintln!("skipped: needs openssl");
+            return;
+        };
+        crate::pins::forget("127.0.0.1");
+        let c = RealConnection::new(&format!("127.0.0.1:{}", port), "root", "x");
+        assert_eq!(val_str(&c.call("VM.get_uuid", vec![json!("OpaqueRef:vm")], 10_000).unwrap()), "OpaqueRef:x", "the first certificate is taken");
+        let first = crate::pins::pinned("127.0.0.1").expect("pinned");
+        // the server now shows another one: nothing is sent, and the owner is asked
+        now.store(1, Ordering::Relaxed);
+        let e = c.call("VM.get_uuid", vec![json!("OpaqueRef:vm")], 10_000).unwrap_err();
+        assert_eq!(e.code, CERT_CHANGED, "{:?}", e);
+        assert!(e.message().contains("posing as it"), "{}", e.message());
+        let (host, old, new) = crate::pins::changed().filter(|c| c.0 == "127.0.0.1").expect("asked about");
+        assert_eq!((host.as_str(), old.as_str()), ("127.0.0.1", first.as_str()));
+        // trusted: it works again
+        crate::pins::trust(&host, &new);
+        assert!(c.call("VM.get_uuid", vec![json!("OpaqueRef:vm")], 10_000).is_ok());
+        crate::pins::forget("127.0.0.1");
+    }
+
+    #[test]
+    fn alert_tokens_go_in_a_secret_for_a_helper_that_reads_them_there() {
+        use crate::helper::{Channel, Settings, CHANNELS_SECRET, KEY, VM_KEY};
+        let c = RealConnection::new("127.0.0.1", "root", "x");
+        let oc: Arc<Mutex<Map<String, Value>>> = Default::default();
+        let secrets: Arc<Mutex<Vec<(String, Option<String>)>>> = Default::default(); // uuid, value (None: destroyed)
+        let (o, sx) = (oc.clone(), secrets.clone());
+        *c.fake.lock().unwrap() = Some(Arc::new(move |method: &str, args: &[Value]| -> Result<Value, ApiError> {
+            let mut sx = sx.lock().unwrap();
+            Ok(match method {
+                "pool.get_all_records" => json!({ "OpaqueRef:pool": { "master": "OpaqueRef:h" } }),
+                "pool.get_other_config" => Value::Object(o.lock().unwrap().clone()),
+                "pool.remove_from_other_config" => {
+                    o.lock().unwrap().remove(&val_str(&args[1]));
+                    Value::Null
+                }
+                "pool.add_to_other_config" => {
+                    o.lock().unwrap().insert(val_str(&args[1]), args[2].clone());
+                    Value::Null
+                }
+                "secret.create" => {
+                    let u = format!("sec-{}", sx.len() + 1);
+                    sx.push((u, Some(s(&args[0], "value"))));
+                    json!(format!("OpaqueRef:sec-{}", sx.len()))
+                }
+                "secret.get_uuid" => json!(val_str(&args[0]).replace("OpaqueRef:", "")),
+                "secret.get_by_uuid" => json!(format!("OpaqueRef:{}", val_str(&args[0]))),
+                "secret.get_value" => json!(sx.iter().find(|x| format!("OpaqueRef:{}", x.0) == val_str(&args[0])).and_then(|x| x.1.clone()).unwrap_or_default()),
+                "secret.destroy" => {
+                    let u = val_str(&args[0]).replace("OpaqueRef:", "");
+                    sx.iter_mut().filter(|x| x.0 == u).for_each(|x| x.1 = None);
+                    Value::Null
+                }
+                _ => Value::Null,
+            })
+        }));
+        let mut x = Settings::default();
+        x.telegram = Channel { on: true, url: "123:abc".into(), extra: "-100".into() };
+        // a Helper VM before 2.5.0 reads them only in the settings
+        oc.lock().unwrap().insert(VM_KEY.into(), json!(json!({ "version": "2.4.0" }).to_string()));
+        c.save_helper_settings(&x.to_json(), &[]).unwrap();
+        assert!(s(&Value::Object(oc.lock().unwrap().clone()), KEY).contains("123:abc"));
+        assert!(secrets.lock().unwrap().is_empty());
+        // one from 2.5.0: in a secret, which the settings name
+        oc.lock().unwrap().insert(VM_KEY.into(), json!(json!({ "version": "2.5.0" }).to_string()));
+        c.save_helper_settings(&x.to_json(), &[]).unwrap();
+        let kept = s(&Value::Object(oc.lock().unwrap().clone()), KEY);
+        assert!(!kept.contains("123:abc"), "{}", kept);
+        assert_eq!(crate::helper::channels_secret(&kept).as_deref(), Some("sec-1"));
+        assert_eq!(Settings::parse(&c.helper_settings().unwrap()).telegram, x.telegram, "read back with the secret");
+        // saved again: a new secret, the old one taken away
+        c.save_helper_settings(&c.helper_settings().unwrap(), &[]).unwrap();
+        let kept = s(&Value::Object(oc.lock().unwrap().clone()), KEY);
+        assert_eq!(crate::helper::channels_secret(&kept).as_deref(), Some("sec-2"));
+        assert_eq!(secrets.lock().unwrap()[0].1, None);
+        assert!(!kept.contains(&format!("\"{}\":\"sec-1\"", CHANNELS_SECRET)));
+        assert_eq!(Settings::parse(&c.helper_settings().unwrap()).telegram, x.telegram);
+    }
+
+    #[test]
+    fn an_advisor_fix_does_only_what_it_showed() {
+        let c = RealConnection::new("127.0.0.1", "root", "x");
+        let log: Arc<Mutex<Vec<(String, Vec<Value>)>>> = Default::default();
+        let l = log.clone();
+        *c.fake.lock().unwrap() = Some(Arc::new(move |method: &str, args: &[Value]| -> Result<Value, ApiError> {
+            l.lock().unwrap().push((method.to_string(), args.to_vec()));
+            let a0 = args.first().map(val_str).unwrap_or_default();
+            Ok(match method {
+                "VDI.get_by_uuid" => json!(format!("OpaqueRef:{}", a0)),
+                "VDI.get_VBDs" => json!([]),
+                "VDI.get_is_a_snapshot" => json!(false),
+                "VDI.get_name_label" if a0 == "OpaqueRef:d-1" => json!("old disk"),
+                "VDI.get_name_label" => json!("dc01 C:"),
+                m if m.starts_with("Async.") => json!("OpaqueRef:task"),
+                "task.get_status" => json!("success"),
+                "task.get_record" => json!({ "status": "success", "result": "" }),
+                _ => Value::Null,
+            })
+        }));
+        // the pool's note says two old disks; the second is really dc01's
+        let fix = crate::helper::Fix { action: "delete_disks".into(), uuids: vec!["d-1".into(), "d-2".into()], names: vec!["old disk (20 GB, on Local storage)".into(), "spare (8 GB, on Local storage)".into()] };
+        assert_eq!(c.advisor_fix(&fix).unwrap(), "1 of 2");
+        let gone: Vec<String> = log.lock().unwrap().iter().filter(|(m, _)| m.ends_with("VDI.destroy")).map(|(_, a)| val_str(&a[0])).collect();
+        assert_eq!(gone, vec!["OpaqueRef:d-1"]);
+        let damaged = crate::helper::Fix { names: vec![], ..fix };
+        assert!(c.advisor_fix(&damaged).is_err(), "uuids without the names shown for them");
     }
 
     #[test]

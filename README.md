@@ -482,7 +482,10 @@ to XenCenter, feature by feature: [Simple VM Manager and XenCenter](docs/xencent
 - **Updates** — as it starts, the app asks GitHub whether there's a newer release (Settings can turn
   this off, or *Check now*). If there is, it offers it: *Update* downloads it, puts it in place of
   the copy in `~/.local/bin` and opens it again; a copy the package manager installed (`/usr/bin`)
-  says how to update it instead.
+  says how to update it instead. It installs only a release signed with the project's key (its
+  public half is in the app; `tools/sign-release.sh` signs one), so a changed download is refused.
+  The commands it gives you to run elsewhere (the Helper VM's setup, generalizing a template) fetch
+  the scripts of the app's own version, not whatever is newest.
 - **Demo server** — try everything without a real server (*Try the Demo Server* on the Home page).
 - Live refresh every 15 s, automatic reconnect. A server that's off is given up on after 6 s
   (the window never waits for it); if it's the one the app logs in through, the pool's other

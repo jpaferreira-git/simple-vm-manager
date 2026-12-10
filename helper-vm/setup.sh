@@ -12,10 +12,12 @@
 # Or from a copy of the repository: sudo bash helper-vm/setup.sh
 #
 # It installs Python and the SSH client from your system's packages, then:
-#   /opt/svm-helper/                 the helper (svm-helper.py, its Python packages in venv/)
+#   /opt/svm-helper/                 the helper (svm-helper.py, its Python packages in venv/,
+#                                    at the versions in requirements.txt)
 #   /usr/local/bin/svm-helper        its command
 #   /etc/svm-helper/                 its settings (config.json, secrets.json: root and the helper only)
 #   /var/lib/svm-helper/             what it keeps (its log, state, last review)
+#   /var/lib/svm-helper-update/      how its last update went (written by root, read by the helper)
 #   svm-helper.service               the service, as the unprivileged user svm-helper
 #   svm-helper-update.path/.service  updates when the app asks (update.sh, as root)
 # and asks its questions (svm-helper setup). Run it again to update the helper; your answers stay.
@@ -174,10 +176,11 @@ fi
 install -d -m 0755 "$APP"
 install -d -m 0750 -o root -g svm-helper /etc/svm-helper
 install -d -m 2770 -o svm-helper -g svm-helper /var/lib/svm-helper
+install -d -m 0750 -o root -g svm-helper /var/lib/svm-helper-update  # root's: how an update went
 
 # its files: from this copy of the repository, or from GitHub
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || echo /nonexistent)"
-for f in svm-helper.py svm-helper.service svm-helper-update.service svm-helper-update.path update.sh CLAUDE.md; do
+for f in svm-helper.py svm-helper.service svm-helper-update.service svm-helper-update.path update.sh CLAUDE.md requirements.txt; do
   if [[ -f "$HERE/$f" ]]; then
     install -m 0644 "$HERE/$f" "$APP/$f.new"
   else
@@ -191,7 +194,8 @@ chmod 0755 "$APP/svm-helper.py" "$APP/update.sh"
 if [[ ! -x "$APP/venv/bin/python" ]]; then
   run "Its own Python environment" "$PY" -m venv "$APP/venv" || die "Couldn't make the Python environment."
 fi
-run "Its Python packages (XenAPI, Anthropic's SDK, a QR code maker)" "$APP/venv/bin/pip" install -q --upgrade pip XenAPI anthropic segno || die "Couldn't install the Python packages."
+# the versions in requirements.txt, not whatever is newest on PyPI that day
+run "Its Python packages (XenAPI, Anthropic's SDK, a QR code maker)" "$APP/venv/bin/pip" install -q -r "$APP/requirements.txt" || die "Couldn't install the Python packages."
 
 cat >/usr/local/bin/svm-helper <<EOF
 #!/bin/sh
