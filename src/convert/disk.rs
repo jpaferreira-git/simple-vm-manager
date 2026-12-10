@@ -901,11 +901,21 @@ pub fn open(mut r: Box<dyn ReadAt>, open_sibling: Option<Opener>) -> io::Result<
     Ok(Box::new(Raw::new(r)))
 }
 
+/// A file a VM's own files name (an OVF's disk, a VMDK descriptor's pieces), in `dir`: None when
+/// the name leads out of it (an absolute path, "..", a drive), so that a VM downloaded from
+/// anywhere can't make the app read, and send to the pool, another file of this computer.
+pub fn inside(dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+    use std::path::Component;
+    let name = std::path::Path::new(name);
+    let plain = name.components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
+    (plain && name.components().any(|c| matches!(c, Component::Normal(_)))).then(|| dir.join(name))
+}
+
 /// Opens a disk file on this computer (a VMDK descriptor's pieces from its folder).
 pub fn open_path(path: &std::path::Path) -> io::Result<Box<dyn Disk>> {
     let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
     let mut sibling = move |name: &str| -> io::Result<Box<dyn ReadAt>> {
-        let p = dir.join(name);
+        let p = inside(&dir, name).ok_or_else(|| bad(format!("This VMDK names a file outside its folder ({}).", name)))?;
         Ok(Box::new(FileAt::open(&p).map_err(|e| io::Error::new(e.kind(), format!("{}: {}", p.display(), e)))?))
     };
     open(Box::new(FileAt::open(path)?), Some(&mut sibling))
@@ -1210,6 +1220,23 @@ mod tests {
         v[(5 * BLOCK) as usize + 50] = 9;
         let mut d = open(Box::new(MemAt(v)), None).unwrap();
         assert_eq!(d.map().unwrap(), vec![false, false, true, false, false, true]);
+    }
+
+    #[test]
+    fn a_vms_files_stay_in_its_folder() {
+        let dir = std::path::Path::new("/home/me/Downloads/vm");
+        assert_eq!(inside(dir, "vm-disk1.vmdk"), Some(dir.join("vm-disk1.vmdk")));
+        assert_eq!(inside(dir, "./disks/vm-flat.vmdk"), Some(dir.join("./disks/vm-flat.vmdk")));
+        for name in ["/etc/shadow", "../../.ssh/id_ed25519", "disks/../../x", "", ".", "/"] {
+            assert_eq!(inside(dir, name), None, "{}", name);
+        }
+        // a descriptor whose piece is another file of this computer
+        let d = std::env::temp_dir().join(format!("svm-inside-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("x.vmdk"), "# Disk DescriptorFile\nversion=1\nCID=fffffffe\nparentCID=ffffffff\ncreateType=\"monolithicFlat\"\nRW 8 FLAT \"/etc/hostname\" 0\n").unwrap();
+        let e = open_path(&d.join("x.vmdk")).err().map(|e| e.to_string()).unwrap_or_default();
+        std::fs::remove_dir_all(&d).ok();
+        assert!(e.contains("outside its folder"), "{}", e);
     }
 
     #[test]
