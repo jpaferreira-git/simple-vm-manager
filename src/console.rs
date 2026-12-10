@@ -9,7 +9,9 @@
 //!
 //! The clipboard: text a console puts on its clipboard (RFB ServerCutText: a server's text console
 //! when text is selected with the mouse, a Windows VM with XenServer VM Tools when something is
-//! copied there) comes onto this computer's. This computer's never goes to the VM by a key: Ctrl+V
+//! copied there) comes onto this computer's, only within seconds of a key or a click on the
+//! console (a VM can't fill this computer's clipboard while you're elsewhere), without control
+//! characters, and up to 1 MB. This computer's never goes to the VM by a key: Ctrl+V
 //! and Ctrl+Shift+V reach the VM as keys (the first time, a note says where to paste ours). It goes
 //! only when asked, from the Actions menu: "Type the clipboard" types it, a key for each character;
 //! on a Windows VM with VM Tools, "Paste the clipboard" gives it to them (ClientCutText, which
@@ -145,6 +147,9 @@ struct Shared {
     absolute: Option<bool>,
     /// Text the console put on its clipboard, for this computer's.
     cut_text: Option<String>,
+    /// When a key or a mouse button was last pressed on the console: a copy there comes onto
+    /// this computer's clipboard only a moment after one.
+    pressed_at: Option<Instant>,
     /// Text being typed: the characters typed so far, of how many.
     typing: Option<(usize, usize)>,
     /// What went up a text console's screen, kept for the wheel (a Linux VM's: see scrollback.rs).
@@ -153,7 +158,7 @@ struct Shared {
 
 impl Shared {
     fn new(status: Status, screen: Option<Screen>) -> Shared {
-        Shared { status, screen, scancodes: false, absolute: None, cut_text: None, typing: None, history: None }
+        Shared { status, screen, scancodes: false, absolute: None, cut_text: None, pressed_at: None, typing: None, history: None }
     }
 }
 
@@ -306,6 +311,9 @@ impl Remote {
     }
 
     fn send(&self, i: Input) {
+        if pressed(&i) {
+            self.shared.lock().unwrap().pressed_at = Some(Instant::now());
+        }
         let _ = self.tx.send(i);
     }
 
@@ -915,13 +923,27 @@ fn encode_input(i: Input, scancodes: bool) -> Vec<u8> {
     }
 }
 
-/// The text of a console's clipboard as it sent it: UTF-8 when it is, else Latin-1 (RFB's).
+/// A key or a mouse button pressed on the console by hand (typing the clipboard isn't).
+fn pressed(i: &Input) -> bool {
+    matches!(i, Input::Key { down: true, .. }) || matches!(i, Input::Pointer { buttons, .. } if *buttons != 0)
+}
+
+/// How long after a key or a click on the console a copy there still comes onto this computer's
+/// clipboard (a Windows VM's VM Tools pass it on within a second or so).
+const COPY_AFTER_PRESS: Duration = Duration::from_secs(5);
+
+/// The text of a console's clipboard as it sent it: UTF-8 when it is, else Latin-1 (RFB's),
+/// without control characters (but for new lines and tabs) or the ones that turn text around,
+/// which could hide what a paste into a terminal does.
 fn cut_text(b: &[u8]) -> String {
     let t = match std::str::from_utf8(b) {
         Ok(t) => t.to_string(),
         Err(_) => b.iter().map(|&c| c as char).collect(),
     };
-    t.trim_end_matches('\0').replace("\r\n", "\n")
+    t.replace("\r\n", "\n")
+        .chars()
+        .filter(|&c| c == '\n' || c == '\t' || !(c.is_control() || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')))
+        .collect()
 }
 
 /// The keys that are accents on a US-International keyboard (the usual one in Brazil, Windows' and
@@ -2012,9 +2034,15 @@ impl ConsoleView {
             self.connected_at = Some(Instant::now());
         }
         if let Some(r) = &self.remote {
-            let copied = r.shared.lock().unwrap().cut_text.take();
+            let (copied, pressed_at) = {
+                let mut sh = r.shared.lock().unwrap();
+                (sh.cut_text.take(), sh.pressed_at)
+            };
             let settled = self.connected_at.map_or(false, |t| t.elapsed() > Duration::from_secs(2));
-            if let Some(text) = copied.filter(|t| self.share_clipboard && settled && Some(t) != self.shared_clip.as_ref()) {
+            // a copy you made there, a moment ago: the VM can't fill this computer's clipboard
+            // by itself, while you work elsewhere
+            let yours = pressed_at.map_or(false, |t| t.elapsed() < COPY_AFTER_PRESS);
+            if let Some(text) = copied.filter(|t| self.share_clipboard && settled && yours && Some(t) != self.shared_clip.as_ref()) {
                 ctx.copy_text(text.clone());
                 self.shared_clip = Some(text); // the same copy isn't told twice
                 self.show_note("Copied to this computer's clipboard");
@@ -2980,6 +3008,13 @@ mod tests {
         assert_eq!(shared.lock().unwrap().cut_text.as_deref(), Some("root@tico"));
         assert_eq!(cut_text(&[b'a', 0xe7, b'\r', b'\n', 0]), "a\u{e7}\n"); // Latin-1 when not UTF-8
         assert_eq!(cut_text("ação".as_bytes()), "ação");
+        // nothing that could hide what a paste does: escapes, carriage returns, text turned around
+        assert_eq!(cut_text("ls\x1b[2K\rrm -rf ~\u{202e}txt.exe\tx\x08".as_bytes()), "ls[2Krm -rf ~txt.exe\tx");
+        // only a key or a button pressed by hand counts as being there
+        assert!(pressed(&Input::Key { down: true, keysym: 0x63, scancode: 0x2e }));
+        assert!(!pressed(&Input::Key { down: false, keysym: 0x63, scancode: 0x2e }));
+        assert!(pressed(&Input::Pointer { buttons: 1, x: 3, y: 4 }) && !pressed(&Input::Pointer { buttons: 0, x: 3, y: 4 }));
+        assert!(!pressed(&Input::Type { groups: vec![], gap: Duration::ZERO, after: Duration::ZERO, shown: false }));
         // this computer's (ClientCutText, for Paste the clipboard), in Latin-1
         assert_eq!(encode_input(Input::CutText("ç€".into()), false), vec![6, 0, 0, 0, 0, 0, 0, 2, 0xe7, b'?']);
     }
