@@ -29,6 +29,32 @@ pub struct Release {
     pub version: String,
     pub page: String,
     pub download: Option<(String, u64)>,
+    /// That file's signature's link (`ASSET`.minisig): it's installed only when signed.
+    pub signature: Option<String>,
+}
+
+/// The key this app's releases are signed with (minisign's public half; the secret one stays on
+/// its author's computer: see tools/sign-release.sh). An update is installed only when its
+/// archive's signature is good with it, so a release put on GitHub by anyone else (with a stolen
+/// password, say) isn't taken.
+pub const SIGNING_KEY: &str = "RWTBGBsbiJvsYCXeDkxunIhXey9idq673oucFuA+TQlZ+blMjwti0NWR";
+
+/// What a release's signature vouches for, in its trusted comment: the version and the file. An
+/// older signed archive can't be passed off as a newer version.
+pub fn signed_for(version: &str) -> String {
+    format!("simple-vm-manager v{} {}", version.trim_start_matches(['v', 'V']), ASSET.unwrap_or("archive"))
+}
+
+/// Whether `archive` is version `version`'s, signed with `key`.
+pub fn verify(archive: &[u8], signature: &str, version: &str, key: &str) -> Result<(), String> {
+    let not = |why: &str| format!("The download isn't signed as this app's releases are ({}), so it wasn't installed.", why);
+    let key = minisign_verify::PublicKey::from_base64(key).map_err(|_| not("this copy has no key to check it with"))?;
+    let sig = minisign_verify::Signature::decode(signature).map_err(|_| not("its signature can't be read"))?;
+    key.verify(archive, &sig, false).map_err(|_| not("its signature doesn't match it"))?;
+    if sig.trusted_comment() != signed_for(version) {
+        return Err(not(&format!("it was signed as '{}'", sig.trusted_comment())));
+    }
+    Ok(())
 }
 
 /// The latest release.
@@ -54,11 +80,13 @@ pub fn latest() -> Result<Release, String> {
 pub fn parse_release(json: &str) -> Result<Release, String> {
     let v: serde_json::Value = serde_json::from_str(json).map_err(|_| "GitHub's answer couldn't be read.".to_string())?;
     let tag = v["tag_name"].as_str().ok_or("GitHub's answer has no version in it.")?;
-    let download = ASSET.and_then(|name| {
+    let asset = |name: &str| {
         let a = v["assets"].as_array()?.iter().find(|a| a["name"].as_str() == Some(name))?;
         Some((a["browser_download_url"].as_str()?.to_string(), a["size"].as_u64().unwrap_or(0)))
-    });
-    Ok(Release { version: tag.trim_start_matches(['v', 'V']).to_string(), page: v["html_url"].as_str().unwrap_or_default().to_string(), download })
+    };
+    let download = ASSET.and_then(asset);
+    let signature = ASSET.and_then(|name| asset(&format!("{}.minisig", name))).map(|s| s.0);
+    Ok(Release { version: tag.trim_start_matches(['v', 'V']).to_string(), page: v["html_url"].as_str().unwrap_or_default().to_string(), download, signature })
 }
 
 /// Whether version `a` comes after `b`: "1.10.0" after "1.9.2", "1.9" the same as "1.9.0".
@@ -84,17 +112,21 @@ pub fn replaceable() -> Option<PathBuf> {
     Some(exe)
 }
 
-/// Downloads the release's archive (`size` bytes, counted in `t`; `t.cancel` stops it) and puts its
-/// program in place of `target`.
-pub fn install(url: &str, size: u64, target: &Path, t: &Arc<Transfer>) -> Result<(), String> {
+/// Downloads version `version`'s archive (`size` bytes, counted in `t`; `t.cancel` stops it),
+/// checks its signature (`signature`, a link), and puts its program in place of `target`.
+pub fn install(url: &str, signature: &str, version: &str, size: u64, target: &Path, t: &Arc<Transfer>) -> Result<(), String> {
     t.total.store(size, Ordering::Relaxed);
+    let mut sig = String::new();
+    web_get(signature)?.into_reader().take(16 * 1024).read_to_string(&mut sig).map_err(|e| format!("Its signature couldn't be downloaded ({}).", e))?;
     let body = web_get(url)?.into_reader();
-    let counted = Counting { inner: Box::new(body), t: t.clone() };
-    let r = unpack(counted, target);
+    let mut archive = vec![];
+    let read = Counting { inner: Box::new(body), t: t.clone() }.take(1 << 30).read_to_end(&mut archive);
     if t.cancel.load(Ordering::Relaxed) {
         return Err("Cancelled.".into());
     }
-    r?;
+    read.map_err(|e| format!("The download broke off ({}).", e))?;
+    verify(&archive, &sig, version, SIGNING_KEY)?;
+    unpack(&archive[..], target)?;
     // (the archive's last small files aren't needed: the bar shows it whole)
     t.sent.store(size.max(t.sent.load(Ordering::Relaxed)), Ordering::Relaxed);
     t.finishing.store(true, Ordering::Relaxed);
@@ -170,14 +202,44 @@ mod tests {
     fn release_from_github() {
         let json = r#"{"tag_name":"v1.9.0","html_url":"https://github.com/x/y/releases/tag/v1.9.0",
             "assets":[{"name":"other.zip","size":1,"browser_download_url":"https://e/other.zip"},
-                      {"name":"simple-vm-manager-linux-x86_64.tar.gz","size":9540306,"browser_download_url":"https://e/a.tar.gz"}]}"#;
+                      {"name":"simple-vm-manager-linux-x86_64.tar.gz","size":9540306,"browser_download_url":"https://e/a.tar.gz"},
+                      {"name":"simple-vm-manager-linux-x86_64.tar.gz.minisig","size":300,"browser_download_url":"https://e/a.tar.gz.minisig"}]}"#;
         let r = parse_release(json).unwrap();
         assert_eq!(r.version, "1.9.0");
         assert!(r.page.ends_with("/v1.9.0"));
         if ASSET.is_some() {
             assert_eq!(r.download, Some(("https://e/a.tar.gz".into(), 9540306)));
+            assert_eq!(r.signature.as_deref(), Some("https://e/a.tar.gz.minisig"));
         }
         assert!(parse_release("{}").is_err());
+    }
+
+    /// A key and signature made for these tests (rsign2), of b"a test archive\n" as 9.9.0's.
+    const TEST_KEY: &str = "RWQ5OY+H4ijYPmqlIxx6faBmbzGgCtTe/ccJyVWFmcrKlIG2qLScJo1Q";
+    const TEST_SIG: &str = "untrusted comment: signature from rsign secret key
+RUQ5OY+H4ijYPmJB/7T6CqnvUM8k+2XvZtpVx0IRa3H5lE4p44Po86wp61Xaq6D/BeuO6d6QksXXRuCjOyiJcRLwltj9vQWOFwo=
+trusted comment: simple-vm-manager v9.9.0 simple-vm-manager-linux-x86_64.tar.gz
+Otpp/0Fgvjw8H+hJ4JB+R/iy/l8rkQ+DFNVb0EFkd8twwgGcE36cGoSq+ZGPFwjXUjqv5D7KNFmh0XSfIaS+DA==
+";
+
+    #[test]
+    fn only_a_signed_archive_is_installed() {
+        if ASSET != Some("simple-vm-manager-linux-x86_64.tar.gz") {
+            return; // (signed as Linux's)
+        }
+        let archive = b"a test archive\n";
+        assert_eq!(verify(archive, TEST_SIG, "9.9.0", TEST_KEY), Ok(()));
+        assert_eq!(verify(archive, TEST_SIG, "v9.9.0", TEST_KEY), Ok(()));
+        let e = verify(b"a test archive, changed\n", TEST_SIG, "9.9.0", TEST_KEY).unwrap_err();
+        assert!(e.contains("doesn't match"), "{}", e);
+        // signed, but as another version: an old archive passed off as a new one
+        let e = verify(archive, TEST_SIG, "10.0.0", TEST_KEY).unwrap_err();
+        assert!(e.contains("signed as 'simple-vm-manager v9.9.0"), "{}", e);
+        // another key's signature (anyone can make one)
+        assert!(verify(archive, TEST_SIG, "9.9.0", "RWTbqdqi5sxmL8iylA+BcRPhBEvGUD4NhoHtHUikXlMhypuoDMvzfSVH").is_err());
+        assert!(verify(archive, "not a signature", "9.9.0", TEST_KEY).is_err());
+        // the release's own key is one
+        assert!(minisign_verify::PublicKey::from_base64(SIGNING_KEY).is_ok(), "SIGNING_KEY isn't a minisign public key");
     }
 
     /// An archive like the release's: a folder with the program and other files.
@@ -225,12 +287,13 @@ mod tests {
         let r = latest().unwrap();
         assert!(!newer("0.1.0", &r.version), "{:?}", r);
         let (url, size) = r.download.clone().expect("a Linux archive");
+        let sig = r.signature.clone().expect("its signature (tools/sign-release.sh)");
         let dir = std::env::temp_dir().join(format!("svm-real-update-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let target = dir.join("simple-vm-manager");
         std::fs::write(&target, b"old").unwrap();
         let t = Arc::new(Transfer::default());
-        install(&url, size, &target, &t).unwrap();
+        install(&url, &sig, &r.version, size, &target, &t).unwrap();
         assert!(t.sent.load(Ordering::Relaxed) >= size);
         assert!(std::fs::metadata(&target).unwrap().len() > 1_000_000);
         let _ = std::fs::remove_dir_all(&dir);

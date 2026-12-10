@@ -28,6 +28,7 @@ pollster = "1" # waits for the file chooser on a worker thread
 tar = { version = "0.4", default-features = false } # unpacks a new version's archive (updates)
 ruzstd = "0.9" # reads what a .xva compressed with zstd holds, before it is imported
 roxmltree = "0.21" # reads .ovf descriptors and VMware's SOAP answers (VM Conversion)
+minisign-verify = "0.3.0"
 
 # egui's wgpu comes without the DirectX 12 backend; Windows needs it (it also has a software fallback,
 # WARP, for computers without a graphics driver).

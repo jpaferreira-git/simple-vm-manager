@@ -88,9 +88,11 @@ pub fn about_url() -> String {
     format!("https://github.com/{}/tree/main/helper-vm#readme", crate::update::REPO)
 }
 
-/// The commands that set it up, in a Linux VM's terminal (Debian, Ubuntu, Fedora, Rocky, Arch).
+/// The commands that set it up, in a Linux VM's terminal (Debian, Ubuntu, Fedora, Rocky, Arch):
+/// this version's, from its tag (which doesn't move, unlike main), as root.
 pub fn setup_commands() -> [String; 2] {
-    [format!("wget -O setup.sh https://raw.githubusercontent.com/{}/main/helper-vm/setup.sh", crate::update::REPO), "sudo bash setup.sh".to_string()]
+    let tag = format!("v{}", env!("CARGO_PKG_VERSION"));
+    [format!("wget -O setup.sh https://raw.githubusercontent.com/{}/{}/helper-vm/setup.sh", crate::update::REPO, tag), format!("sudo SVM_HELPER_REF={} bash setup.sh", tag)]
 }
 
 /// Where alerts can go: on or off, its address (or Telegram's bot token), and a second field

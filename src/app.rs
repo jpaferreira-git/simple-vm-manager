@@ -1568,13 +1568,14 @@ impl App {
     /// Downloads the new version into this copy's place, in the background.
     fn install_update(&mut self, ctx: &egui::Context) {
         let Dialog::Update(d) = &mut self.dialog else { return };
-        let (Some(exe), Some((url, size))) = (d.exe.clone(), d.release.download.clone()) else { return };
+        let (Some(exe), Some((url, size)), Some(sig)) = (d.exe.clone(), d.release.download.clone(), d.release.signature.clone()) else { return };
+        let version = d.release.version.clone();
         let t = Arc::new(Transfer::default());
         d.transfer = Some(t.clone());
         d.error = None;
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let result = update::install(&url, size, &exe, &t).map(|_| exe);
+            let result = update::install(&url, &sig, &version, size, &exe, &t).map(|_| exe);
             let _ = tx.send(Msg::UpdateInstalled { result });
             ctx.request_repaint();
         });
@@ -9990,7 +9991,7 @@ impl App {
                         }
                     });
                     ui.add_space(10.0);
-                    let can = d.exe.is_some() && d.release.download.is_some();
+                    let can = d.exe.is_some() && d.release.download.is_some() && d.release.signature.is_some();
                     if let Some(t) = &d.transfer {
                         // downloading: the bar, then "starting"
                         let (sent, total) = (t.sent.load(Ordering::Relaxed), t.total.load(Ordering::Relaxed).max(1));
@@ -10004,6 +10005,8 @@ impl App {
                     } else if !can {
                         let why = if d.release.download.is_none() {
                             "There's no ready-made copy for this kind of computer: get it from the release page."
+                        } else if d.release.signature.is_none() {
+                            "This version isn't signed yet (that comes a few minutes after it's out): try again in a little while."
                         } else {
                             "This copy can't update itself: it was installed by the system's package manager, or runs from a build of the source. Update it the way you installed it, e.g. in your copy of the source: git pull && makepkg -si (or ./install.sh)."
                         };
@@ -11211,7 +11214,7 @@ impl eframe::App for App {
                 // (and its Actions open over it)
                 "console" | "console-actions" | "console-actions-windows" => out.push(Intent::Tab(Tab::Console)),
                 "update" | "update-progress" => {
-                    let release = update::Release { version: "9.9.0".into(), page: "https://github.com/jpaferreira-git/simple-vm-manager/releases".into(), download: Some(("https://example.invalid/a.tar.gz".into(), 9_540_306)) };
+                    let release = update::Release { version: "9.9.0".into(), page: "https://github.com/jpaferreira-git/simple-vm-manager/releases".into(), download: Some(("https://example.invalid/a.tar.gz".into(), 9_540_306)), signature: Some("https://example.invalid/a.tar.gz.minisig".into()) };
                     let transfer = (self.shot_show == "update-progress").then(|| {
                         let t = Arc::new(Transfer::default());
                         t.total.store(9_540_306, Ordering::Relaxed);
@@ -12436,7 +12439,9 @@ fn generalize_page() -> String {
 /// TLS 1.2 named, as older Windows PowerShell doesn't use it by itself) or Linux's (curl, or wget
 /// where there's no curl, as on Debian).
 fn generalize_command(windows: bool) -> String {
-    let raw = format!("https://raw.githubusercontent.com/{}/main/generalize", crate::update::REPO);
+    // (from this version's tag, which doesn't move, not from main: what's run as root is what this
+    // version was released with)
+    let raw = format!("https://raw.githubusercontent.com/{}/v{}/generalize", crate::update::REPO, env!("CARGO_PKG_VERSION"));
     if windows {
         format!("powershell -NoProfile -Command \"[Net.ServicePointManager]::SecurityProtocol='Tls12'; irm -UseBasicParsing {}/windows.ps1 | iex\"", raw)
     } else {
@@ -13135,8 +13140,9 @@ mod tests {
     #[test]
     fn generalize_commands_run_the_scripts_in_the_repository() {
         let (win, linux) = (generalize_command(true), generalize_command(false));
-        assert!(win.ends_with("/main/generalize/windows.ps1 | iex\""), "{}", win);
-        assert!(linux.contains("/main/generalize/linux.sh;") && linux.ends_with("| sudo bash"), "{}", linux);
+        let at = format!("/v{}/generalize/", env!("CARGO_PKG_VERSION"));
+        assert!(win.ends_with(&format!("{}windows.ps1 | iex\"", at)), "{}", win);
+        assert!(linux.contains(&format!("{}linux.sh;", at)) && linux.ends_with("| sudo bash"), "{}", linux);
         // the scripts are there, at those paths (copies of the app out there use them)
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("generalize");
         assert!(dir.join("windows.ps1").is_file() && dir.join("linux.sh").is_file());

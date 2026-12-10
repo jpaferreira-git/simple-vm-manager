@@ -1,0 +1,5 @@
+# The helper's Python packages, at the versions it was tested with: setup.sh installs exactly
+# these (their own dependencies follow what each one asks for). Change them here, test, release.
+XenAPI==26.24.0
+anthropic==2.19.0
+segno==1.6.6
