@@ -546,7 +546,7 @@ pub fn update_ref() -> Result<String, String> {
     if latest != own && has_latest(&latest)? {
         return Ok(latest);
     }
-    Err(format!("its version {} isn't on GitHub yet: it comes out with the next release of Simple VM Manager.", LATEST))
+    Err(format!("version {} comes out with the next release of Simple VM Manager (it isn't on GitHub yet).", LATEST))
 }
 
 #[cfg(test)]

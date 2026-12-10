@@ -9,8 +9,8 @@ use crate::helper::{Advice, Channel, Check, NoteChange, Notes, Settings, VmStatu
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Did {
     Saved,
-    /// A request left for the Helper VM (Check now, Send a test, an update).
-    Asked,
+    /// A request left for the Helper VM: "advice" (Check now), "update", "test" (Send a test).
+    Asked(&'static str),
     /// One of the Advisor's fixes.
     Fixed,
     /// What the owner said about one of the Advisor's checks (dismissed, explained to Claude).
@@ -264,7 +264,7 @@ impl App {
                 v.test_log = Some(log);
             }
         }
-        self.helper_job(sid, Did::Asked, None, move |c| c.helper_ask(what, now).map(|_| String::new()), ctx);
+        self.helper_job(sid, Did::Asked(what), None, move |c| c.helper_ask(what, now).map(|_| String::new()), ctx);
     }
 
     /// What the owner says about the Advisor's check `c` of pool `sid`: shown at once, then kept
@@ -317,18 +317,32 @@ impl App {
                 self.refresh_soon(sid);
             }
             // (its answer comes with its next look: helper_poll reads it)
-            (Did::Asked, Ok(_)) => v.polled = None,
-            (Did::Asked, Err(e)) => {
-                v.asked_advice = None;
-                v.asked_test = None;
-                v.asked_update = None;
-                let why = format!("Couldn't ask the Helper VM: {}", e.message());
-                v.update_note = Some((false, why.clone()));
-                v.advice_note = Some(why.clone());
-                v.note = Some((false, why.clone()));
-                let logs = [v.advice_log.take(), v.update_log.take(), v.test_log.take()];
-                for l in logs.into_iter().flatten() {
-                    self.end_log(l, "Failed", Some(why.clone()));
+            (Did::Asked(_), Ok(_)) => v.polled = None,
+            // said once, where what was asked is shown (the update's card, the Advisor's check, the
+            // Helper tab's foot for a test); what else was asked is still waited for
+            (Did::Asked(what), Err(e)) => {
+                let log = match what {
+                    "update" => {
+                        v.asked_update = None;
+                        let why = format!("Couldn't update it: {}", e.message());
+                        v.update_note = Some((false, why.clone()));
+                        v.update_log.take().map(|l| (l, format!("Helper VM: {}", why)))
+                    }
+                    "advice" => {
+                        v.asked_advice = None;
+                        let why = format!("Couldn't ask the Helper VM: {}", e.message());
+                        v.advice_note = Some(why.clone());
+                        v.advice_log.take().map(|l| (l, format!("Advisor: {}", why)))
+                    }
+                    _ => {
+                        v.asked_test = None;
+                        let why = format!("Couldn't ask the Helper VM: {}", e.message());
+                        v.note = Some((false, why.clone()));
+                        v.test_log.take().map(|l| (l, format!("Test alert: {}", why)))
+                    }
+                };
+                if let Some((l, text)) = log {
+                    self.end_log(l, "Failed", Some(text));
                 }
             }
             (Did::Noted, Ok(text)) => {
