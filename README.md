@@ -24,7 +24,8 @@ to XenCenter, feature by feature: [Simple VM Manager and XenCenter](docs/xencent
   the app doesn't reconnect to it at the next start.
 - **Resource tree** — *Infrastructure* view (pool → servers → their VMs and storage; shared storage in
   a folder; templates and networks have their own pages on the toolbar) or *Objects* view (grouped
-  by type), with a search box. The sidebar **folds** into a slim icon strip.
+  by type; a server's own storage says whose it is, like "Local storage (tico)"), with a search
+  box. The sidebar **folds** into a slim icon strip.
   A dot on each icon says how it's doing: VMs by power state (grey, unknown, while the server
   they run on is off or not answering: nothing can be done to them then); servers green when on,
   red when off or not answering; shared storage and ISO libraries green when mounted, red when their server is

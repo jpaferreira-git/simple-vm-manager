@@ -445,7 +445,8 @@ struct Node {
     kind: Kind,
     sid: Option<u32>,
     rref: Option<String>,
-    /// Shown after the name in a softer colour, and not searched (who's logged in to a connection).
+    /// Shown after the name in a softer colour, and not searched (who's logged in to a connection,
+    /// the server a storage is in).
     note: String,
     children: Vec<Node>,
     /// In the tree but not drawn (storage, Templates and Virtual Networks, on the toolbar's pages
@@ -4674,7 +4675,9 @@ impl App {
                     cats[2].children.push(Node::new(format!("vm:{}:{}", id, v.rref), Self::vm_text(s, v), Self::vm_icon(s, v), Kind::Vm, Some(id), Some(v.rref.clone())));
                 }
                 for x in d.srs.iter().filter(|x| !x.is_empty_drive()) {
-                    cats[3].children.push(Node::new(format!("sr:{}:{}", id, x.rref), x.name.clone(), sr_icon(d, x, self.sr_busy.contains(&x.rref)), Kind::Sr, Some(id), Some(x.rref.clone())));
+                    let mut n = Node::new(format!("sr:{}:{}", id, x.rref), x.name.clone(), sr_icon(d, x, self.sr_busy.contains(&x.rref)), Kind::Sr, Some(id), Some(x.rref.clone()));
+                    n.note = sr_owner_note(d, x);
+                    cats[3].children.push(n);
                 }
                 for t in &d.user_templates {
                     cats[5].children.push(template_node(id, s, t));
@@ -4684,7 +4687,8 @@ impl App {
                 }
             }
             for c in cats.iter_mut() {
-                c.children.sort_by_key(|n| n.text.to_lowercase());
+                // (the same name, as each server's "Local storage": by server)
+                c.children.sort_by_key(|n| (n.text.to_lowercase(), n.note.to_lowercase()));
                 c.text = format!("{} ({})", c.text, c.children.len());
             }
             root.children = cats;
@@ -12157,6 +12161,12 @@ fn sr_icon(d: &PoolData, x: &SrInfo, busy: bool) -> IconKind {
     IconKind::Storage { iso: x.is_iso(), health }
 }
 
+/// "(tico)", after the name of a server's own storage in the Objects view: every server has a
+/// "Local storage". Empty for shared storage.
+fn sr_owner_note(d: &PoolData, x: &SrInfo) -> String {
+    x.host.as_deref().and_then(|h| d.host(h)).map_or(String::new(), |h| format!("({})", h.name))
+}
+
 /// The servers that are up and have the storage mounted.
 fn mounted_on_up<'a>(d: &'a PoolData, x: &'a SrInfo) -> impl Iterator<Item = &'a HostInfo> {
     x.links.iter().filter(|l| l.1).filter_map(|l| d.host(&l.0)).filter(|h| h.is_up())
@@ -13238,6 +13248,18 @@ mod tests {
         root.children.push(pool);
         assert_eq!(root.branches(), vec!["root", "srv:1", "host:1:a"]);
         assert!(n("root").branches().is_empty());
+    }
+
+    #[test]
+    fn a_servers_own_storage_says_whose_it_is() {
+        let host = |r: &str, name: &str| HostInfo { rref: r.into(), name: name.into(), ..Default::default() };
+        let d = PoolData { hosts: vec![host("a", "tico"), host("b", "teco")], ..Default::default() };
+        let sr = |host: Option<&str>| SrInfo { name: "Local storage".into(), shared: host.is_none(), host: host.map(String::from), ..Default::default() };
+        assert_eq!(sr_owner_note(&d, &sr(Some("a"))), "(tico)");
+        assert_eq!(sr_owner_note(&d, &sr(Some("b"))), "(teco)");
+        // shared, or its server isn't in the pool any more
+        assert_eq!(sr_owner_note(&d, &sr(None)), "");
+        assert_eq!(sr_owner_note(&d, &sr(Some("gone"))), "");
     }
 
     #[test]
