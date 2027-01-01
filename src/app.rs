@@ -42,6 +42,7 @@ mod performance;
 mod advisor_page;
 mod helper_page;
 mod snapshots;
+mod startup_page;
 mod convert_page;
 mod tools;
 use alerts::{AlertsView, MessageCache, RulesAct, RulesDialog};
@@ -519,6 +520,9 @@ enum Tab {
     /// What this app did, as History: an object's (its tab), or everything (All servers: the
     /// Notifications page's second tab, after Alerts).
     Logs,
+    /// Which of a pool's (or a lone server's) VMs start when it does, and in what order
+    /// (startup_page.rs).
+    Startup,
     /// A pool's Helper VM (helper_page.rs).
     Helper,
     /// Every pool's checklist of good practice, from its Helper VM (the toolbar's Advisor,
@@ -559,6 +563,7 @@ impl Tab {
             Tab::AllSchedules => "Schedules",
             Tab::Templates => "Templates",
             Tab::Logs => "History",
+            Tab::Startup => "Startup",
             Tab::Helper => "Helper",
             Tab::Advisor => "Advisor",
             // (under the VM Conversion page's name)
@@ -4641,7 +4646,7 @@ impl App {
                     if shot && is_demo {
                         match self.shot_show.as_str() {
                             "home" | "iso-library" | "vm-storage" | "new-storage" | "new-storage-inside" | "new-storage-error" => self.select("root".into()),
-                            "storage" | "pool" | "pool-details" | "pool-updates" | "pool-updating" | "pool-update-stopped" | "pool-update-schedule" | "pool-update-scheduled" | "pool-update-missed" | "pool-upgrade" | "pool-upgrade-checked" | "pool-upgrade-blocked" | "pool-upgrading" | "pool-upgrade-by-hand" | "status-report" | "root-password" | "pool-actions" | "helper" | "license" | "license-renewed" | "license-changed" | "license-details" | "license-change" => self.select(format!("srv:{}", id)),
+                            "storage" | "pool" | "pool-details" | "pool-updates" | "pool-updating" | "pool-update-stopped" | "pool-update-schedule" | "pool-update-scheduled" | "pool-update-missed" | "pool-upgrade" | "pool-upgrade-checked" | "pool-upgrade-blocked" | "pool-upgrading" | "pool-upgrade-by-hand" | "status-report" | "root-password" | "pool-actions" | "helper" | "startup" | "license" | "license-renewed" | "license-changed" | "license-details" | "license-change" => self.select(format!("srv:{}", id)),
                             "isos" | "iso-disconnect" | "iso-delete" | "iso-describe" | "iso-upload" | "iso-upload-choose" | "iso-upload-web" | "iso-upload-done" | "sr-unmounted" | "sr-detached" | "sr-auto-repair" | "sr-repair-failed" => self.select(format!("sr:{}:sr-iso", id)),
                             "search" | "logs" => self.select("root".into()),
                             "host-down" => self.select(format!("host:{}:host-b", id)),
@@ -7106,8 +7111,10 @@ impl App {
             Kind::Folder => vec![Tab::Storage],
             _ if !has_data => vec![Tab::General, Tab::Logs],
             Kind::Vm => vec![Tab::Overview, Tab::Performance, Tab::Snapshots, Tab::Console, Tab::Logs, Tab::Details],
+            // (a server in no pool has the pool's Startup tab)
+            Kind::Host if !sel.sid.and_then(|id| self.server(id)).and_then(|s| s.data.as_ref()).is_some_and(|d| d.is_pool()) => vec![Tab::Overview, Tab::Performance, Tab::Storage, Tab::Startup, Tab::Console, Tab::Logs, Tab::Details],
             Kind::Host => vec![Tab::Overview, Tab::Performance, Tab::Storage, Tab::Console, Tab::Logs, Tab::Details],
-            Kind::Pool => vec![Tab::Overview, Tab::Storage, Tab::Logs, Tab::Details, Tab::Helper],
+            Kind::Pool => vec![Tab::Overview, Tab::Storage, Tab::Startup, Tab::Logs, Tab::Details, Tab::Helper],
             _ => vec![Tab::General, Tab::Logs],
         }
     }
@@ -11281,6 +11288,9 @@ impl eframe::App for App {
                 "snapshots" => out.push(Intent::Tab(Tab::Snapshots)),
                 // the pool's Helper tab (with SVM_DEMO_HELPER: it has a Helper VM)
                 "helper" => out.push(Intent::Tab(Tab::Helper)),
+                // the pool's Startup tab (with SVM_DEMO_HELPER: with an order; SVM_DEMO_STARTUP:
+                // the pool has it off, high availability on, the Helper VM silent)
+                "startup" => out.push(Intent::Tab(Tab::Startup)),
                 // the Advisor (with SVM_DEMO_HELPER), its first check opened (or SVM_SHOT_CHECK's,
                 // its fix asked about with SVM_SHOT_CONFIRM)
                 "advisor" => {
@@ -12019,6 +12029,7 @@ impl eframe::App for App {
                 Tab::AllSchedules => self.schedules_page(ui, &mut out),
                 Tab::Templates => self.templates_tab(ui, &sel, &mut out),
                 Tab::Logs => self.logs(ui, &sel, &mut out),
+                Tab::Startup => self.startup_page(ui, &sel, &mut out),
                 Tab::Helper => self.helper_page(ui, &sel, &mut out),
                 Tab::Advisor => self.advisor_page(ui, &mut out),
                 Tab::Convert => self.convert_page(ui, &mut out),

@@ -223,6 +223,25 @@ impl Settings {
         Value::Object(m).to_string()
     }
 
+    /// These, with the VMs started in order as `o` has them.
+    pub fn with_order_of(&self, o: &Settings) -> Settings {
+        Settings { order_on: o.order_on, order: o.order.clone(), ..self.clone() }
+    }
+
+    /// The VMs started in order are as `o` has them.
+    pub fn in_order_as(&self, o: &Settings) -> bool {
+        self.order_on == o.order_on && self.order == o.order
+    }
+
+    /// The VMs it starts in order, as it goes by them (none when that's off).
+    pub fn in_order(&self) -> &[(String, i64)] {
+        if self.order_on {
+            &self.order
+        } else {
+            &[]
+        }
+    }
+
     /// What's wrong with them as typed, if anything.
     pub fn problem(&self) -> Option<String> {
         let url = |c: &Channel, name: &str| -> Option<String> {
@@ -266,6 +285,8 @@ fn i(v: &Value, k: &str) -> i64 {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct VmStatus {
     pub version: String,
+    /// The VM it is, when it's one of the pool's (its uuid).
+    pub vm: String,
     /// Its machine's name, and its address.
     pub machine: String,
     pub address: String,
@@ -298,6 +319,7 @@ impl VmStatus {
         let test = j.get("test").map(|t| (i(t, "request"), t.get("results").and_then(|x| x.as_object()).map(|o| o.iter().map(|(k, v)| (k.clone(), v.as_str().unwrap_or("?").to_string())).collect()).unwrap_or_default()));
         Some(VmStatus {
             version: s(&j, "version"),
+            vm: s(&j, "vm"),
             machine: s(&j, "machine"),
             address: s(&j, "address"),
             last_look: i(&j, "last_look"),

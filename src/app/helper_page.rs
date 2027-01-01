@@ -9,6 +9,8 @@ use crate::helper::{Advice, Channel, Check, NoteChange, Notes, Settings, VmStatu
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Did {
     Saved,
+    /// The VMs it starts in order, from the Startup tab.
+    Ordered,
     /// A request left for the Helper VM: "advice" (Check now), "update", "test" (Send a test).
     Asked(&'static str),
     /// One of the Advisor's fixes.
@@ -53,10 +55,16 @@ pub(super) struct HelperView {
     pub explained: bool,
     pub saved: Option<Result<Settings, String>>,
     pub reading: bool,
+    /// When they were last read; what's being read is from before a save (not to be gone by).
+    pub read_at: Option<Instant>,
+    pub read_old: bool,
     pub draft: Option<Settings>,
+    /// The settings being saved.
+    pub sent: Option<Settings>,
     pub busy: Option<Did>,
-    /// The last job's outcome: (fine, what).
+    /// The last job's outcome: (fine, what); and the last save's from the Startup tab.
     pub note: Option<(bool, String)>,
+    pub order_note: Option<(bool, String)>,
 }
 
 impl HelperView {
@@ -68,6 +76,29 @@ impl HelperView {
     /// Read, and the pool has none.
     pub fn none(&self) -> bool {
         matches!(self.vm, Some(Ok(None)))
+    }
+
+    /// The settings as read: what's being changed keeps its changes, the rest follows.
+    pub fn take(&mut self, x: Settings) {
+        let was = match &self.saved {
+            Some(Ok(s)) => Some(s.clone()),
+            _ => None,
+        };
+        self.draft = Some(match (self.draft.take(), was) {
+            (Some(d), Some(was)) => {
+                // (the order, changed on the Startup tab, and the rest, on the Helper tab)
+                let order = if d.in_order_as(&was) { &x } else { &d };
+                let rest = if d.with_order_of(&was) == was { &x } else { &d };
+                rest.with_order_of(order)
+            }
+            _ => x.clone(),
+        });
+        self.saved = Some(Ok(x));
+    }
+
+    /// The order being changed isn't as it's saved.
+    pub fn order_changed(&self) -> bool {
+        matches!((&self.draft, &self.saved), (Some(d), Some(Ok(s))) if !d.in_order_as(s))
     }
 
     /// The checklist as shown, again, after the notes changed.
@@ -200,9 +231,25 @@ impl App {
 
     /// Its settings, read once.
     pub(super) fn helper_read(&mut self, sid: u32, ctx: &egui::Context) {
+        if self.helper.get(&sid).map_or(true, |v| v.saved.is_none()) {
+            self.helper_read_now(sid, ctx);
+        }
+    }
+
+    /// Its settings, read again every minute while the Startup tab shows them (they may be changed
+    /// from another computer).
+    pub(super) fn helper_reread(&mut self, sid: u32, ctx: &egui::Context) {
+        let every = Duration::from_secs(60);
+        match self.helper.get(&sid).and_then(|v| v.read_at).and_then(|t| every.checked_sub(t.elapsed())) {
+            Some(left) => crate::shown::repaint_after(ctx, left),
+            None => self.helper_read_now(sid, ctx),
+        }
+    }
+
+    fn helper_read_now(&mut self, sid: u32, ctx: &egui::Context) {
         let Some(conn) = self.server(sid).map(|s| s.conn.clone()) else { return };
         let v = self.helper.entry(sid).or_default();
-        if v.saved.is_some() || v.reading {
+        if v.reading || v.sent.is_some() {
             return;
         }
         v.reading = true;
@@ -217,14 +264,14 @@ impl App {
     pub(super) fn helper_read_done(&mut self, sid: u32, result: Result<String, ApiError>) {
         let v = self.helper.entry(sid).or_default();
         v.reading = false;
+        if std::mem::take(&mut v.read_old) {
+            return;
+        }
+        v.read_at = Some(Instant::now());
         match result {
-            Ok(text) => {
-                let x = Settings::parse(&text);
-                if v.draft.is_none() {
-                    v.draft = Some(x.clone());
-                }
-                v.saved = Some(Ok(x));
-            }
+            Ok(text) => v.take(Settings::parse(&text)),
+            // (what was read before stays)
+            Err(_) if matches!(v.saved, Some(Ok(_))) => {}
             Err(e) => v.saved = Some(Err(e.message())),
         }
     }
@@ -310,9 +357,16 @@ impl App {
         }
         let v = self.helper.entry(sid).or_default();
         v.busy = None;
+        let sent = if matches!(what, Did::Saved | Did::Ordered) { v.sent.take() } else { None };
         match (what, result) {
+            (Did::Ordered, Ok(_)) => {
+                v.saved = sent.map(Ok);
+                v.order_note = Some((true, "Saved: it goes by this the next time the pool starts.".into()));
+                self.refresh_soon(sid);
+            }
+            (Did::Ordered, Err(e)) => v.order_note = Some((false, format!("Couldn't save it: {}", e.message()))),
             (Did::Saved, Ok(_)) => {
-                v.saved = v.draft.clone().map(Ok);
+                v.saved = sent.map(Ok);
                 v.note = Some((true, "Saved: the Helper VM goes by them from its next look (within a minute).".into()));
                 self.refresh_soon(sid);
             }
@@ -390,6 +444,24 @@ impl App {
         self.helper_job(sid, Did::Fixed, Some(text), move |c| c.advisor_fix(&fix), ctx);
     }
 
+    /// Saves its settings as `x` in pool `sid` (`what`: from the Helper tab or the Startup tab),
+    /// with `text` its line under Activities.
+    pub(super) fn helper_save(&mut self, sid: u32, x: Settings, what: Did, text: String, ctx: &egui::Context) {
+        let Some(d) = self.server(sid).and_then(|s| s.data.as_ref()) else { return };
+        // the VMs it starts in order don't start by themselves; those taken off do again
+        let was = self.helper.get(&sid).and_then(|v| v.saved.as_ref()).and_then(|r| r.as_ref().ok()).map(|s| s.in_order()).unwrap_or_default();
+        let by_uuid = |u: &str| d.vms.iter().find(|v| v.uuid == u).map(|v| v.rref.clone());
+        let not_in = |list: &[(String, i64)], u: &str| !list.iter().any(|o| o.0 == u);
+        let mut autostart: Vec<(String, bool)> = x.in_order().iter().filter(|o| not_in(was, &o.0)).filter_map(|o| by_uuid(&o.0)).map(|r| (r, false)).collect();
+        autostart.extend(was.iter().filter(|o| not_in(x.in_order(), &o.0)).filter_map(|o| by_uuid(&o.0)).map(|r| (r, true)));
+        let json = x.to_json();
+        let v = self.helper.entry(sid).or_default();
+        v.sent = Some(x);
+        v.read_old = v.reading;
+        v.order_note = None;
+        self.helper_job(sid, what, Some(text), move |c| c.save_helper_settings(&json, &autostart).map(|_| String::new()), ctx);
+    }
+
     /// The Helper tab of pool `sel`.
     pub(super) fn helper_page(&mut self, ui: &mut Ui, sel: &Node, out: &mut Vec<Intent>) {
         let pal = self.pal;
@@ -397,7 +469,13 @@ impl App {
         let ctx = ui.ctx().clone();
         self.helper_poll(sid, &ctx);
         self.helper_read(sid, &ctx);
-        let Some(d) = self.server(sid).and_then(|s| s.data.clone()) else { return };
+        // (the VMs it starts in order, by name)
+        let Some(d) = self.server(sid).and_then(|s| s.data.as_ref()) else { return };
+        let order = match self.helper.get(&sid).and_then(|v| v.saved.as_ref()).and_then(|r| r.as_ref().ok()) {
+            Some(x) if !x.in_order().is_empty() => x.order.iter().filter_map(|o| d.vms.iter().find(|v| v.uuid == o.0)).map(|v| v.name.as_str()).collect::<Vec<_>>().join(", then "),
+            Some(x) if !x.order.is_empty() => "Off".to_string(),
+            _ => "None yet: choose them, and their order, on the Startup tab.".to_string(),
+        };
         let mut act: Option<HelperAct> = None;
         let now = unix_now();
         let v = self.helper.entry(sid).or_default();
@@ -408,7 +486,7 @@ impl App {
                 vm_card(ui, &pal, v, now, &mut act);
                 if let Some(st) = v.status().cloned() {
                     ui.add_space(22.0);
-                    settings_ui(ui, &pal, v, &d, st.requests, &mut act);
+                    settings_ui(ui, &pal, v, &order, st.requests, &mut act);
                 }
                 ui.add_space(28.0);
             });
@@ -416,21 +494,17 @@ impl App {
         let Some(a) = act else { return };
         match a {
             HelperAct::Save => {
-                let Some(x) = self.helper.get(&sid).and_then(|v| v.draft.clone()) else { return };
-                let before = self.helper.get(&sid).and_then(|v| v.saved.clone()).and_then(|r| r.ok()).unwrap_or_default();
-                // the VMs it starts in order don't start by themselves; those taken off do again
-                let set = |s: &Settings| -> Vec<String> { if s.order_on { s.order.iter().map(|o| o.0.clone()).collect() } else { vec![] } };
-                let (was, now) = (set(&before), set(&x));
-                let by_uuid = |u: &str| d.vms.iter().find(|v| v.uuid == u).map(|v| v.rref.clone());
-                let mut autostart: Vec<(String, bool)> = now.iter().filter(|u| !was.contains(u)).filter_map(|u| by_uuid(u)).map(|r| (r, false)).collect();
-                autostart.extend(was.iter().filter(|u| !now.contains(u)).filter_map(|u| by_uuid(u)).map(|r| (r, true)));
-                let text = x.to_json();
-                let pool = d.name.clone();
-                self.helper_job(sid, Did::Saved, Some(format!("Saving the Helper VM's settings for '{}'", pool)), move |c| c.save_helper_settings(&text, &autostart).map(|_| String::new()), &ctx);
+                // (the order is the Startup tab's to save)
+                let Some(x) = self.helper.get(&sid).and_then(|v| Some(v.draft.as_ref()?.with_order_of(v.saved.as_ref()?.as_ref().ok()?))) else { return };
+                let server = self.server(sid).map(|s| s.name()).unwrap_or_default();
+                self.helper_save(sid, x, Did::Saved, format!("Saving the Helper VM's settings for '{}'", server), &ctx);
             }
+            HelperAct::Startup => out.push(Intent::Tab(Tab::Startup)),
             HelperAct::Undo => {
                 let v = self.helper.entry(sid).or_default();
-                v.draft = v.saved.clone().and_then(|r| r.ok());
+                if let (Some(d), Some(Ok(s))) = (&v.draft, &v.saved) {
+                    v.draft = Some(s.with_order_of(d));
+                }
                 v.note = None;
             }
             HelperAct::Test => self.helper_ask(sid, "test", &ctx),
@@ -442,6 +516,7 @@ impl App {
 
 /// What the page asked for.
 enum HelperAct {
+    Startup,
     Save,
     Undo,
     Test,
@@ -560,7 +635,7 @@ fn boxed(ui: &mut Ui, pal: &Pal, add: impl FnOnce(&mut Ui)) {
 }
 
 /// An on/off switch; whether it was flipped.
-fn switch(ui: &mut Ui, pal: &Pal, on: &mut bool, tip: &str) -> bool {
+pub(super) fn switch(ui: &mut Ui, pal: &Pal, on: &mut bool, tip: &str) -> bool {
     let (r, resp) = ui.allocate_exact_size(vec2(38.0, 22.0), Sense::click());
     let resp = resp.on_hover_text(tip);
     let track = if *on { pal.accent } else { pal.border_strong };
@@ -696,7 +771,7 @@ fn vm_card(ui: &mut Ui, pal: &Pal, v: &HelperView, now: i64, act: &mut Option<He
     }
 }
 
-fn settings_ui(ui: &mut Ui, pal: &Pal, v: &mut HelperView, d: &PoolData, can_ask: bool, act: &mut Option<HelperAct>) {
+fn settings_ui(ui: &mut Ui, pal: &Pal, v: &mut HelperView, order: &str, can_ask: bool, act: &mut Option<HelperAct>) {
     let busy = v.busy.is_some();
     let testing = v.asked_test.is_some();
     let x = match (&mut v.draft, &v.saved) {
@@ -815,7 +890,8 @@ fn settings_ui(ui: &mut Ui, pal: &Pal, v: &mut HelperView, d: &PoolData, can_ask
     });
     // a test, of the channels as saved
     ui.add_space(10.0);
-    let changed = v.saved.as_ref().and_then(|r| r.as_ref().ok()) != Some(&*x);
+    // (the order aside: the Startup tab's to change and save)
+    let changed = !v.saved.as_ref().and_then(|r| r.as_ref().ok()).is_some_and(|s| x.with_order_of(s) == *s);
     ui.horizontal(|ui| {
         let why_not = if testing {
             Some("The Helper VM sends it within a minute…")
@@ -849,10 +925,8 @@ fn settings_ui(ui: &mut Ui, pal: &Pal, v: &mut HelperView, d: &PoolData, can_ask
     super::overview::section(ui, pal, "What it does by itself");
     super::overview::panel(ui, pal, |ui| {
         line_switch(ui, pal, &mut x.remount, "Mount shared storage again", "On a server that started before the NAS was there, as soon as it's back.", None, false);
-        let last = !x.order_on;
-        line_switch(ui, pal, &mut x.order_on, "Start VMs in order when the pool starts", "Each after the one before, with a wait between them. These no longer start by themselves.", None, last);
-        if x.order_on {
-            order_ui(ui, pal, x, d);
+        if line_link(ui, pal, "Start VMs in order when the pool starts", order, "Startup") {
+            *act = Some(HelperAct::Startup);
         }
     });
     // Save, Undo
@@ -913,81 +987,31 @@ fn line_switch(ui: &mut Ui, pal: &Pal, on: &mut bool, title: &str, sub: &str, fi
     }
 }
 
-/// The VMs it starts in order: each with its wait after it, moved up or down, taken off; and a VM
-/// to add.
-fn order_ui(ui: &mut Ui, pal: &Pal, x: &mut Settings, d: &PoolData) {
-    let name_of = |u: &str| d.vms.iter().find(|v| v.uuid == u).map(|v| v.name.clone()).unwrap_or_else(|| "A VM that's gone".into());
-    let mut swap: Option<(usize, usize)> = None;
-    let mut drop: Option<usize> = None;
-    let n = x.order.len();
-    let bold = FontId::new(12.0, FontFamily::Name("bold".into()));
-    for (i, (uuid, wait)) in x.order.iter_mut().enumerate() {
-        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
-        ui.painter().line_segment([pos2(row.min.x + 52.0, row.center().y), pos2(row.max.x, row.center().y)], Stroke::new(1.0_f32, pal.border.gamma_multiply(0.5)));
-        ui.horizontal(|ui| {
-            // (as tall as its boxes from the start, so everything sits level)
-            ui.set_min_height(38.0);
-            ui.add_space(16.0);
-            // its place: a number in a round badge
-            let (r, _) = ui.allocate_exact_size(vec2(28.0, 22.0), Sense::hover());
-            ui.painter().circle_filled(r.center(), 11.0, pal.accent.gamma_multiply(0.18));
-            ui.painter().text(r.center(), Align2::CENTER_CENTER, (i + 1).to_string(), bold.clone(), pal.accent);
-            ui.add_space(8.0);
-            ui.label(egui::RichText::new(name_of(uuid)).size(14.0).color(pal.ink));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_space(12.0);
-                if order_button(ui, pal, "×", true, "Take it off the list (it starts by itself again)") {
-                    drop = Some(i);
-                }
-                if order_button(ui, pal, "↓", i + 1 < n, "Later") {
-                    swap = Some((i, i + 1));
-                }
-                if order_button(ui, pal, "↑", i > 0, "Sooner") {
-                    swap = Some((i - 1, i));
-                }
-                ui.add_space(12.0);
-                // the wait before the next one (none after the last)
-                if i + 1 < n {
-                    ui.label(egui::RichText::new("s before the next").size(12.5).color(pal.ink_soft));
-                    let mut text = wait.to_string();
-                    if ui.add(egui::TextEdit::singleline(&mut text).desired_width(38.0).horizontal_align(egui::Align::Center)).on_hover_text("Seconds to wait after this one starts").changed() {
-                        if let Ok(w) = text.trim().parse::<i64>() {
-                            *wait = w.clamp(0, 3600);
-                        }
-                    }
-                    ui.label(egui::RichText::new("then").size(12.5).color(pal.ink_soft));
-                }
-            });
-        });
-    }
-    if let Some((a, b)) = swap {
-        x.order.swap(a, b);
-    }
-    if let Some(i) = drop {
-        x.order.remove(i);
-    }
-    let left: Vec<&VmInfo> = d.vms.iter().filter(|v| !x.order.iter().any(|o| o.0 == v.uuid)).collect();
-    if n > 0 {
-        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
-        ui.painter().line_segment([pos2(row.min.x + 52.0, row.center().y), pos2(row.max.x, row.center().y)], Stroke::new(1.0_f32, pal.border.gamma_multiply(0.5)));
-    }
+/// A panel's last line with a link at its right ("Startup ›"): its name, what it says; whether the
+/// link was clicked.
+fn line_link(ui: &mut Ui, pal: &Pal, title: &str, sub: &str, link: &str) -> bool {
+    let mut clicked = false;
     ui.add_space(8.0);
     ui.horizontal(|ui| {
-        ui.add_space(52.0);
-        egui::ComboBox::from_id_salt("helper-order-add").selected_text(if x.order.is_empty() { "Add the first VM…" } else { "Add a VM…" }).width(260.0).show_ui(ui, |ui| {
-            for v in &left {
-                if ui.selectable_label(false, v.name.as_str()).clicked() {
-                    x.order.push((v.uuid.clone(), 30));
-                }
-            }
+        ui.add_space(16.0);
+        ui.vertical(|ui| {
+            ui.set_max_width((ui.available_width() - 140.0).max(200.0));
+            ui.spacing_mut().item_spacing.y = 3.0;
+            ui.label(egui::RichText::new(title).size(14.0).color(pal.ink));
+            ui.add(egui::Label::new(egui::RichText::new(sub).size(12.0).color(pal.ink_soft)).wrap());
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.add_space(16.0);
+            clicked = ui.add(egui::Label::new(egui::RichText::new(format!("{}  ›", link)).size(13.0).color(pal.link)).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
         });
     });
-    ui.add_space(12.0);
+    ui.add_space(8.0);
+    clicked
 }
 
 /// A small square button with a sign on it (↑, ↓, ×), lit up under the mouse; whether it was
 /// clicked.
-fn order_button(ui: &mut Ui, pal: &Pal, sign: &str, enabled: bool, tip: &str) -> bool {
+pub(super) fn order_button(ui: &mut Ui, pal: &Pal, sign: &str, enabled: bool, tip: &str) -> bool {
     let (r, resp) = ui.allocate_exact_size(vec2(26.0, 26.0), if enabled { Sense::click() } else { Sense::hover() });
     if enabled && resp.hovered() {
         ui.painter().rect_filled(r, Rounding::same(6.0), pal.hover);

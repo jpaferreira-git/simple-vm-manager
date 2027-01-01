@@ -158,7 +158,7 @@ impl App {
                 hosts.map(|h| (h.rref.clone(), h.name.clone(), d.whole_disks.iter().filter(|w| w.host == h.rref).map(|w| (w.clone(), d.whole_taken(w, &v.rref))).collect(), !h.disk_report.is_empty())).collect()
             },
             whole_host: v.whole_disk().and_then(|k| d.sr(&k.sr)).and_then(|x| x.host.as_deref()).and_then(|h| d.host(h)).map(|h| h.name.clone()).unwrap_or_default(),
-            order: self.helper.get(&s.id).and_then(|h| h.saved.as_ref()).and_then(|r| r.as_ref().ok()).filter(|x| x.order_on).and_then(|x| x.order.iter().position(|o| o.0 == v.uuid)).map(|i| i + 1),
+            order: self.helper.get(&s.id).and_then(|h| h.saved.as_ref()).and_then(|r| r.as_ref().ok()).and_then(|x| x.in_order().iter().position(|o| o.0 == v.uuid)).map(|i| i + 1),
             template,
         };
         let address = host_of.map(|h| h.address.clone()).unwrap_or_default();
@@ -590,7 +590,7 @@ pub(super) fn fit(p: &egui::Painter, text: &str, font: FontId, col: Color32, roo
 }
 
 /// A popover's head: its title in bold, and something about it on the right, softer.
-fn pop_head(ui: &mut Ui, pal: &Pal, title: &str, aside: &str) {
+pub(super) fn pop_head(ui: &mut Ui, pal: &Pal, title: &str, aside: &str) {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
     let p = ui.painter();
     let a = p.text(pos2(r.max.x, r.center().y), Align2::RIGHT_CENTER, aside, FontId::proportional(12.5), pal.ink_faint);
@@ -655,7 +655,7 @@ pub(super) fn close_popover(ui: &Ui) {
 }
 
 /// A choice in a popover: a tick when it's the one, its text and a softer second part.
-fn choice(ui: &mut Ui, pal: &Pal, text: &str, sub: &str, on: bool, enabled: bool) -> bool {
+pub(super) fn choice(ui: &mut Ui, pal: &Pal, text: &str, sub: &str, on: bool, enabled: bool) -> bool {
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), if enabled { Sense::click() } else { Sense::hover() });
     let p = ui.painter();
     if enabled && resp.hovered() {
@@ -1304,11 +1304,11 @@ fn startup(ui: &mut Ui, pal: &Pal, v: &VmInfo, at: &Around, out: &mut Vec<Intent
         if at.template {
             // (a template never starts: only how the VMs made from it boot)
         } else if let Some(n) = at.order {
-            // (the Helper VM starts it, in order: changed on the pool's Helper tab)
+            // (the Helper VM starts it, in order: changed on the pool's Startup tab)
             let (resp, _) = row(ui, pal, Some(Lead::Mark("power")), "Starts with its server", &format!("#{} in the Helper's order", n), Tail::Chevron, true, false);
-            if resp.on_hover_text("The Helper VM starts it, in order, when the pool starts: its list is on the pool's Helper tab").clicked() {
+            if resp.on_hover_text("The Helper VM starts it, in order, when the pool starts: the order is on the Startup tab").clicked() {
                 out.push(Intent::Select(format!("srv:{}", at.sid)));
-                out.push(Intent::Tab(Tab::Helper));
+                out.push(Intent::Tab(Tab::Startup));
             }
         } else {
             let (resp, _) = row(ui, pal, Some(Lead::Mark("power")), "Starts with its server", "", Tail::Switch(v.auto_power_on), can, false);

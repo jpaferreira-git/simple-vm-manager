@@ -2568,6 +2568,7 @@ fn vm_details(vm: &mut VmInfo, r: &Value, guest: &Value, metrics: &Value) {
     vm.tags = list(r, "tags");
     vm.folder = s(other, "folder");
     vm.auto_power_on = s(other, "auto_poweron") == "true";
+    (vm.ha_order, vm.ha_delay) = (n(r, "order"), n(r, "start_delay"));
     let hvm = !s(r, "HVM_boot_policy").is_empty();
     vm.virt_mode = match s(r, "domain_type").as_str() {
         "hvm" => "HVM",
@@ -2651,6 +2652,8 @@ impl Connection for RealConnection {
             no_vmss = s(r.get("restrictions").unwrap_or(&Value::Null), "restrict_vmss") == "true";
             no_usb = s(r.get("restrictions").unwrap_or(&Value::Null), "restrict_usb_passthrough") == "true";
             master = s(&r, "master");
+            pd.auto_power_on = s(r.get("other_config").unwrap_or(&Value::Null), "auto_poweron") == "true";
+            pd.ha_on = b(&r, "ha_enabled");
             pd.default_sr = Some(s(&r, "default_SR")).filter(|x| !x.is_empty() && x != "OpaqueRef:NULL");
             repos = list(&r, "repositories");
             pd.suspend_sr = Some(s(&r, "suspend_image_SR")).filter(|x| !x.is_empty() && x != "OpaqueRef:NULL");
@@ -5349,13 +5352,20 @@ fn demo_now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|t| t.as_secs() as i64).unwrap_or(0)
 }
 
+/// How the demo pool starts its VMs, for its Startup tab (SVM_DEMO_STARTUP): "pool-off" (the pool
+/// doesn't start any by themselves), "ha" (high availability is on), "stale" (its Helper VM hasn't
+/// been heard from for hours).
+fn demo_startup(how: &str) -> bool {
+    std::env::var("SVM_DEMO_STARTUP").is_ok_and(|v| v == how)
+}
+
 /// The demo's Helper VM's heartbeat.
 fn demo_heartbeat(h: &DemoHelper) -> String {
     let now = demo_now();
     let advice = crate::helper::Advice::parse(&h.advice).unwrap_or_default();
     let (bad, warn) = advice.split(&crate::helper::Notes::parse(&h.notes)).0.counts();
     let mut j = json!({
-        "version": h.version, "machine": "svm-helper", "address": "10.20.0.30", "vm": "", "since": now - 3 * 86400, "last_look": now - 30,
+        "version": h.version, "machine": "svm-helper", "address": "10.20.0.30", "vm": "", "since": now - 3 * 86400, "last_look": if demo_startup("stale") { now - 3 * 3600 } else { now - 30 },
         "claude": true, "review": { "on": true, "last": now - 2 * 86400 },
         "advice": { "on": true, "last": advice.at, "request": advice.request, "bad": bad, "warn": warn }, "watching": 2, "copy": 1, "requests": 1, "updates": 1,
     });
@@ -5590,7 +5600,7 @@ impl DemoConnection {
         Ok(())
     }
     pub fn new() -> DemoConnection {
-        let mut d = PoolData { name: "Demo Pool".into(), templates: demo_templates(), ..Default::default() };
+        let mut d = PoolData { name: "Demo Pool".into(), templates: demo_templates(), auto_power_on: !demo_startup("pool-off"), ha_on: demo_startup("ha"), ..Default::default() };
         let host = |r: &str, name: &str, addr: &str, master: bool| HostInfo {
             rref: r.into(),
             uuid: demo_uuid(),
@@ -7392,7 +7402,10 @@ impl Connection for DemoConnection {
         match change {
             VmChange::Name(n) => v.name = n.clone(),
             VmChange::Description(x) => v.description = x.clone(),
-            VmChange::AutoPowerOn(on) => v.auto_power_on = *on,
+            VmChange::AutoPowerOn(on) => {
+                v.auto_power_on = *on;
+                pool.auto_power_on |= *on; // (the pool has to allow it too)
+            }
             VmChange::BootOrder(o) => v.boot_order = boot_text(o),
             VmChange::Resources { vcpus, memory, .. } => {
                 if !off {
