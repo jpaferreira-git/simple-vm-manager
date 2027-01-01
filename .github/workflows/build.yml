@@ -17,7 +17,7 @@ jobs:
   linux:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: System libraries
@@ -35,7 +35,7 @@ jobs:
           cp target/release/simple-vm-manager dist/simple-vm-manager/
           cp -r packaging install.sh README.md LICENSE assets/fonts/LICENSE-Inter.txt dist/simple-vm-manager/
           tar -C dist -czf simple-vm-manager-linux-x86_64.tar.gz simple-vm-manager
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: simple-vm-manager-linux-x86_64
           path: simple-vm-manager-linux-x86_64.tar.gz
@@ -47,17 +47,17 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: simple-vm-manager-linux-x86_64
       - name: Release notes
         # the tagged commit's message, without its trailers (the app's "What's new" links here)
         run: git log -1 --format=%b | grep -v -E '^(Co-Authored-By|Signed-off-by):' > release-notes.md
       - name: Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: simple-vm-manager-linux-x86_64.tar.gz
           body_path: release-notes.md
@@ -68,7 +68,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: cargo audit
