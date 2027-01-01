@@ -101,7 +101,7 @@ to XenCenter, feature by feature: [Simple VM Manager and XenCenter](docs/xencent
     services you name (Home Assistant, the NAS…) and the servers' clocks;
   - makes up a snapshot schedule's missed time (XenServer's plugin never does it), mounts shared
     storage again on a server that started before the NAS, and starts VMs in order, with a wait
-    between them, when the pool starts;
+    between them, when the pool starts (the order is on the pool's *Startup* tab);
   - sends a weekly health review of the pool, and checks it every day for the Advisor.
 
   Claude explains serious alerts, writes the review and words the Advisor's checks. It uses your
@@ -137,6 +137,13 @@ to XenCenter, feature by feature: [Simple VM Manager and XenCenter](docs/xencent
   storage, its cards fitting the window as a server's do (a long list scrolls inside its card). When something is wrong (a server off or not answering, storage not mounted, the license
   running out, servers on different versions) its Details tab gets an orange dot and says what,
   under *Needs attention*.
+- **Startup** — a pool's (or a lone server's) tab: which VMs start by themselves when the servers
+  do, in what order, and which stay off until someone starts them. XenServer starts those with
+  their switch on, all with their server and in no set order; that's all there is without a Helper
+  VM. With one, the page also has the VMs it starts one after the other, once the pool is up: add
+  one, move it up or down, set the wait after it, then *Save the order*. VMs that high
+  availability restarts are listed apart, in its own order. It says so when something's in the
+  way: the pool has all this turned off, or the Helper VM isn't running or doesn't start itself.
 - **A pool's license, looked into** — a click on *License* (on its Overview, in its Details, in
   Settings, or on a license alert) opens a dialog that says how each server's license stands (its
   edition, a grace it's on, till when), tries the license server from this computer (its name, and

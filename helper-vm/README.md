@@ -18,7 +18,8 @@ once ran in dom0: if that add-on is still on your servers, its setup offers to r
   including EXT, NFS and LVM, where XenServer's own alarm can't.
 - Runs a snapshot schedule's missed run once (XenServer's plugin skips them).
 - Mounts shared storage again on a server that started before the NAS was up.
-- Starts the VMs on its list in order, once, after the pool starts.
+- Starts the VMs on its list in order, once, after the pool starts (the list is on the pool's
+  Startup tab, in the app).
 
 **When Simple VM Manager converts VMs** (VMware or Proxmox, its Convert page): copies their
 disks straight from the source into the pool, so they don't pass through your computer. It

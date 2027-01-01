@@ -108,6 +108,10 @@ pub struct VmInfo {
     pub auto_power_on: bool,
     /// High availability: "Restart", "Best effort", or empty when off.
     pub ha: String,
+    /// Where it comes among those high availability restarts (0 first), and the seconds waited
+    /// after it (XenServer's order and start_delay, for high availability and vApps only).
+    pub ha_order: i64,
+    pub ha_delay: i64,
     /// Its snapshots, the newest first.
     pub snapshots: Vec<SnapshotInfo>,
     /// The snapshot schedule it's on (XenServer's VMSS), if any.
@@ -942,6 +946,10 @@ pub struct PoolData {
     pub templates: Vec<TemplateInfo>,
     /// The pool's default storage, if set.
     pub default_sr: Option<String>,
+    /// VMs set to start with their server do (the pool's own auto_poweron, needed besides each
+    /// VM's); and high availability is on.
+    pub auto_power_on: bool,
+    pub ha_on: bool,
     /// The templates people made (from their VMs or snapshots), not the built-in ones; they have
     /// disks of their own, copied into each VM made from them.
     pub user_templates: Vec<VmInfo>,
