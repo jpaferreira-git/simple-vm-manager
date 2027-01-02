@@ -72,13 +72,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: cargo audit
-        # quick-xml (RUSTSEC-2026-0194, -0195) comes with the accessibility layer (accesskit, zbus):
-        # only a newer egui brings a fixed one, and it reads the system's own D-Bus descriptions.
-        # zbus 4 (RUSTSEC-2026-0724) comes with that layer too, and with keyring 3: only zbus 5.19.1
-        # and 6.9.0 have the fix, so it takes egui 0.32+ and keyring 4. Until then, a program already
-        # running as the same user can cut the app off from the session bus: screen readers lose it
-        # till it restarts and a saved password can't be read meanwhile; nothing else stops, and
-        # nothing leaks. Take it out once egui and keyring are updated.
         run: |
           cargo install cargo-audit --locked
-          cargo audit --ignore RUSTSEC-2026-0194 --ignore RUSTSEC-2026-0195 --ignore RUSTSEC-2026-0724
+          cargo audit

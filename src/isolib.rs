@@ -8,7 +8,7 @@ use crate::app::{dialog_button, dialog_buttons, dialog_window, field_label, flat
 use crate::conn::ApiError;
 use crate::model::IsoLibrary;
 use crate::theme::Pal;
-use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Rect, Rounding, Sense, Stroke, Ui};
+use eframe::egui::{self, pos2, vec2, Align2, Color32, CornerRadius, FontId, Rect, Sense, Stroke, Ui};
 use std::time::{Duration, Instant};
 
 const SMB_VERSIONS: [&str; 2] = ["3.0", "1.0"];
@@ -265,7 +265,7 @@ pub(crate) fn advanced(ui: &mut Ui, pal: &Pal, open: &mut bool, summary: &str) {
     ui.add_space(2.0);
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
     if resp.hovered() {
-        ui.painter().rect_filled(r, Rounding::same(5.0), pal.hover);
+        ui.painter().rect_filled(r, CornerRadius::same(5), pal.hover);
     }
     let c = pos2(r.min.x + 10.0, r.center().y);
     let chev = if *open { vec![c + vec2(-3.5, -1.5), c + vec2(0.0, 2.0), c + vec2(3.5, -1.5)] } else { vec![c + vec2(-1.5, -3.5), c + vec2(2.0, 0.0), c + vec2(-1.5, 3.5)] };
@@ -288,7 +288,7 @@ pub(crate) fn note(ui: &mut Ui, pal: &Pal, text: &str) {
 /// A row of options, the chosen one raised; returns true when the choice changed.
 pub(crate) fn segmented(ui: &mut Ui, pal: &Pal, options: &[&str], chosen: &mut usize, width: f32) -> bool {
     let (r, _) = ui.allocate_exact_size(vec2(width, 26.0), Sense::hover());
-    ui.painter().rect_filled(r, Rounding::same(6.0), pal.rail);
+    ui.painter().rect_filled(r, CornerRadius::same(6), pal.rail);
     let part = r.width() / options.len() as f32;
     let mut changed = false;
     for (i, o) in options.iter().enumerate() {
@@ -296,7 +296,7 @@ pub(crate) fn segmented(ui: &mut Ui, pal: &Pal, options: &[&str], chosen: &mut u
         let resp = ui.interact(pr, ui.id().with(("seg", *o)), Sense::click());
         let on = *chosen == i;
         if on {
-            ui.painter().rect(pr, Rounding::same(4.5), pal.surface, Stroke::new(1.0_f32, pal.border));
+            ui.painter().rect(pr, CornerRadius::same(5), pal.surface, Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Middle);
         }
         let col = if !ui.is_enabled() { pal.ink_faint } else if on || resp.hovered() { pal.ink } else { pal.ink_soft };
         ui.painter().text(pr.center(), Align2::CENTER_CENTER, *o, FontId::proportional(12.5), col);
@@ -327,7 +327,7 @@ pub(crate) fn failure_panel(ui: &mut Ui, pal: &Pal, f: &mut Failure) {
             }
         });
     });
-    egui::Frame::none().fill(Color32::from_rgb(13, 17, 23)).rounding(Rounding::same(6.0)).inner_margin(egui::Margin::same(10.0)).show(ui, |ui| {
+    egui::Frame::NONE.fill(Color32::from_rgb(13, 17, 23)).corner_radius(CornerRadius::same(6)).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         egui::ScrollArea::vertical().max_height(150.0).auto_shrink([false, true]).show(ui, |ui| {
             for (i, line) in f.transcript.lines().enumerate() {

@@ -564,7 +564,7 @@ impl App {
                         let p = ui.painter();
                         let bg = if resp.hovered() && !on { pal.hover } else { pal.surface };
                         let stroke = if on { Stroke::new(1.5_f32, pal.accent) } else { Stroke::new(1.0_f32, pal.border.gamma_multiply(0.7)) };
-                        p.rect(r, Rounding::same(10.0), bg, stroke);
+                        p.rect(r, CornerRadius::same(10), bg, stroke, egui::StrokeKind::Middle);
                         let (dot, state) = match &e.state {
                             SrcState::Ready => (if e.conf.kind == Kind::Files { None } else { Some(pal.green) }, (format!("{} VM{}", e.vms.len(), if e.vms.len() == 1 { "" } else { "s" }), pal.ink_soft)),
                             SrcState::Connecting => (Some(pal.accent), ("Connecting…".to_string(), pal.ink_soft)),
@@ -604,14 +604,14 @@ impl App {
                                 act_unlock = Some(i);
                             }
                         }
-                        resp.context_menu(|ui| {
+                        crate::menus::context(&resp, |ui| {
                             if e.conf.kind != Kind::Files && ui.button("Look again").clicked() {
                                 act_list = Some(i);
-                                ui.close_menu();
+                                crate::menus::close(ui);
                             }
                             if matches!(e.conf.kind, Kind::Vmware | Kind::Proxmox) && ui.button("Forget this source").clicked() {
                                 act_forget = Some(i);
-                                ui.close_menu();
+                                crate::menus::close(ui);
                             }
                         });
                     }
@@ -756,16 +756,16 @@ impl App {
                 if col == 0 {
                     let b = Rect::from_center_size(pos2(r.min.x + 9.0, r.center().y), vec2(16.0, 16.0));
                     if v.blocked.is_some() {
-                        p.rect_stroke(b, Rounding::same(4.0), Stroke::new(1.2_f32, pal.border));
+                        p.rect_stroke(b, CornerRadius::same(4), Stroke::new(1.2_f32, pal.border), egui::StrokeKind::Middle);
                         return;
                     }
                     let on = ticks.contains(&v.id);
                     let resp = ui.interact(b.expand(4.0), ui.id().with(("conv-tick", &v.id)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
                     if on {
-                        p.rect_filled(b, Rounding::same(4.0), pal.accent);
+                        p.rect_filled(b, CornerRadius::same(4), pal.accent);
                         paint_glyph(&p, b.shrink(1.0), "check", pal.on_accent);
                     } else {
-                        p.rect_stroke(b, Rounding::same(4.0), Stroke::new(1.2_f32, if resp.hovered() || hot { pal.ink_soft } else { pal.border_strong }));
+                        p.rect_stroke(b, CornerRadius::same(4), Stroke::new(1.2_f32, if resp.hovered() || hot { pal.ink_soft } else { pal.border_strong }), egui::StrokeKind::Middle);
                     }
                     if resp.clicked() {
                         toggled = Some(v.id.clone());
@@ -1090,9 +1090,9 @@ impl App {
         let mut mark: Option<String> = None;
         let mut new_pool: Option<u32> = None;
         let title = format!("Convert {} from {}", if w.vms.len() == 1 { "1 VM".to_string() } else { format!("{} VMs", w.vms.len()) }, from);
-        let max_h = ctx.screen_rect().height() - 120.0;
+        let max_h = ctx.content_rect().height() - 120.0;
         dialog_window(ctx, &title).show(ctx, |ui| {
-            ui.set_width(720.0f32.min(ctx.screen_rect().width() - 60.0));
+            ui.set_width(720.0f32.min(ctx.content_rect().width() - 60.0));
             combo_style(ui, &pal);
             // its two steps
             ui.horizontal(|ui| {
@@ -1269,11 +1269,11 @@ impl App {
                     });
                     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width() - 8.0, 6.0), Sense::hover());
                     let p = ui.painter();
-                    p.rect_filled(r, Rounding::same(3.0), pal.border);
+                    p.rect_filled(r, CornerRadius::same(3), pal.border);
                     let a = (used / size).min(1.0) as f32;
                     let b = ((used + need as f64) / size).min(1.0) as f32;
-                    p.rect_filled(Rect::from_min_size(r.min, vec2(r.width() * a, r.height())), Rounding::same(3.0), pal.blue);
-                    p.rect_filled(Rect::from_min_max(pos2(r.min.x + r.width() * a, r.min.y), pos2(r.min.x + r.width() * b, r.max.y)), Rounding::same(0.0), if fits { Color32::from_rgb(227, 179, 65) } else { pal.red });
+                    p.rect_filled(Rect::from_min_size(r.min, vec2(r.width() * a, r.height())), CornerRadius::same(3), pal.blue);
+                    p.rect_filled(Rect::from_min_max(pos2(r.min.x + r.width() * a, r.min.y), pos2(r.min.x + r.width() * b, r.max.y)), CornerRadius::same(0), if fits { Color32::from_rgb(227, 179, 65) } else { pal.red });
                 });
             });
         }
@@ -1281,7 +1281,7 @@ impl App {
         if !w.nets.is_empty() {
             ui.add_space(6.0);
             ui.label(egui::RichText::new("NETWORKS  ·  WHERE EACH NETWORK CARD GOES IN THE POOL").size(11.0).color(pal.ink_faint));
-            egui::Frame::none().stroke(Stroke::new(1.0_f32, pal.border)).rounding(Rounding::same(8.0)).inner_margin(egui::Margin::symmetric(10.0, 6.0)).show(ui, |ui| {
+            egui::Frame::NONE.corner_radius(CornerRadius::same(8)).inner_margin(egui::Margin::symmetric(10, 6)).edge(Stroke::new(1.0_f32, pal.border)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 for (k, x) in w.nets.iter_mut().enumerate() {
                     if k > 0 {
@@ -1528,7 +1528,7 @@ impl App {
                     Some(Err(_)) if job.cancel.load(std::sync::atomic::Ordering::Relaxed) => (pal.border, pal.sidebar),
                     Some(Err(_)) => (pal.red.gamma_multiply(0.6), pal.sidebar),
                 };
-                egui::Frame::none().fill(fill).stroke(Stroke::new(1.0_f32, border)).rounding(Rounding::same(10.0)).inner_margin(egui::Margin::symmetric(14.0, 10.0)).show(ui, |ui| {
+                egui::Frame::NONE.fill(fill).corner_radius(CornerRadius::same(10)).inner_margin(egui::Margin::symmetric(14, 10)).edge(Stroke::new(1.0_f32, border)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing.y = 6.0;
                     // its name, where from and to, and its buttons
@@ -1664,7 +1664,7 @@ fn wizard_prepare(ui: &mut Ui, pal: &Pal, w: &mut Wizard, conv: &ConvView, runs:
         let k = (w.key.clone(), v.vm.id.clone());
         let prepared = conv.prepared.iter().any(|(s, id, _)| *s == w.key && *id == v.vm.id);
         let state = conv.preparing.get(&k);
-        egui::Frame::none().stroke(Stroke::new(1.0_f32, pal.border)).rounding(Rounding::same(8.0)).inner_margin(egui::Margin::symmetric(10.0, 8.0)).show(ui, |ui| {
+        egui::Frame::NONE.corner_radius(CornerRadius::same(8)).inner_margin(egui::Margin::symmetric(10, 8)).edge(Stroke::new(1.0_f32, pal.border)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(v.name.as_str()).strong().color(pal.ink));
@@ -1718,7 +1718,7 @@ fn wizard_prepare(ui: &mut Ui, pal: &Pal, w: &mut Wizard, conv: &ConvView, runs:
             }
             // or paste it
             let cmd = if v.vm.family == Family::Windows { convert::prep::windows_command() } else { convert::prep::linux_command() };
-            egui::Frame::none().fill(pal.rail).stroke(Stroke::new(1.0_f32, pal.border)).rounding(Rounding::same(6.0)).inner_margin(egui::Margin::symmetric(8.0, 5.0)).show(ui, |ui| {
+            egui::Frame::NONE.fill(pal.rail).corner_radius(CornerRadius::same(6)).inner_margin(egui::Margin::symmetric(8, 5)).edge(Stroke::new(1.0_f32, pal.border)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     let copied = w.copied.contains(&v.vm.id);
@@ -1778,7 +1778,7 @@ fn wizard_prepare(ui: &mut Ui, pal: &Pal, w: &mut Wizard, conv: &ConvView, runs:
     if !files {
         text.push_str(&format!("The originals stay on {}, off; delete them there once the new ones work.", kind));
     }
-    egui::Frame::none().fill(pal.hover).rounding(Rounding::same(8.0)).inner_margin(egui::Margin::symmetric(10.0, 8.0)).show(ui, |ui| {
+    egui::Frame::NONE.fill(pal.hover).corner_radius(CornerRadius::same(8)).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.add(egui::Label::new(egui::RichText::new(text).size(12.5).color(pal.ink)).wrap());
     });

@@ -206,7 +206,7 @@ impl Form {
     /// Its day and time, and how long till then.
     pub fn when_row(&mut self, ui: &mut Ui, pal: &Pal, now: i64) {
         let today = (now + local_offset(now)).div_euclid(DAY);
-        self.listing = ui.memory(|m| m.any_popup_open());
+        self.listing = egui::Popup::is_any_open(ui.ctx());
         ui.horizontal(|ui| {
             field_label(ui, "On", LABEL_WIDTH);
             combo_style(ui, pal);

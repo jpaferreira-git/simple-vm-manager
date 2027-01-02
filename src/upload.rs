@@ -7,7 +7,7 @@ use crate::conn::WebFile;
 use crate::icons::paint_glyph;
 use crate::model::{fmt_bytes, iso_file_name};
 use crate::theme::Pal;
-use eframe::egui::{self, pos2, vec2, Align2, FontFamily, FontId, Rect, Rounding, Sense, Stroke, Ui};
+use eframe::egui::{self, pos2, vec2, Align2, CornerRadius, FontFamily, FontId, Rect, Sense, Stroke, Ui};
 use std::time::{Duration, Instant};
 
 /// How long typing must pause before the link is checked.
@@ -223,9 +223,9 @@ fn choice(ui: &mut Ui, pal: &Pal, glyph: &str, title: &str, text: &str) -> bool 
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 62.0), Sense::click());
     let p = ui.painter();
     let hot = resp.hovered();
-    p.rect(r, Rounding::same(8.0), if hot { pal.hover } else { pal.surface }, Stroke::new(1.0_f32, if hot { pal.accent } else { pal.border }));
+    p.rect(r, CornerRadius::same(8), if hot { pal.hover } else { pal.surface }, Stroke::new(1.0_f32, if hot { pal.accent } else { pal.border }), egui::StrokeKind::Middle);
     let icon = Rect::from_center_size(pos2(r.min.x + 32.0, r.center().y), vec2(36.0, 36.0));
-    p.rect_filled(icon, Rounding::same(8.0), pal.accent.gamma_multiply(if pal.dark { 0.22 } else { 0.12 }));
+    p.rect_filled(icon, CornerRadius::same(8), pal.accent.gamma_multiply(if pal.dark { 0.22 } else { 0.12 }));
     paint_glyph(p, Rect::from_center_size(icon.center(), vec2(16.0, 16.0)), glyph, pal.accent);
     let x = r.min.x + 62.0;
     p.text(pos2(x, r.center().y - 9.0), Align2::LEFT_CENTER, title, FontId::new(14.0, FontFamily::Name("bold".into())), pal.ink);

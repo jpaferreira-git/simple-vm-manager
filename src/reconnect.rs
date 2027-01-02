@@ -315,7 +315,7 @@ impl ReconnectDialog {
             }
         }
         if let Some(c) = self.console.as_mut() {
-            let h = (ui.ctx().screen_rect().height() - 430.0).clamp(220.0, 360.0);
+            let h = (ui.ctx().content_rect().height() - 430.0).clamp(220.0, 360.0);
             let w = ui.available_width();
             ui.allocate_ui(vec2(w, h), |ui| {
                 ui.set_min_size(vec2(w, h));

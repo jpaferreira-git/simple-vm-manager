@@ -24,7 +24,7 @@ use crate::model::*;
 use crate::newvm::alert;
 use crate::reconnect::{soft, step};
 use crate::theme::Pal;
-use eframe::egui::{self, pos2, vec2, Align2, FontId, Key, Rect, Rounding, Sense, Stroke, Ui};
+use eframe::egui::{self, pos2, vec2, Align2, CornerRadius, FontId, Key, Rect, Sense, Stroke, Ui};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -413,7 +413,7 @@ impl WholeDialog {
             }
         }
         if let Some(c) = self.console.as_mut() {
-            let h = (ui.ctx().screen_rect().height() - 330.0).clamp(220.0, 360.0);
+            let h = (ui.ctx().content_rect().height() - 330.0).clamp(220.0, 360.0);
             let w = ui.available_width();
             ui.allocate_ui(vec2(w, h), |ui| {
                 ui.set_min_size(vec2(w, h));
@@ -485,9 +485,9 @@ fn disk_row(ui: &mut Ui, pal: &Pal, name: &str, size: i64, sub: &str, on: bool, 
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), if enabled { Sense::click() } else { Sense::hover() });
     let p = ui.painter();
     if on {
-        p.rect(r, Rounding::same(6.0), pal.hover, Stroke::new(1.0_f32, pal.accent));
+        p.rect(r, CornerRadius::same(6), pal.hover, Stroke::new(1.0_f32, pal.accent), egui::StrokeKind::Middle);
     } else if enabled && resp.hovered() {
-        p.rect_filled(r, Rounding::same(6.0), pal.hover);
+        p.rect_filled(r, CornerRadius::same(6), pal.hover);
     }
     let at = pos2(r.min.x + 17.0, r.center().y);
     if on {

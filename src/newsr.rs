@@ -9,8 +9,8 @@ use crate::conn::ApiError;
 use crate::isolib::{advanced, failure_panel, mount_trouble, note, segmented, Failure, MountTrouble, NFS_VERSIONS};
 use crate::model::NfsStorage;
 use crate::newvm::alert;
-use crate::theme::Pal;
-use eframe::egui::{self, pos2, vec2, Align2, FontId, Rect, Rounding, Sense};
+use crate::theme::{Edge, Pal};
+use eframe::egui::{self, pos2, vec2, Align2, CornerRadius, FontId, Rect, Sense};
 use std::time::Duration;
 
 pub enum StorageAction {
@@ -276,8 +276,8 @@ impl StorageDialog {
             Some(Ok(paths)) => {
                 let (server, paths) = (x.server.clone(), paths.clone());
                 let now = NfsStorage::parts(&self.location).1;
-                let outer = egui::Margin { left: indent, ..Default::default() };
-                egui::Frame::none().outer_margin(outer).stroke(egui::Stroke::new(1.0_f32, pal.border)).rounding(Rounding::same(6.0)).inner_margin(egui::Margin::same(3.0)).show(ui, |ui| {
+                let outer = egui::Margin { left: indent as i8, ..Default::default() };
+                egui::Frame::NONE.outer_margin(outer).corner_radius(CornerRadius::same(6)).inner_margin(egui::Margin::same(3)).edge(egui::Stroke::new(1.0_f32, pal.border)).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         // about four rows, then it scrolls
                         egui::ScrollArea::vertical().max_height(108.0).auto_shrink([false, true]).show(ui, |ui| {
@@ -286,7 +286,7 @@ impl StorageDialog {
                                 let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
                                 let on = *p == now;
                                 if on || resp.hovered() {
-                                    ui.painter().rect_filled(r, Rounding::same(4.0), if on { pal.nav_on } else { pal.hover });
+                                    ui.painter().rect_filled(r, CornerRadius::same(4), if on { pal.nav_on } else { pal.hover });
                                 }
                                 crate::icons::paint_glyph(ui.painter(), Rect::from_center_size(pos2(r.min.x + 14.0, r.center().y), vec2(14.0, 14.0)), "folder", pal.ink_soft);
                                 ui.painter().text(pos2(r.min.x + 30.0, r.center().y), Align2::LEFT_CENTER, p, FontId::proportional(13.0), pal.ink);

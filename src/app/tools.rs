@@ -388,7 +388,7 @@ pub(super) fn tool_entries(ui: &mut Ui, pal: &Pal, entries: Vec<Entry>, out: &mu
     for (glyph, label, intent, ok, why) in entries {
         let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), if ok { Sense::click() } else { Sense::hover() });
         if ok && resp.hovered() {
-            ui.painter().rect_filled(r, Rounding::same(5.0), pal.hover);
+            ui.painter().rect_filled(r, CornerRadius::same(5), pal.hover);
         }
         let ink = if ok { pal.ink } else { pal.ink_faint };
         paint_glyph(ui.painter(), Rect::from_min_size(r.min + vec2(7.0, 7.0), vec2(16.0, 16.0)), glyph, if ok { pal.accent } else { pal.ink_faint });
@@ -396,7 +396,7 @@ pub(super) fn tool_entries(ui: &mut Ui, pal: &Pal, entries: Vec<Entry>, out: &mu
         let resp = if ok { resp } else { resp.on_hover_text(why) };
         if ok && resp.clicked() {
             out.push(intent);
-            ui.close_menu();
+            crate::menus::close(ui);
         }
     }
 }
@@ -422,7 +422,7 @@ pub(super) fn menu_row(ui: &mut Ui, pal: &Pal, icon: Icon, label: &str, shortcut
 pub(super) fn action_row(ui: &mut Ui, pal: &Pal, icon: Icon, label: &str, shortcut: &str, ok: bool, why: &str) -> bool {
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), if ok { Sense::click() } else { Sense::hover() });
     if ok && resp.hovered() {
-        ui.painter().rect_filled(r, Rounding::same(5.0), pal.hover);
+        ui.painter().rect_filled(r, CornerRadius::same(5), pal.hover);
     }
     match icon {
         Icon::Tool(op) => paint_tool(ui.painter(), Rect::from_min_size(r.min + vec2(4.0, 5.0), vec2(20.0, 20.0)), op, ok, pal),
@@ -435,7 +435,7 @@ pub(super) fn action_row(ui: &mut Ui, pal: &Pal, icon: Icon, label: &str, shortc
     let resp = if ok || why.is_empty() { resp } else { resp.on_hover_text(why) };
     let clicked = ok && resp.clicked();
     if clicked {
-        ui.close_menu();
+        crate::menus::close(ui);
     }
     clicked
 }
@@ -451,7 +451,7 @@ pub(super) fn submenu_row(ui: &mut Ui, pal: &Pal, glyph: &str, label: &str, ok: 
         for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
             w.bg_stroke = Stroke::NONE;
             w.expansion = 0.0;
-            w.rounding = Rounding::same(5.0);
+            w.corner_radius = CornerRadius::same(5);
             w.fg_stroke.color = pal.ink;
             w.weak_bg_fill = pal.hover;
         }
@@ -477,7 +477,7 @@ pub(super) fn red_entry(ui: &mut Ui, pal: &Pal, glyph: &str, label: &str, intent
 pub(super) fn red_entry_if(ui: &mut Ui, pal: &Pal, glyph: &str, label: &str, intent: Intent, ok: bool, why: &str, out: &mut Vec<Intent>) {
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), if ok { Sense::click() } else { Sense::hover() });
     if ok && resp.hovered() {
-        ui.painter().rect_filled(r, Rounding::same(5.0), pal.red.gamma_multiply(if pal.dark { 0.22 } else { 0.10 }));
+        ui.painter().rect_filled(r, CornerRadius::same(5), pal.red.gamma_multiply(if pal.dark { 0.22 } else { 0.10 }));
     }
     let col = if ok { pal.red } else { pal.ink_faint };
     paint_glyph(ui.painter(), Rect::from_min_size(r.min + vec2(7.0, 7.0), vec2(16.0, 16.0)), glyph, col);
@@ -485,7 +485,7 @@ pub(super) fn red_entry_if(ui: &mut Ui, pal: &Pal, glyph: &str, label: &str, int
     let resp = if ok || why.is_empty() { resp } else { resp.on_hover_text(why) };
     if ok && resp.clicked() {
         out.push(intent);
-        ui.close_menu();
+        crate::menus::close(ui);
     }
 }
 
@@ -504,7 +504,7 @@ pub(super) fn migrate_rows(ui: &mut Ui, pal: &Pal, sid: u32, vm: &str, targets: 
         let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), if ok { Sense::click() } else { Sense::hover() });
         let hovered = ok && resp.hovered();
         if hovered {
-            ui.painter().rect_filled(r, Rounding::same(5.0), pal.hover);
+            ui.painter().rect_filled(r, CornerRadius::same(5), pal.hover);
         }
         let kind = if !t.up {
             IconKind::HostOff
@@ -532,7 +532,7 @@ pub(super) fn migrate_rows(ui: &mut Ui, pal: &Pal, sid: u32, vm: &str, targets: 
                 Some(MigrateGo::Now(m)) => Some(Intent::MigrateVm(sid, m.clone())),
                 _ => Some(Intent::MoveVm(sid, vm.to_string(), Some(t.host.clone()))),
             };
-            ui.close_menu();
+            crate::menus::close(ui);
         }
     }
     out

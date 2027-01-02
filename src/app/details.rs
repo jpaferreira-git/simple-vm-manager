@@ -177,10 +177,7 @@ impl App {
         let tip = if first_read { "Once every field is read" } else { "Save all of it (every field, not only those found) as a spreadsheet (CSV) or a PDF" };
         let up = flat_button(&mut right, "download", "Export", None, !first_read, w < 420.0, &pal).on_hover_text(tip).on_disabled_hover_text(tip);
         let menu = right.id().with("details-export");
-        if up.clicked() {
-            right.memory_mut(|m| m.toggle_popup(menu));
-        }
-        egui::popup::popup_below_widget(&right, menu, &up, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+        crate::menus::list(menu, up.clicked(), &up, |ui| {
             ui.set_min_width(230.0);
             ui.label(egui::RichText::new("Export as").size(12.0).color(pal.ink_soft));
             if ui.button("CSV  ·  for a spreadsheet…").clicked() {

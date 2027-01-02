@@ -749,7 +749,7 @@ fn fact(ui: &mut Ui, pal: &Pal, w: f32, label_w: f32, f: &Fact) -> (egui::Respon
     let resp = if f.tip.is_empty() { resp } else { resp.on_hover_text(&f.tip) };
     let p = ui.painter().clone();
     if f.link && resp.hovered() {
-        p.rect_filled(r.expand2(vec2(8.0, -1.0)), Rounding::same(6.0), pal.hover);
+        p.rect_filled(r.expand2(vec2(8.0, -1.0)), CornerRadius::same(6), pal.hover);
     }
     p.text(pos2(r.min.x, r.center().y), Align2::LEFT_CENTER, f.label, FontId::proportional(13.0), pal.ink_faint);
     let mut x = r.min.x + label_w;
@@ -770,7 +770,7 @@ fn fact(ui: &mut Ui, pal: &Pal, w: f32, label_w: f32, f: &Fact) -> (egui::Respon
         let b = Rect::from_center_size(pos2(gr.max.x + 17.0, r.center().y), vec2(22.0, 22.0));
         let resp = ui.interact(b, ui.id().with(("copy", f.label)), Sense::click()).on_hover_text("Copy the address");
         if resp.hovered() {
-            p.rect_filled(b, Rounding::same(5.0), pal.hover);
+            p.rect_filled(b, CornerRadius::same(5), pal.hover);
         }
         paint_glyph(&p, Rect::from_center_size(b.center(), vec2(14.0, 14.0)), "copy", pal.ink_soft);
         if resp.clicked() {
@@ -785,7 +785,7 @@ fn fact(ui: &mut Ui, pal: &Pal, w: f32, label_w: f32, f: &Fact) -> (egui::Respon
         let hit = ui.interact(b, ui.id().with(("fact-button", f.label)), if enabled { Sense::click() } else { Sense::hover() });
         let hit = if enabled { hit.on_hover_cursor(egui::CursorIcon::PointingHand) } else { hit };
         let hit = if f.button_tip.is_empty() { hit } else { hit.on_hover_text(&f.button_tip) };
-        p.rect(b, Rounding::same(12.0), if enabled && hit.hovered() { pal.hover } else { Color32::TRANSPARENT }, Stroke::new(1.0_f32, if enabled { pal.accent.gamma_multiply(0.7) } else { pal.border }));
+        p.rect(b, CornerRadius::same(12), if enabled && hit.hovered() { pal.hover } else { Color32::TRANSPARENT }, Stroke::new(1.0_f32, if enabled { pal.accent.gamma_multiply(0.7) } else { pal.border }), egui::StrokeKind::Middle);
         p.text(b.center(), Align2::CENTER_CENTER, label, FontId::proportional(12.5), if enabled { pal.accent } else { pal.ink_faint });
         pressed = enabled && hit.clicked();
     }
@@ -958,8 +958,8 @@ fn short_cpu(model: &str) -> String {
 
 /// A bar in parts, each a share of the whole in its colour, over a track; rounded at its ends.
 fn bar(p: &egui::Painter, pal: &Pal, r: Rect, parts: &[(f64, Color32)]) {
-    let round = r.height() / 2.0;
-    p.rect_filled(r, Rounding::same(round), pal.stripe);
+    let round = (r.height() / 2.0).ceil() as u8;
+    p.rect_filled(r, CornerRadius::same(round), pal.stripe);
     let mut x = r.min.x;
     for (share, col) in parts {
         let pw = (*share as f32 * r.width()).clamp(0.0, r.max.x - x);
@@ -967,7 +967,7 @@ fn bar(p: &egui::Painter, pal: &Pal, r: Rect, parts: &[(f64, Color32)]) {
             continue;
         }
         let (first, end) = (x <= r.min.x + 0.5, x + pw >= r.max.x - 0.5);
-        let rounding = Rounding { nw: if first { round } else { 0.0 }, sw: if first { round } else { 0.0 }, ne: if end { round } else { 0.0 }, se: if end { round } else { 0.0 } };
+        let rounding = CornerRadius { nw: if first { round } else { 0 }, sw: if first { round } else { 0 }, ne: if end { round } else { 0 }, se: if end { round } else { 0 } };
         p.rect_filled(Rect::from_min_size(pos2(x, r.min.y), vec2(pw, r.height())), rounding, *col);
         x += pw;
     }
@@ -1008,7 +1008,7 @@ fn load_row(ui: &mut Ui, pal: &Pal, l: &LoadLine, mem_w: f32, last: bool) -> egu
     let p = ui.painter().clone();
     let hot = resp.hovered();
     if hot {
-        p.rect_filled(r.shrink2(vec2(5.0, 2.0)), Rounding::same(8.0), pal.hover);
+        p.rect_filled(r.shrink2(vec2(5.0, 2.0)), CornerRadius::same(8), pal.hover);
     }
     let cy = r.center().y;
     paint_icon(&p, Rect::from_min_size(pos2(r.min.x + 16.0, cy - 8.0), vec2(16.0, 16.0)), l.icon, pal, if hot { pal.hover } else { pal.surface });
@@ -1071,7 +1071,7 @@ fn spark(p: &egui::Painter, r: Rect, s: &[f64], col: Color32) {
 pub(super) fn pill(p: &egui::Painter, pal: &Pal, at: egui::Pos2, text: &str, col: Color32) -> f32 {
     let g = p.layout_no_wrap(text.to_string(), FontId::new(11.0, egui::FontFamily::Name("bold".into())), col);
     let r = Rect::from_min_size(pos2(at.x, at.y - 9.0), vec2(g.size().x + 14.0, 18.0));
-    p.rect_filled(r, Rounding::same(9.0), col.gamma_multiply(if pal.dark { 0.2 } else { 0.13 }));
+    p.rect_filled(r, CornerRadius::same(9), col.gamma_multiply(if pal.dark { 0.2 } else { 0.13 }));
     p.galley(pos2(r.min.x + 7.0, r.center().y - g.size().y / 2.0), g, col);
     r.width()
 }
@@ -1085,7 +1085,7 @@ fn store_row(ui: &mut Ui, pal: &Pal, d: &PoolData, x: &SrInfo, aside: &str, trou
     let p = ui.painter().clone();
     let hot = resp.hovered();
     if hot {
-        p.rect_filled(r.shrink2(vec2(5.0, 2.0)), Rounding::same(8.0), pal.hover);
+        p.rect_filled(r.shrink2(vec2(5.0, 2.0)), CornerRadius::same(8), pal.hover);
     }
     let top = r.min.y + 22.0;
     paint_icon(&p, Rect::from_min_size(pos2(r.min.x + 16.0, top - 8.0), vec2(16.0, 16.0)), sr_icon(d, x, false), pal, if hot { pal.hover } else { pal.surface });
@@ -1204,7 +1204,7 @@ fn nic_row(ui: &mut Ui, pal: &Pal, n: &HostNic, traffic: Option<&(String, Vec<f6
     let resp = ui.interact(pen, ui.id().with(("ip", &n.pif)), if up { Sense::click() } else { Sense::hover() });
     let resp = if up { resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Change its address…") } else { resp.on_hover_text("Its address can be changed once the server answers") };
     if up && resp.hovered() {
-        p.rect_filled(pen, Rounding::same(6.0), pal.hover);
+        p.rect_filled(pen, CornerRadius::same(6), pal.hover);
     }
     let col = if !up { pal.ink_faint.gamma_multiply(0.45) } else if resp.hovered() { pal.accent } else { pal.ink_soft };
     paint_glyph(&p, Rect::from_center_size(pen.center(), vec2(16.0, 16.0)), "edit", col);

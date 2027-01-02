@@ -5,7 +5,7 @@
 use crate::app::{dialog_button, dialog_buttons, dialog_window, field_label, text_field, Look};
 use crate::model::*;
 use crate::theme::Pal;
-use eframe::egui::{self, Rounding, Ui};
+use eframe::egui::{self, CornerRadius, Ui};
 use std::net::Ipv4Addr;
 
 const LABEL: f32 = 104.0;
@@ -225,7 +225,7 @@ impl IpDialog {
                 if self.mode == 1 {
                     text.push_str(" With DHCP its address may change: if it does, connect again at the new one.");
                 }
-                egui::Frame::none().fill(pal.orange.gamma_multiply(if pal.dark { 0.16 } else { 0.10 })).rounding(Rounding::same(8.0)).inner_margin(egui::Margin::symmetric(12.0, 9.0)).show(ui, |ui| {
+                egui::Frame::NONE.fill(pal.orange.gamma_multiply(if pal.dark { 0.16 } else { 0.10 })).corner_radius(CornerRadius::same(8)).inner_margin(egui::Margin::symmetric(12, 9)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.add(egui::Label::new(egui::RichText::new(text).size(12.5).color(pal.ink)).wrap());
                 });

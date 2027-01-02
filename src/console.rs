@@ -22,7 +22,7 @@ use crate::app::{dialog_button, Look};
 use crate::conn::{Connection, ConsoleStream};
 use crate::scrollback::Scrollback;
 use crate::theme::Pal;
-use eframe::egui::{self, pos2, vec2, Align2, Color32, Event, FontId, Key, Modifiers, Rect, Rounding, Sense, Stroke, Ui};
+use eframe::egui::{self, pos2, vec2, Align2, Color32, CornerRadius, Event, FontId, Key, Modifiers, Rect, Sense, Stroke, Ui};
 use std::io::{ErrorKind, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -1914,7 +1914,7 @@ impl ConsoleView {
 
         let area = ui.available_rect_before_wrap();
         let area = Rect::from_min_max(area.min, pos2(area.max.x, area.max.y - 10.0));
-        ui.painter().rect_filled(area, Rounding::same(4.0), SCREEN_BG);
+        ui.painter().rect_filled(area, CornerRadius::same(4), SCREEN_BG);
 
         if let Some(demo) = self.demo.as_mut() {
             Self::demo_screen(ui, self.id, area, demo, focused, allow_keyboard);
@@ -1930,7 +1930,7 @@ impl ConsoleView {
             }
             Status::Failed(msg) if self.retry_at.is_none() => {
                 let msg = msg.clone();
-                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(area.shrink(24.0)), |ui| {
+                ui.scope_builder(egui::UiBuilder::new().max_rect(area.shrink(24.0)), |ui| {
                     ui.vertical_centered(|ui| {
                         ui.add_space((area.height() / 2.0 - 60.0).max(0.0));
                         ui.label(egui::RichText::new("Couldn't show the console").size(16.0).color(Color32::from_gray(225)));
@@ -1964,7 +1964,7 @@ impl ConsoleView {
         ui.allocate_rect(area, Sense::hover());
         self.input(ui, &resp, img, s, focused, allow_keyboard);
         if focused {
-            ui.painter().rect_stroke(area, Rounding::same(4.0), Stroke::new(1.5_f32, pal.accent));
+            ui.painter().rect_stroke(area, CornerRadius::same(4), Stroke::new(1.5_f32, pal.accent), egui::StrokeKind::Middle);
         }
         self.overlays(ui, pal, area, &status);
     }
@@ -1975,7 +1975,7 @@ impl ConsoleView {
         let pill = |ui: &mut Ui, text: &str, y: f32| {
             let g = ui.painter().layout(text.into(), FontId::proportional(13.0), Color32::from_gray(235), area.width() - 60.0);
             let r = Rect::from_center_size(pos2(area.center().x, y), g.size() + vec2(24.0, 12.0));
-            ui.painter().rect_filled(r, Rounding::same(6.0), Color32::from_black_alpha(200));
+            ui.painter().rect_filled(r, CornerRadius::same(6), Color32::from_black_alpha(200));
             ui.painter().galley(r.min + vec2(12.0, 6.0), g, Color32::from_gray(235));
         };
         if matches!(status, Status::Failed(_)) && self.retry_at.is_some() {
@@ -1992,10 +1992,10 @@ impl ConsoleView {
         }
         if let Some((_, _, line)) = self.hist.filter(|_| self.back > 0) {
             let r = Rect::from_center_size(pos2(area.center().x, area.max.y - 34.0), vec2(440.0_f32.min(area.width() - 20.0), 40.0));
-            ui.painter().rect_filled(r, Rounding::same(8.0), Color32::from_black_alpha(215));
+            ui.painter().rect_filled(r, CornerRadius::same(8), Color32::from_black_alpha(215));
             let lines = self.back.div_ceil(line.max(1));
             let mut live = false;
-            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(r.shrink2(vec2(12.0, 6.0))), |ui| {
+            ui.scope_builder(egui::UiBuilder::new().max_rect(r.shrink2(vec2(12.0, 6.0))), |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.label(egui::RichText::new(format!("Showing earlier lines · {} up", lines)).color(Color32::from_gray(235)));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2011,9 +2011,9 @@ impl ConsoleView {
         let typing = typing.or_else(|| std::env::var("SVM_SHOT_TYPING").ok().map(|_| (312, 1480))); // for --screenshot
         if let Some((done, total)) = typing {
             let r = Rect::from_center_size(pos2(area.center().x, area.max.y - 34.0), vec2(330.0_f32.min(area.width() - 20.0), 40.0));
-            ui.painter().rect_filled(r, Rounding::same(8.0), Color32::from_black_alpha(215));
+            ui.painter().rect_filled(r, CornerRadius::same(8), Color32::from_black_alpha(215));
             let mut stop = false;
-            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(r.shrink2(vec2(12.0, 6.0))), |ui| {
+            ui.scope_builder(egui::UiBuilder::new().max_rect(r.shrink2(vec2(12.0, 6.0))), |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.label(egui::RichText::new(format!("Typing the clipboard… {} of {}", done, total)).color(Color32::from_gray(235)));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2094,8 +2094,8 @@ impl ConsoleView {
         let tip = "This VM's mouse is still a PS/2 mouse: it takes moves, not where the pointer is, so its pointer would drift from yours. The screen holds your mouse instead while you use it there. The app gives every VM a USB tablet, which follows your pointer exactly: it comes at the VM's next restart, and then the mouse is never held.";
         let w = (ui.painter().layout_no_wrap(text.into(), FontId::proportional(13.0), Color32::WHITE).size().x + 28.0).min(area.width() - 12.0);
         let r = Rect::from_center_size(pos2(area.center().x, area.min.y + 34.0), vec2(w, 40.0));
-        ui.painter().rect_filled(r, Rounding::same(8.0), Color32::from_black_alpha(215));
-        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(r.shrink2(vec2(12.0, 6.0))).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
+        ui.painter().rect_filled(r, CornerRadius::same(8), Color32::from_black_alpha(215));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(r.shrink2(vec2(12.0, 6.0))).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
             ui.add(egui::Label::new(egui::RichText::new(text).size(13.0).color(Color32::from_gray(235))).truncate()).on_hover_text(tip);
         });
     }
@@ -2242,7 +2242,7 @@ impl ConsoleView {
         for (label, keys) in KEY_MENU {
             if ui.button(label).clicked() {
                 combo = Some(keys.to_vec());
-                ui.close_menu();
+                crate::menus::close(ui);
             }
         }
         ui.separator();
@@ -2250,7 +2250,7 @@ impl ConsoleView {
             for n in 1..=12 {
                 if ui.button(format!("Ctrl+Alt+F{}", n)).clicked() {
                     combo = Some(vec![CTRL, ALT, function_key(n)]);
-                    ui.close_menu();
+                    crate::menus::close(ui);
                 }
             }
         });
@@ -2343,7 +2343,7 @@ impl ConsoleView {
         let top = img.min.y + img.height() * (kept - self.back) as f32 / total;
         let len = (img.height() * h / total).max(18.0);
         let r = Rect::from_min_size(pos2(img.max.x - 6.0, top.min(img.max.y - len)), vec2(4.0, len));
-        ui.painter().rect_filled(r, Rounding::same(2.0), Color32::from_white_alpha(70));
+        ui.painter().rect_filled(r, CornerRadius::same(2), Color32::from_white_alpha(70));
     }
 
     fn send_key(&self, down: bool, keysym: u32, scancode: u32) {
