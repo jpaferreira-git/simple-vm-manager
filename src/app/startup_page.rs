@@ -360,7 +360,7 @@ fn lines(ui: &mut Ui, pal: &Pal, list: &[Line], held: &HashMap<String, &'static 
             let why = if l.pending { Some("Once the order's saved") } else { held.get(&l.rref).copied() };
             let resp = ui.interact(sw, ui.id().with(("auto", &l.rref)), if why.is_none() { Sense::click() } else { Sense::hover() });
             let track = if l.on { pal.accent } else { pal.border_strong };
-            ui.painter().rect_filled(sw, Rounding::same(11.0), if why.is_none() { track } else { track.gamma_multiply(0.5) });
+            ui.painter().rect_filled(sw, CornerRadius::same(11), if why.is_none() { track } else { track.gamma_multiply(0.5) });
             ui.painter().circle_filled(pos2(if l.on { sw.max.x - 11.0 } else { sw.min.x + 11.0 }, sw.center().y), 8.5, Color32::WHITE);
             let tip = why.unwrap_or(if l.on { "It starts with its server" } else { "It stays off: switch on to start it with its server" });
             if resp.on_hover_text(tip).clicked() {
@@ -397,7 +397,7 @@ fn order_rows(ui: &mut Ui, pal: &Pal, p: &Plan, order: &mut Vec<(String, i64)>, 
             let mut text = wait.to_string();
             let field = right.add(egui::TextEdit::singleline(&mut text).desired_width(38.0).horizontal_align(egui::Align::Center));
             if !field.has_focus() {
-                right.painter().rect_stroke(field.rect, Rounding::same(5.0), Stroke::new(1.0_f32, pal.border));
+                right.painter().rect_stroke(field.rect, CornerRadius::same(5), Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Middle);
             }
             if field.on_hover_text("Seconds to wait after this one starts, before the next").changed() {
                 *wait = text.trim().parse::<i64>().unwrap_or(0).clamp(0, 3600);
@@ -457,7 +457,7 @@ fn caution(ui: &mut Ui, pal: &Pal, title: &str, text: &str, fix: Option<&str>) -
         (Color32::from_rgb(255, 247, 222), Color32::from_rgb(236, 200, 128), Color32::from_rgb(120, 92, 40))
     };
     let mut clicked = false;
-    egui::Frame::none().fill(fill).stroke(Stroke::new(1.0_f32, edge)).rounding(Rounding::same(12.0)).inner_margin(egui::Margin::symmetric(14.0, 10.0)).show(ui, |ui| {
+    egui::Frame::NONE.fill(fill).corner_radius(CornerRadius::same(12)).inner_margin(egui::Margin::symmetric(14, 10)).edge(Stroke::new(1.0_f32, edge)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
             let room = ui.available_width() - if fix.is_some() { 130.0 } else { 0.0 };

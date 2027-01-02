@@ -130,9 +130,31 @@ pub const DARK: Pal = Pal {
     danger_ink: Color32::from_rgb(156, 0, 6),
 };
 
+/// A frame's line, drawn just inside its margin: egui adds a line's width to the frame's size,
+/// while here a margin goes from the frame's outer edge to what's in it, line included.
+pub trait Edge {
+    /// (after the margin)
+    fn edge(self, line: egui::Stroke) -> Self;
+}
+
+impl Edge for egui::Frame {
+    fn edge(mut self, line: egui::Stroke) -> egui::Frame {
+        self.inner_margin = inside(self.inner_margin, line.width);
+        self.stroke = line;
+        self
+    }
+}
+
+/// `margin` less a line of this width around it.
+pub fn inside(margin: egui::Margin, line: f32) -> egui::Margin {
+    margin - egui::Margin::same(line.round() as i8)
+}
+
 /// egui's own widgets (menus, text boxes, dialogs, tables) in the same colours.
 pub fn visuals(p: &Pal) -> egui::Visuals {
     let mut v = if p.dark { egui::Visuals::dark() } else { egui::Visuals::light() };
+    // (text as full as the screens were made with: egui's own is thinner now, in the light theme)
+    v.text_alpha_from_coverage = egui::epaint::AlphaFromCoverage::Gamma(0.55);
     v.panel_fill = p.window;
     v.window_fill = p.surface;
     v.window_stroke = egui::Stroke::new(1.0_f32, p.border);
@@ -145,7 +167,7 @@ pub fn visuals(p: &Pal) -> egui::Visuals {
     v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, p.border);
     v.widgets.hovered.weak_bg_fill = p.hover;
     v.widgets.hovered.bg_fill = p.hover;
-    v.window_rounding = egui::Rounding::same(8.0);
-    v.menu_rounding = egui::Rounding::same(6.0);
+    v.window_corner_radius = egui::CornerRadius::same(8);
+    v.menu_corner_radius = egui::CornerRadius::same(6);
     v
 }

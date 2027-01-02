@@ -6,7 +6,7 @@
 use crate::app::{dialog_button, dialog_buttons, dialog_window, Look};
 use crate::model::*;
 use crate::newvm::alert;
-use crate::theme::Pal;
+use crate::theme::{Edge, Pal};
 use eframe::egui::{self, Ui};
 
 /// A server it could go to: whether it's where it is, its free memory, and why it can't (if so).
@@ -404,7 +404,7 @@ impl MoveDialog {
             combo("move-host", shown, ui.available_width() - 4.0).show_ui(ui, |ui| {
                 for h in &self.hosts {
                     let on = h.rref == self.host;
-                    if ui.add_enabled(h.why_not.is_none(), egui::SelectableLabel::new(on, host_label(h))).clicked() && !on {
+                    if ui.add_enabled(h.why_not.is_none(), egui::Button::selectable(on, host_label(h))).clicked() && !on {
                         picked = Some(h.rref.clone());
                     }
                 }
@@ -435,7 +435,7 @@ impl MoveDialog {
                 combo_style(ui, pal);
                 combo(&format!("move-disk-{}", i), label(&to), ui.available_width() - 4.0).show_ui(ui, |ui| {
                     for (r, _, _, ok, _) in &seen {
-                        let resp = ui.add_enabled(*ok || *r == now, egui::SelectableLabel::new(to == *r, label(r)));
+                        let resp = ui.add_enabled(*ok || *r == now, egui::Button::selectable(to == *r, label(r)));
                         let resp = if running { resp.on_disabled_hover_text("Its kind of storage doesn't support moving a running VM's disk to it (live storage migration): shut the VM down to move the disk there") } else { resp };
                         if resp.clicked() {
                             to = r.clone();
@@ -689,7 +689,7 @@ impl MoveManyDialog {
                     combo("many-host", shown, ui.available_width() - 4.0).show_ui(ui, |ui| {
                         for h in &self.hosts {
                             let on = h.rref == self.to;
-                            if ui.add_enabled(h.why_not.is_none(), egui::SelectableLabel::new(on, host_label(h))).clicked() && !on {
+                            if ui.add_enabled(h.why_not.is_none(), egui::Button::selectable(on, host_label(h))).clicked() && !on {
                                 picked_host = Some(h.rref.clone());
                             }
                         }
@@ -706,7 +706,7 @@ impl MoveManyDialog {
                 if ui.add_enabled_ui(!can.is_empty(), |ui| tick(ui, pal, &mut all, label)).inner.changed() {
                     self.picked = if all { can.iter().cloned().collect() } else { Default::default() };
                 }
-                egui::Frame::none().stroke(egui::Stroke::new(1.0_f32, pal.border)).rounding(egui::Rounding::same(6.0)).inner_margin(egui::Margin::symmetric(10.0, 4.0)).show(ui, |ui| {
+                egui::Frame::NONE.corner_radius(egui::CornerRadius::same(6)).inner_margin(egui::Margin::symmetric(10, 4)).edge(egui::Stroke::new(1.0_f32, pal.border)).show(ui, |ui| {
                     egui::ScrollArea::vertical().id_salt("many-vms").max_height(260.0).auto_shrink([false, true]).show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
                         for v in &self.vms {
@@ -838,13 +838,13 @@ impl Measure {
 /// blue dot, the bar's blue), what's being added (yellow; red when it doesn't fit) and what's
 /// left (grey). `figures` are the total, what's in use and what's added; None while not known.
 pub fn room_bar(ui: &mut Ui, pal: &Pal, width: f32, what: &str, figures: Option<(f64, f64, f64)>, m: Measure) -> egui::Response {
-    use egui::{pos2, vec2, Align2, Color32, FontId, Rect, Rounding, Sense, Stroke};
+    use egui::{pos2, vec2, Align2, Color32, CornerRadius, FontId, Rect, Sense, Stroke};
     let (r, resp) = ui.allocate_exact_size(vec2(width, 30.0), Sense::hover());
     let p = ui.painter().clone();
     let line = r.top() + 8.0;
     p.text(pos2(r.left(), line), Align2::LEFT_CENTER, what, FontId::proportional(12.5), pal.ink);
     let bar = Rect::from_min_max(pos2(r.left(), r.bottom() - 8.0), r.right_bottom());
-    let round = Rounding::same(4.0);
+    let round = CornerRadius::same(4);
     p.rect_filled(bar, round, pal.border);
     let font = FontId::proportional(12.0);
     let Some((total, used, need)) = figures else {
@@ -863,8 +863,8 @@ pub fn room_bar(ui: &mut Ui, pal: &Pal, width: f32, what: &str, figures: Option<
     let xu = if used > 0.0 { at(used).max(bar.left() + 3.0) } else { bar.left() };
     let xn = if need > 0.0 { at(used + need.min(free)).max(xu + 3.0).min(bar.right()) } else { xu };
     let part = |a: f32, b: f32| {
-        let (l, rt) = (if a <= bar.left() + 0.5 { 4.0 } else { 0.0 }, if b >= bar.right() - 0.5 { 4.0 } else { 0.0 });
-        Rounding { nw: l, sw: l, ne: rt, se: rt }
+        let (l, rt) = (if a <= bar.left() + 0.5 { 4 } else { 0 }, if b >= bar.right() - 0.5 { 4 } else { 0 });
+        CornerRadius { nw: l, sw: l, ne: rt, se: rt }
     };
     if xu > bar.left() {
         p.rect_filled(Rect::from_x_y_ranges(bar.left()..=xu, bar.y_range()), part(bar.left(), xu), pal.accent);

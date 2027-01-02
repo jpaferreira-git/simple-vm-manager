@@ -296,10 +296,10 @@ impl App {
                 let b = Rect::from_center_size(pos2(r.min.x + 9.0, r.center().y), vec2(16.0, 16.0));
                 let resp = ui.interact(b.expand(4.0), ui.id().with(("tick", l.sid, &l.vm)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
                 if on {
-                    p.rect_filled(b, Rounding::same(4.0), pal.accent);
+                    p.rect_filled(b, CornerRadius::same(4), pal.accent);
                     paint_glyph(&p, b.shrink(1.0), "check", pal.on_accent);
                 } else {
-                    p.rect_stroke(b, Rounding::same(4.0), Stroke::new(1.2_f32, if resp.hovered() || hot { pal.ink_soft } else { pal.border_strong }));
+                    p.rect_stroke(b, CornerRadius::same(4), Stroke::new(1.2_f32, if resp.hovered() || hot { pal.ink_soft } else { pal.border_strong }), egui::StrokeKind::Middle);
                 }
                 if resp.clicked() {
                     ticked = Some((l.sid, l.vm.clone()));

@@ -458,7 +458,7 @@ impl App {
                         ui.add_space(18.0);
                         ui.label(egui::RichText::new(day.to_uppercase()).size(11.0).color(pal.ink_faint));
                         ui.add_space(8.0);
-                        egui::Frame::none().fill(pal.surface).stroke(Stroke::new(1.0_f32, pal.border.gamma_multiply(0.7))).rounding(Rounding::same(12.0)).show(ui, |ui| {
+                        egui::Frame::NONE.fill(pal.surface).edge(Stroke::new(1.0_f32, pal.border.gamma_multiply(0.7))).corner_radius(CornerRadius::same(12)).show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.spacing_mut().item_spacing.y = 0.0;
                             for (i, r) in list.iter().enumerate() {
@@ -599,7 +599,7 @@ fn alert_row(ui: &mut Ui, pal: &Pal, r: &AlertRow, open: bool, first: bool, pool
     let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     if open || resp.hovered() {
-        p.rect_filled(rect.shrink2(vec2(4.0, 2.0)), Rounding::same(8.0), if open { pal.hover.gamma_multiply(0.6) } else { pal.hover });
+        p.rect_filled(rect.shrink2(vec2(4.0, 2.0)), CornerRadius::same(8), if open { pal.hover.gamma_multiply(0.6) } else { pal.hover });
     }
     if !first {
         p.line_segment([pos2(rect.min.x + 50.0, rect.min.y), pos2(rect.max.x, rect.min.y)], Stroke::new(1.0_f32, pal.border.gamma_multiply(0.6)));
@@ -626,7 +626,7 @@ fn alert_row(ui: &mut Ui, pal: &Pal, r: &AlertRow, open: bool, first: bool, pool
     }
     let tag = p.layout_no_wrap(r.source.label().to_string(), FontId::proportional(11.0), if r.source == Source::App { pal.link } else { pal.ink_soft });
     let tr = Rect::from_min_size(pos2(x, meta_y - 1.0), tag.size() + vec2(12.0, 3.0));
-    p.rect_stroke(tr, Rounding::same(5.0), Stroke::new(1.0_f32, pal.border));
+    p.rect_stroke(tr, CornerRadius::same(5), Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Middle);
     p.galley(tr.min + vec2(6.0, 1.5), tag, pal.ink_soft);
     // when, and the X
     let tw = time.size().x;
@@ -636,7 +636,7 @@ fn alert_row(ui: &mut Ui, pal: &Pal, r: &AlertRow, open: bool, first: bool, pool
         let xr = Rect::from_min_size(pos2(rect.max.x - 16.0 - 30.0, top - 5.0), vec2(30.0, 28.0));
         let xresp = ui.interact(xr, ui.id().with(("dismiss", &r.key)), Sense::click()).on_hover_text("Dismiss");
         if xresp.hovered() {
-            p.rect_filled(xr, Rounding::same(6.0), pal.border);
+            p.rect_filled(xr, CornerRadius::same(6), pal.border);
         }
         paint_glyph(&p, Rect::from_center_size(xr.center(), vec2(14.0, 14.0)), "close", if xresp.hovered() { pal.ink } else { pal.ink_soft });
         x_clicked = xresp.clicked();
@@ -652,7 +652,7 @@ fn opened(ui: &mut Ui, pal: &Pal, r: &AlertRow, out: &mut Vec<Intent>) {
         ui.vertical(|ui| {
             ui.set_width(ui.available_width() - 16.0);
             ui.spacing_mut().item_spacing.y = 4.0;
-            egui::Frame::none().fill(pal.window).stroke(Stroke::new(1.0_f32, pal.border.gamma_multiply(0.7))).rounding(Rounding::same(8.0)).inner_margin(egui::Margin::symmetric(12.0, 10.0)).show(ui, |ui| {
+            egui::Frame::NONE.fill(pal.window).corner_radius(CornerRadius::same(8)).inner_margin(egui::Margin::symmetric(12, 10)).edge(Stroke::new(1.0_f32, pal.border.gamma_multiply(0.7))).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 let mut said = false;
                 for t in [&r.detail, &r.body] {
@@ -716,7 +716,7 @@ pub(super) fn alert_strip(ui: &mut Ui, pal: &Pal, rows: &[AlertRow], out: &mut V
     } else {
         (Color32::from_rgb(255, 247, 222), Color32::from_rgb(236, 200, 128), Color32::from_rgb(120, 92, 40))
     };
-    egui::Frame::none().fill(fill).stroke(Stroke::new(1.0_f32, edge)).rounding(Rounding::same(12.0)).inner_margin(egui::Margin::symmetric(14.0, 4.0)).show(ui, |ui| {
+    egui::Frame::NONE.fill(fill).corner_radius(CornerRadius::same(12)).inner_margin(egui::Margin::symmetric(14, 4)).edge(Stroke::new(1.0_f32, edge)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 0.0;
         for (i, r) in rows.iter().take(3).enumerate() {
@@ -747,7 +747,7 @@ pub(super) fn alert_strip(ui: &mut Ui, pal: &Pal, rows: &[AlertRow], out: &mut V
                 let xr = Rect::from_center_size(pos2(x + 14.0, cy), vec2(26.0, 26.0));
                 let xresp = ui.interact(xr, ui.id().with(("strip-dismiss", &r.key)), Sense::click()).on_hover_text("Dismiss");
                 if xresp.hovered() {
-                    p.rect_filled(xr, Rounding::same(6.0), edge.gamma_multiply(0.5));
+                    p.rect_filled(xr, CornerRadius::same(6), edge.gamma_multiply(0.5));
                 }
                 paint_glyph(&p, Rect::from_center_size(xr.center(), vec2(13.0, 13.0)), "close", soft);
                 if xresp.clicked() {
@@ -840,7 +840,7 @@ pub(super) fn rules_window(ctx: &egui::Context, pal: &Pal, d: &mut RulesDialog) 
                 if d.app_watches {
                     ui.add_space(8.0);
                     let text = "This kind of storage doesn't tell the pool how full it is, so the pool can't raise this alert itself, nor email it. This app checks it instead while it's open, and shows it in Alerts.";
-                    egui::Frame::none().fill(pal.orange.gamma_multiply(if pal.dark { 0.16 } else { 0.10 })).rounding(Rounding::same(8.0)).inner_margin(egui::Margin::symmetric(12.0, 9.0)).show(ui, |ui| {
+                    egui::Frame::NONE.fill(pal.orange.gamma_multiply(if pal.dark { 0.16 } else { 0.10 })).corner_radius(CornerRadius::same(8)).inner_margin(egui::Margin::symmetric(12, 9)).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.add(egui::Label::new(egui::RichText::new(text).size(12.5).color(pal.ink)).wrap());
                     });

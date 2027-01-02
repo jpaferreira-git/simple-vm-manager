@@ -5,8 +5,8 @@
 use crate::app::{dialog_button, dialog_buttons, dialog_window, field_label, text_field, Look, LABEL_WIDTH};
 use crate::model::*;
 use crate::newvm::{combo, combo_style};
-use crate::theme::Pal;
-use eframe::egui::{self, pos2, vec2, Color32, Rect, Rounding, Sense, Stroke, Ui};
+use crate::theme::{Edge, Pal};
+use eframe::egui::{self, pos2, vec2, Color32, CornerRadius, Rect, Sense, Stroke, Ui};
 use std::collections::HashSet;
 
 /// A pool, as the schedule dialogs see it.
@@ -40,7 +40,7 @@ fn vm_names(d: &PoolData, vms: &[String]) -> Vec<String> {
 fn switch(ui: &mut Ui, pal: &Pal, on: bool, enabled: bool) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(vec2(34.0, 20.0), if enabled { Sense::click() } else { Sense::hover() });
     let track = if on { pal.accent } else { pal.border_strong };
-    ui.painter().rect_filled(r, Rounding::same(10.0), if enabled { track } else { track.gamma_multiply(0.5) });
+    ui.painter().rect_filled(r, CornerRadius::same(10), if enabled { track } else { track.gamma_multiply(0.5) });
     ui.painter().circle_filled(pos2(if on { r.max.x - 10.0 } else { r.min.x + 10.0 }, r.center().y), 7.5, Color32::WHITE);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
@@ -52,7 +52,7 @@ pub fn glyph_button(ui: &mut Ui, pal: &Pal, glyph: &str, tip: &str, danger: bool
     let hot = enabled && resp.hovered();
     if hot {
         let fill = if danger { pal.red.gamma_multiply(if pal.dark { 0.25 } else { 0.12 }) } else { pal.border };
-        ui.painter().rect_filled(b, Rounding::same(5.0), fill);
+        ui.painter().rect_filled(b, CornerRadius::same(5), fill);
     }
     let col = if !enabled {
         pal.ink_faint.gamma_multiply(0.45)
@@ -121,7 +121,7 @@ pub fn schedule_list(ui: &mut Ui, pal: &Pal, pool: &SchedPool, busy: &HashSet<St
         let working = busy.contains(&x.rref);
         let running = busy.contains(&format!("run:{}", x.rref));
         let failed = failure(x, news.get(&x.rref));
-        egui::Frame::none().fill(pal.surface).stroke(Stroke::new(1.0_f32, pal.border)).rounding(Rounding::same(8.0)).inner_margin(egui::Margin::symmetric(12.0, 9.0)).show(ui, |ui| {
+        egui::Frame::NONE.fill(pal.surface).corner_radius(CornerRadius::same(8)).inner_margin(egui::Margin::symmetric(12, 9)).edge(Stroke::new(1.0_f32, pal.border)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 3.0;
             ui.horizontal(|ui| {
@@ -172,7 +172,7 @@ pub fn schedule_list(ui: &mut Ui, pal: &Pal, pool: &SchedPool, busy: &HashSet<St
                 _ => format!("Its {} VMs stop getting snapshots from it; the snapshots it took stay.", n),
             };
             ui.add_space(2.0);
-            egui::Frame::none().fill(pal.red.gamma_multiply(if pal.dark { 0.18 } else { 0.08 })).rounding(Rounding::same(8.0)).inner_margin(egui::Margin::symmetric(12.0, 9.0)).show(ui, |ui| {
+            egui::Frame::NONE.fill(pal.red.gamma_multiply(if pal.dark { 0.18 } else { 0.08 })).corner_radius(CornerRadius::same(8)).inner_margin(egui::Margin::symmetric(12, 9)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(egui::RichText::new(format!("Delete the schedule '{}'?", x.name)).color(pal.ink));
                 small(ui, pal, &text);
@@ -276,9 +276,9 @@ impl ScheduleDialog {
                         let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                         let p = ui.painter();
                         if on {
-                            p.rect_filled(r, Rounding::same(6.0), pal.accent);
+                            p.rect_filled(r, CornerRadius::same(6), pal.accent);
                         } else {
-                            p.rect(r, Rounding::same(6.0), if resp.hovered() { pal.hover } else { pal.input }, Stroke::new(1.0_f32, pal.border_strong));
+                            p.rect(r, CornerRadius::same(6), if resp.hovered() { pal.hover } else { pal.input }, Stroke::new(1.0_f32, pal.border_strong), egui::StrokeKind::Middle);
                         }
                         p.text(r.center(), egui::Align2::CENTER_CENTER, &day[..3], egui::FontId::proportional(12.5), if on { pal.on_accent } else { pal.ink_soft });
                         if resp.clicked() {
@@ -371,7 +371,7 @@ impl ScheduleDialog {
                 });
                 let q = self.search.trim().to_lowercase();
                 ui.add_space(4.0);
-                egui::Frame::none().stroke(Stroke::new(1.0_f32, pal.border)).rounding(Rounding::same(8.0)).inner_margin(egui::Margin::symmetric(8.0, 6.0)).show(ui, |ui| {
+                egui::Frame::NONE.corner_radius(CornerRadius::same(8)).inner_margin(egui::Margin::symmetric(8, 6)).edge(Stroke::new(1.0_f32, pal.border)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     egui::ScrollArea::vertical().max_height(200.0).auto_shrink([false, true]).show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 4.0;

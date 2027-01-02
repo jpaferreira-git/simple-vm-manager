@@ -19,8 +19,8 @@ use crate::alerts::XenMessage;
 use crate::app::{dialog_button, dialog_buttons, dialog_window, field_label, text_field, Look};
 use crate::icons::paint_glyph;
 use crate::model::*;
-use crate::theme::Pal;
-use eframe::egui::{self, pos2, vec2, Align2, FontFamily, FontId, Rect, Rounding, Sense, Ui};
+use crate::theme::{Edge, Pal};
+use eframe::egui::{self, pos2, vec2, Align2, CornerRadius, FontFamily, FontId, Rect, Sense, Ui};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
@@ -649,7 +649,7 @@ impl LicenseDialog {
         let seen = Seen { hosts: &v.hosts, probe: if self.probing { None } else { self.probe.as_ref() }, alerts: &v.alerts, tried, now: v.now };
         let verdict = verdict(&seen);
         let checks = checks(&seen, &named);
-        let max_h = (ctx.screen_rect().height() - 220.0).max(260.0);
+        let max_h = (ctx.content_rect().height() - 220.0).max(260.0);
         dialog_window(ctx, &format!("License of {}", v.name)).id(egui::Id::new("license-dialog")).show(ctx, |ui| {
             ui.set_width(620.0);
             ui.spacing_mut().item_spacing.y = 8.0;
@@ -705,7 +705,7 @@ impl LicenseDialog {
         let text = |ui: &mut Ui, t: &str| {
             ui.add(egui::Label::new(egui::RichText::new(t).size(13.0).color(pal.ink_soft)).wrap());
         };
-        egui::Frame::none().fill(pal.surface).stroke(egui::Stroke::new(1.0_f32, pal.border)).rounding(Rounding::same(8.0)).inner_margin(egui::Margin::symmetric(14.0, 12.0)).show(ui, |ui| {
+        egui::Frame::NONE.fill(pal.surface).corner_radius(CornerRadius::same(8)).inner_margin(egui::Margin::symmetric(14, 12)).edge(egui::Stroke::new(1.0_f32, pal.border)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 6.0;
             if !verdict.why.is_empty() {
@@ -813,7 +813,7 @@ fn sub(ui: &mut Ui, pal: &Pal, text: &str) {
 }
 
 pub(crate) fn list_frame(ui: &mut Ui, pal: &Pal, add: impl FnOnce(&mut Ui)) {
-    egui::Frame::none().fill(pal.surface).stroke(egui::Stroke::new(1.0_f32, pal.border)).rounding(Rounding::same(8.0)).inner_margin(egui::Margin::symmetric(10.0, 4.0)).show(ui, |ui| {
+    egui::Frame::NONE.fill(pal.surface).corner_radius(CornerRadius::same(8)).inner_margin(egui::Margin::symmetric(10, 4)).edge(egui::Stroke::new(1.0_f32, pal.border)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 0.0;
         add(ui);
@@ -829,7 +829,7 @@ fn verdict_card(ui: &mut Ui, pal: &Pal, v: &Verdict, open: Option<bool>) -> bool
         _ => (pal.green.gamma_multiply(if pal.dark { 0.16 } else { 0.10 }), pal.ink, "check"),
     };
     let mut clicked = false;
-    egui::Frame::none().fill(bg).rounding(Rounding::same(8.0)).inner_margin(egui::Margin { left: 40.0, right: 14.0, top: 11.0, bottom: 12.0 }).show(ui, |ui| {
+    egui::Frame::NONE.fill(bg).corner_radius(CornerRadius::same(8)).inner_margin(egui::Margin { left: 40, right: 14, top: 11, bottom: 12 }).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 5.0;
         let top = ui.cursor().min;

@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 /// The window's context, so a callback from the renderer can ask for the next frame.
 static CTX: OnceLock<egui::Context> = OnceLock::new();
 /// The GPU's queue, to hand over a frame's copies when the frame couldn't be drawn.
-static QUEUE: OnceLock<Arc<wgpu::Queue>> = OnceLock::new();
+static QUEUE: OnceLock<wgpu::Queue> = OnceLock::new();
 /// The GPU device was lost: the app should start again.
 static DEVICE_LOST: AtomicBool = AtomicBool::new(false);
 /// Surface errors in a row (none for `ROW_ENDS` ends a row), to quiet the warnings and slow down
@@ -70,7 +70,7 @@ fn on_surface_error(err: wgpu::SurfaceError) -> SurfaceErrorAction {
         ctx.request_repaint_after(Duration::from_millis(wait));
     }
     match err {
-        wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated | wgpu::SurfaceError::OutOfMemory => SurfaceErrorAction::RecreateSurface,
+        wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated | wgpu::SurfaceError::OutOfMemory | wgpu::SurfaceError::Other => SurfaceErrorAction::RecreateSurface,
         wgpu::SurfaceError::Timeout => SurfaceErrorAction::SkipFrame,
     }
 }
@@ -104,8 +104,8 @@ pub fn watch(cc: &eframe::CreationContext<'_>) {
     let _ = QUEUE.set(rs.queue.clone());
     let ctx = cc.egui_ctx.clone();
     rs.device.set_device_lost_callback(move |reason, msg| {
-        // dropping or replacing the device at exit calls it too: those aren't a loss
-        if matches!(reason, wgpu::DeviceLostReason::Unknown | wgpu::DeviceLostReason::DeviceInvalid) {
+        // (destroying the device at exit calls it too: that isn't a loss)
+        if reason == wgpu::DeviceLostReason::Unknown {
             eprintln!("The GPU device was lost ({:?}: {}); starting again", reason, msg);
             DEVICE_LOST.store(true, Ordering::Relaxed);
             ctx.request_repaint();
@@ -113,16 +113,17 @@ pub fn watch(cc: &eframe::CreationContext<'_>) {
     });
     // wgpu's default panics on any error; a lost device makes every call fail, so only log them
     // (the app restarts anyway).
-    rs.device.on_uncaptured_error(Box::new(|e| eprintln!("wgpu error: {}", e)));
+    rs.device.on_uncaptured_error(Arc::new(|e| eprintln!("wgpu error: {}", e)));
 }
 
 /// Pictures dropped since the last frame began (see `Picture`).
 static GONE: Mutex<Vec<egui::TextureHandle>> = Mutex::new(vec![]);
 
 /// A picture the window draws: a console's screen, a thumbnail. One that's dropped is kept until
-/// the next frame begins (`let_go`): egui-wgpu destroys what a frame lets go of before it hands
-/// that frame to the GPU, so a picture dropped in the very frame that drew it (a dialog's Cancel,
-/// with a console in it) would have wgpu refuse the frame, and that ends the app.
+/// the next frame begins (`let_go`), so it's surely there for the frame that drew it: egui-wgpu
+/// 0.29 destroyed what a frame let go of before it handed that frame to the GPU, and a picture
+/// dropped in the very frame that drew it (a dialog's Cancel, with a console in it) had wgpu
+/// refuse the frame, which ended the app.
 pub struct Picture(Option<egui::TextureHandle>);
 
 impl From<egui::TextureHandle> for Picture {
@@ -186,10 +187,11 @@ pub fn relaunch() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use eframe::egui_wgpu::WgpuSetup;
 
     #[test]
     fn a_lost_or_outdated_surface_is_set_up_again() {
-        for e in [wgpu::SurfaceError::Lost, wgpu::SurfaceError::Outdated, wgpu::SurfaceError::OutOfMemory] {
+        for e in [wgpu::SurfaceError::Lost, wgpu::SurfaceError::Outdated, wgpu::SurfaceError::OutOfMemory, wgpu::SurfaceError::Other] {
             assert!(matches!(on_surface_error(e), SurfaceErrorAction::RecreateSurface));
         }
         assert!(matches!(on_surface_error(wgpu::SurfaceError::Timeout), SurfaceErrorAction::SkipFrame));
@@ -200,7 +202,7 @@ mod tests {
     fn a_dropped_picture_outlives_its_frame() {
         let ctx = egui::Context::default();
         let there = |id| ctx.tex_manager().read().meta(id).is_some();
-        let p = Picture::from(ctx.load_texture("console", egui::ColorImage::new([2, 2], egui::Color32::BLACK), Default::default()));
+        let p = Picture::from(ctx.load_texture("console", egui::ColorImage::filled([2, 2], egui::Color32::BLACK), Default::default()));
         let id = p.id();
         drop(p);
         assert!(there(id));
@@ -213,6 +215,10 @@ mod tests {
         let ours = wgpu_options();
         let theirs = WgpuConfiguration::default();
         assert_eq!(ours.present_mode, theirs.present_mode);
-        assert_eq!(ours.supported_backends, theirs.supported_backends);
+        let backends = |c: &WgpuConfiguration| match &c.wgpu_setup {
+            WgpuSetup::CreateNew(n) => n.instance_descriptor.backends,
+            WgpuSetup::Existing(_) => panic!("a device of our own"),
+        };
+        assert_eq!(backends(&ours), backends(&theirs));
     }
 }

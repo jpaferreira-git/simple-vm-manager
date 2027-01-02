@@ -17,7 +17,7 @@ use crate::license::{check_row, list_frame, titles_w, Check};
 use crate::model::*;
 use crate::newvm::alert;
 use crate::pool_update::{head, steps, why_stuck, StepState, Stuck, UpdateRun};
-use crate::theme::Pal;
+use crate::theme::{Edge, Pal};
 use eframe::egui::{self, pos2, vec2, Align2, FontId, Sense, Ui};
 use std::cmp::Ordering;
 use std::sync::atomic::{AtomicBool, Ordering as Atomic};
@@ -705,7 +705,7 @@ impl UpgradeDialog {
             self.checked = None;
         }
         let running = v.run.as_ref().map_or(false, |r| r.steps.ended().is_none());
-        let max_h = (ctx.screen_rect().height() - 200.0).max(300.0);
+        let max_h = (ctx.content_rect().height() - 200.0).max(300.0);
         dialog_window(ctx, &format!("Rolling Pool Upgrade: {}", v.name)).id(egui::Id::new("pool-upgrade-dialog")).show(ctx, |ui| {
             ui.set_width(600.0);
             ui.spacing_mut().item_spacing.y = 8.0;
@@ -878,7 +878,7 @@ impl UpgradeDialog {
                     }
                 });
                 if self.eua_open {
-                    egui::Frame::none().fill(pal.surface).stroke(egui::Stroke::new(1.0_f32, pal.border)).rounding(egui::Rounding::same(6.0)).inner_margin(egui::Margin::same(10.0)).show(ui, |ui| {
+                    egui::Frame::NONE.fill(pal.surface).corner_radius(egui::CornerRadius::same(6)).inner_margin(egui::Margin::same(10)).edge(egui::Stroke::new(1.0_f32, pal.border)).show(ui, |ui| {
                         egui::ScrollArea::vertical().id_salt("eua").max_height(180.0).auto_shrink([false, true]).show(ui, |ui| {
                             ui.add(egui::Label::new(egui::RichText::new(eua).size(12.0).color(pal.ink_soft)).wrap());
                         });
@@ -902,7 +902,7 @@ fn before_you_start(ui: &mut Ui, pal: &Pal) {
         "By itself: copy the ISO's files out, as they are on it, to a web (HTTP), FTP or NFS server every server reaches. By hand: a USB stick, DVD or virtual media with the ISO, for each server in turn.",
         "Each server takes 20 to 40 minutes. Until all are done, don't copy, export or change VMs' disks.",
     ];
-    egui::Frame::none().fill(pal.surface).stroke(egui::Stroke::new(1.0_f32, pal.border)).rounding(egui::Rounding::same(8.0)).inner_margin(egui::Margin::symmetric(14.0, 10.0)).show(ui, |ui| {
+    egui::Frame::NONE.fill(pal.surface).corner_radius(egui::CornerRadius::same(8)).inner_margin(egui::Margin::symmetric(14, 10)).edge(egui::Stroke::new(1.0_f32, pal.border)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 5.0;
         for t in points {

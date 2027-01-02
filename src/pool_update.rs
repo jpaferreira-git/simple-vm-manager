@@ -10,9 +10,9 @@ use crate::conn::{Connection, Said, Trace};
 use crate::newvm::{alert, transcript};
 use crate::icons::paint_glyph;
 use crate::model::*;
-use crate::theme::Pal;
+use crate::theme::{Edge, Pal};
 use crate::update_schedule::{Form, Scheduled};
-use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Rect, Rounding, Sense, Ui};
+use eframe::egui::{self, pos2, vec2, Align2, Color32, CornerRadius, FontId, Rect, Sense, Ui};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -826,7 +826,7 @@ impl PoolUpdateDialog {
             }
             return;
         }
-        egui::Frame::none().fill(pal.surface).stroke(egui::Stroke::new(1.0_f32, pal.border)).rounding(Rounding::same(8.0)).inner_margin(egui::Margin::symmetric(10.0, 7.0)).show(ui, |ui| {
+        egui::Frame::NONE.fill(pal.surface).corner_radius(CornerRadius::same(8)).inner_margin(egui::Margin::symmetric(10, 7)).edge(egui::Stroke::new(1.0_f32, pal.border)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
                 paint_glyph(ui.painter(), r, "clock", pal.blue);
@@ -900,7 +900,7 @@ impl PoolUpdateDialog {
             });
         } else {
             head(ui, pal, &format!("{} update{}", wanted.len(), if wanted.len() == 1 { "" } else { "s" }));
-            egui::Frame::none().fill(pal.surface).stroke(egui::Stroke::new(1.0_f32, pal.border)).rounding(Rounding::same(8.0)).show(ui, |ui| {
+            egui::Frame::NONE.fill(pal.surface).edge(egui::Stroke::new(1.0_f32, pal.border)).corner_radius(CornerRadius::same(8)).show(ui, |ui| {
                 egui::ScrollArea::vertical().id_salt("updates").max_height(if v.schedule.is_some() { 150.0 } else { 200.0 }).auto_shrink([false, true]).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     for (i, u) in wanted.iter().enumerate() {
@@ -911,7 +911,7 @@ impl PoolUpdateDialog {
         }
         ui.add_space(4.0);
         head(ui, pal, &format!("Servers ({})", v.hosts.len()));
-        egui::Frame::none().fill(pal.surface).stroke(egui::Stroke::new(1.0_f32, pal.border)).rounding(Rounding::same(8.0)).inner_margin(egui::Margin::symmetric(6.0, 4.0)).show(ui, |ui| {
+        egui::Frame::NONE.fill(pal.surface).corner_radius(CornerRadius::same(8)).inner_margin(egui::Margin::symmetric(6, 4)).edge(egui::Stroke::new(1.0_f32, pal.border)).show(ui, |ui| {
             egui::ScrollArea::vertical().id_salt("servers").max_height(132.0).auto_shrink([false, true]).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 for (r, name, up, pending) in &v.hosts {
@@ -991,7 +991,7 @@ fn update_row(ui: &mut Ui, pal: &Pal, u: &UpdateInfo, last: bool) {
     let (r, resp) = ui.allocate_exact_size(vec2(w, 48.0), if u.url.is_empty() { Sense::hover() } else { Sense::click() });
     let p = ui.painter();
     if resp.hovered() {
-        p.rect_filled(r.shrink(2.0), Rounding::same(6.0), pal.hover);
+        p.rect_filled(r.shrink(2.0), CornerRadius::same(6), pal.hover);
     }
     // (security in red, as the dot that says some are waiting)
     let tag = u.kind_words();
@@ -1003,7 +1003,7 @@ fn update_row(ui: &mut Ui, pal: &Pal, u: &UpdateInfo, last: bool) {
     };
     let tag = tag.as_str();
     let tag_r = Rect::from_min_size(pos2(r.min.x + 10.0, r.min.y + 9.0), vec2(82.0, 18.0));
-    p.rect_filled(tag_r, Rounding::same(9.0), col.gamma_multiply(if pal.dark { 0.25 } else { 0.16 }));
+    p.rect_filled(tag_r, CornerRadius::same(9), col.gamma_multiply(if pal.dark { 0.25 } else { 0.16 }));
     p.text(tag_r.center(), Align2::CENTER_CENTER, tag, FontId::proportional(11.0), col);
     let x = tag_r.max.x + 12.0;
     let room = r.max.x - 10.0 - x;
@@ -1046,7 +1046,7 @@ fn update_row(ui: &mut Ui, pal: &Pal, u: &UpdateInfo, last: bool) {
 /// terminal), and how it ended.
 pub(crate) fn steps(ui: &mut Ui, pal: &Pal, run: &UpdateRun, copied: &mut Option<Instant>, title: &str) {
     head(ui, pal, title);
-    egui::Frame::none().fill(pal.surface).stroke(egui::Stroke::new(1.0_f32, pal.border)).rounding(Rounding::same(8.0)).inner_margin(egui::Margin::same(10.0)).show(ui, |ui| {
+    egui::Frame::NONE.fill(pal.surface).corner_radius(CornerRadius::same(8)).inner_margin(egui::Margin::same(10)).edge(egui::Stroke::new(1.0_f32, pal.border)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         // (always this tall, scrolling to the latest: the dialog doesn't grow as the steps come)
         egui::ScrollArea::vertical().id_salt("steps").min_scrolled_height(STEPS_HEIGHT).max_height(STEPS_HEIGHT).auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {

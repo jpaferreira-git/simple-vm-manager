@@ -538,7 +538,7 @@ pub(super) fn update_card(ui: &mut Ui, pal: &Pal, st: &VmStatus, v: &HelperView)
     } else {
         (Color32::from_rgb(237, 244, 254), Color32::from_rgb(176, 204, 240), Color32::from_rgb(68, 96, 138))
     };
-    egui::Frame::none().fill(fill).stroke(Stroke::new(1.0_f32, edge)).rounding(Rounding::same(12.0)).inner_margin(egui::Margin::symmetric(14.0, 10.0)).show(ui, |ui| {
+    egui::Frame::NONE.fill(fill).corner_radius(CornerRadius::same(12)).inner_margin(egui::Margin::symmetric(14, 10)).edge(Stroke::new(1.0_f32, edge)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 4.0;
         ui.horizontal(|ui| {
@@ -627,7 +627,7 @@ fn soft_small(ui: &mut Ui, pal: &Pal, text: &str) {
 
 /// A rounded box, a hair of a border, room inside.
 fn boxed(ui: &mut Ui, pal: &Pal, add: impl FnOnce(&mut Ui)) {
-    egui::Frame::none().fill(pal.surface).stroke(Stroke::new(1.0_f32, pal.border.gamma_multiply(0.7))).rounding(Rounding::same(12.0)).inner_margin(egui::Margin::symmetric(16.0, 12.0)).show(ui, |ui| {
+    egui::Frame::NONE.fill(pal.surface).corner_radius(CornerRadius::same(12)).inner_margin(egui::Margin::symmetric(16, 12)).edge(Stroke::new(1.0_f32, pal.border.gamma_multiply(0.7))).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 2.0;
         add(ui);
@@ -639,7 +639,7 @@ pub(super) fn switch(ui: &mut Ui, pal: &Pal, on: &mut bool, tip: &str) -> bool {
     let (r, resp) = ui.allocate_exact_size(vec2(38.0, 22.0), Sense::click());
     let resp = resp.on_hover_text(tip);
     let track = if *on { pal.accent } else { pal.border_strong };
-    ui.painter().rect_filled(r, Rounding::same(11.0), track);
+    ui.painter().rect_filled(r, CornerRadius::same(11), track);
     ui.painter().circle_filled(pos2(if *on { r.max.x - 11.0 } else { r.min.x + 11.0 }, r.center().y), 8.5, Color32::WHITE);
     if resp.clicked() {
         *on = !*on;
@@ -652,7 +652,7 @@ pub(super) fn switch(ui: &mut Ui, pal: &Pal, on: &mut bool, tip: &str) -> bool {
 fn command_row(ui: &mut Ui, pal: &Pal, command: &str) {
     ui.horizontal(|ui| {
         let (r, _) = ui.allocate_exact_size(vec2((ui.available_width() - 80.0).max(200.0), 32.0), Sense::hover());
-        ui.painter().rect(r, Rounding::same(6.0), if pal.dark { Color32::from_rgb(15, 16, 19) } else { Color32::from_rgb(244, 245, 247) }, Stroke::new(1.0_f32, pal.border));
+        ui.painter().rect(r, CornerRadius::same(6), if pal.dark { Color32::from_rgb(15, 16, 19) } else { Color32::from_rgb(244, 245, 247) }, Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Middle);
         let (g, _) = super::overview::fit(ui.painter(), command, FontId::monospace(12.0), pal.ink, r.width() - 20.0);
         ui.painter().galley(pos2(r.min.x + 10.0, r.center().y - g.size().y / 2.0), g, pal.ink);
         if flat_button(ui, "copy", "Copy", None, true, false, pal).on_hover_text(command).clicked() {
@@ -1014,7 +1014,7 @@ fn line_link(ui: &mut Ui, pal: &Pal, title: &str, sub: &str, link: &str) -> bool
 pub(super) fn order_button(ui: &mut Ui, pal: &Pal, sign: &str, enabled: bool, tip: &str) -> bool {
     let (r, resp) = ui.allocate_exact_size(vec2(26.0, 26.0), if enabled { Sense::click() } else { Sense::hover() });
     if enabled && resp.hovered() {
-        ui.painter().rect_filled(r, Rounding::same(6.0), pal.hover);
+        ui.painter().rect_filled(r, CornerRadius::same(6), pal.hover);
     }
     let col = if enabled { pal.ink_soft } else { pal.ink_faint.gamma_multiply(0.5) };
     ui.painter().text(r.center(), Align2::CENTER_CENTER, sign, FontId::proportional(15.0), col);
@@ -1044,7 +1044,7 @@ pub(super) fn helper_card(ui: &mut Ui, pal: &Pal) -> Option<bool> {
         (Color32::from_rgb(237, 244, 254), Color32::from_rgb(176, 204, 240), Color32::from_rgb(68, 96, 138))
     };
     let mut said = None;
-    egui::Frame::none().fill(fill).stroke(Stroke::new(1.0_f32, edge)).rounding(Rounding::same(12.0)).inner_margin(egui::Margin::symmetric(14.0, 10.0)).show(ui, |ui| {
+    egui::Frame::NONE.fill(fill).corner_radius(CornerRadius::same(12)).inner_margin(egui::Margin::symmetric(14, 10)).edge(Stroke::new(1.0_f32, edge)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
             let (r, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
@@ -1084,8 +1084,8 @@ fn channel_logo(p: &egui::Painter, c: egui::Pos2, name: &str) {
         }
         "ntfy" => {
             let bg = Color32::from_rgb(51, 133, 116);
-            p.rect_filled(egui::Rect::from_center_size(c, vec2(26.0, 26.0)), Rounding::same(7.0), bg);
-            p.rect_filled(egui::Rect::from_min_max(at(-7.5, -6.0), at(7.5, 4.0)), Rounding::same(3.0), white);
+            p.rect_filled(egui::Rect::from_center_size(c, vec2(26.0, 26.0)), CornerRadius::same(7), bg);
+            p.rect_filled(egui::Rect::from_min_max(at(-7.5, -6.0), at(7.5, 4.0)), CornerRadius::same(3), white);
             p.add(poly(&[(-5.5, 3.5), (-1.5, 3.5), (-5.0, 7.5)], white));
             let s = Stroke::new(1.6_f32, bg);
             p.line_segment([at(-4.5, -2.6), at(4.5, -2.6)], s);
@@ -1093,8 +1093,8 @@ fn channel_logo(p: &egui::Painter, c: egui::Pos2, name: &str) {
         }
         "Discord" => {
             let bg = Color32::from_rgb(88, 101, 242);
-            p.rect_filled(egui::Rect::from_center_size(c, vec2(26.0, 26.0)), Rounding::same(7.0), bg);
-            p.rect_filled(egui::Rect::from_min_max(at(-7.5, -4.5), at(7.5, 5.0)), Rounding::same(4.5), white);
+            p.rect_filled(egui::Rect::from_center_size(c, vec2(26.0, 26.0)), CornerRadius::same(7), bg);
+            p.rect_filled(egui::Rect::from_min_max(at(-7.5, -4.5), at(7.5, 5.0)), CornerRadius::same(5), white);
             p.add(poly(&[(-7.5, -1.0), (-5.0, -6.0), (-2.5, -4.5)], white));
             p.add(poly(&[(7.5, -1.0), (5.0, -6.0), (2.5, -4.5)], white));
             p.circle_filled(at(-2.7, 0.6), 1.7, bg);
@@ -1104,7 +1104,7 @@ fn channel_logo(p: &egui::Painter, c: egui::Pos2, name: &str) {
             let bg = Color32::from_rgb(24, 188, 242);
             p.circle_filled(c, 13.0, bg);
             p.add(poly(&[(0.0, -8.0), (8.0, -0.5), (-8.0, -0.5)], white));
-            p.rect_filled(egui::Rect::from_min_max(at(-5.5, -1.0), at(5.5, 7.0)), Rounding::same(0.5), white);
+            p.rect_filled(egui::Rect::from_min_max(at(-5.5, -1.0), at(5.5, 7.0)), CornerRadius::same(1), white);
             let s = Stroke::new(1.4_f32, bg);
             p.line_segment([at(0.0, -0.5), at(0.0, 7.0)], s);
             p.line_segment([at(0.0, 3.2), at(-2.4, 1.2)], s);
@@ -1112,7 +1112,7 @@ fn channel_logo(p: &egui::Painter, c: egui::Pos2, name: &str) {
             p.circle_filled(at(0.0, -0.8), 1.5, bg);
         }
         _ => {
-            p.rect_filled(egui::Rect::from_center_size(c, vec2(26.0, 26.0)), Rounding::same(7.0), Color32::from_rgb(124, 92, 214));
+            p.rect_filled(egui::Rect::from_center_size(c, vec2(26.0, 26.0)), CornerRadius::same(7), Color32::from_rgb(124, 92, 214));
             p.text(c + vec2(0.0, -0.5), Align2::CENTER_CENTER, "{ }", FontId::new(13.0, FontFamily::Name("bold".into())), white);
         }
     }

@@ -3,7 +3,7 @@
 
 use crate::model::PowerState;
 use crate::theme::Pal;
-use eframe::egui::{pos2, vec2, Color32, Painter, Pos2, Rect, Rounding, Shape, Stroke};
+use eframe::egui::{pos2, vec2, Color32, CornerRadius, Painter, Pos2, Rect, Shape, Stroke, StrokeKind};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum IconKind {
@@ -107,7 +107,7 @@ fn poly(p: &Painter, o: Pos2, pts: &[(f32, f32)], fill: Color32) {
 
 /// A camera around `c`: its body, the bump on top and the lens.
 fn camera(p: &Painter, c: Pos2, s: Stroke) {
-    p.rect_stroke(Rect::from_min_max(c + vec2(-6.5, -3.5), c + vec2(6.5, 5.5)), Rounding::same(1.6), s);
+    p.rect_stroke(Rect::from_min_max(c + vec2(-6.5, -3.5), c + vec2(6.5, 5.5)), CornerRadius::same(2), s, StrokeKind::Middle);
     line(p, c, &[(-3.0, -3.5), (-1.8, -5.6), (1.8, -5.6), (3.0, -3.5)], s);
     p.circle_stroke(c + vec2(0.0, 1.0), 2.4, s);
 }
@@ -118,7 +118,7 @@ fn line(p: &Painter, o: Pos2, pts: &[(f32, f32)], s: Stroke) {
 }
 
 fn rrect(p: &Painter, o: Pos2, x: f32, y: f32, w: f32, h: f32, r: f32, s: Stroke) {
-    p.rect_stroke(Rect::from_min_size(o + vec2(x, y), vec2(w, h)), Rounding::same(r), s);
+    p.rect_stroke(Rect::from_min_size(o + vec2(x, y), vec2(w, h)), CornerRadius::same(r.ceil() as u8), s, StrokeKind::Middle);
 }
 
 /// The little status dot in an icon's lower-right corner, ringed with the background colour.
@@ -140,7 +140,7 @@ pub fn paint_icon(p: &Painter, rect: Rect, kind: IconKind, pal: &Pal, bg: Color3
             // stacked layers
             for (i, y) in [10.5f32, 6.5, 2.5].iter().enumerate() {
                 let r = Rect::from_min_size(o + vec2(1.5 + i as f32, *y), vec2(12.5 - i as f32 * 2.0, 3.5));
-                p.rect(r, Rounding::same(1.2), bg, s);
+                p.rect(r, CornerRadius::same(2), bg, s, StrokeKind::Middle);
             }
         }
         IconKind::Host | IconKind::HostDisabled | IconKind::HostOff | IconKind::ServerDown => {
@@ -283,11 +283,11 @@ pub fn paint_tool_glyph(p: &Painter, rect: Rect, op: &str, enabled: bool, pal: &
             poly(p, c, &[(4.2, -8.2), (7.6, -3.0), (1.8, -2.6)], col);
         }
         "suspend" => {
-            p.rect_filled(Rect::from_min_size(c + vec2(-4.5, -5.0), vec2(3.2, 10.0)), Rounding::same(1.0), col);
-            p.rect_filled(Rect::from_min_size(c + vec2(1.3, -5.0), vec2(3.2, 10.0)), Rounding::same(1.0), col);
+            p.rect_filled(Rect::from_min_size(c + vec2(-4.5, -5.0), vec2(3.2, 10.0)), CornerRadius::same(1), col);
+            p.rect_filled(Rect::from_min_size(c + vec2(1.3, -5.0), vec2(3.2, 10.0)), CornerRadius::same(1), col);
         }
         "resume" => {
-            p.rect_filled(Rect::from_min_size(c + vec2(-5.5, -5.0), vec2(2.4, 10.0)), Rounding::same(1.0), col);
+            p.rect_filled(Rect::from_min_size(c + vec2(-5.5, -5.0), vec2(2.4, 10.0)), CornerRadius::same(1), col);
             poly(p, c, &[(-1.5, -5.5), (5.5, 0.0), (-1.5, 5.5)], col);
         }
         "start" => poly(p, c, &[(-3.5, -6.0), (6.0, 0.0), (-3.5, 6.0)], col),
@@ -350,7 +350,7 @@ pub fn paint_tool_glyph(p: &Painter, rect: Rect, op: &str, enabled: bool, pal: &
             // a clipboard with a checklist: its board, its clip, two lines ticked
             let s = Stroke::new(1.8_f32, col);
             rrect(p, o, 4.0, 4.0, 14.0, 16.0, 2.0, s);
-            p.rect_filled(Rect::from_min_max(o + vec2(8.0, 2.4), o + vec2(14.0, 6.0)), Rounding::same(1.2), col);
+            p.rect_filled(Rect::from_min_max(o + vec2(8.0, 2.4), o + vec2(14.0, 6.0)), CornerRadius::same(2), col);
             let t = Stroke::new(1.6_f32, col);
             line(p, o, &[(6.8, 10.4), (8.2, 11.8), (10.6, 9.2)], t);
             line(p, o, &[(12.2, 10.6), (15.4, 10.6)], t);
@@ -360,7 +360,7 @@ pub fn paint_tool_glyph(p: &Painter, rect: Rect, op: &str, enabled: bool, pal: &
         "convert" => {
             // a VM coming in: an arrow into a machine's box
             let s = Stroke::new(1.8_f32, col);
-            p.rect_stroke(Rect::from_min_max(o + vec2(12.5, 4.0), o + vec2(19.5, 18.0)), Rounding::same(2.0), s);
+            p.rect_stroke(Rect::from_min_max(o + vec2(12.5, 4.0), o + vec2(19.5, 18.0)), CornerRadius::same(2), s, StrokeKind::Middle);
             line(p, o, &[(15.0, 8.0), (17.0, 8.0)], Stroke::new(1.4_f32, col));
             line(p, o, &[(15.0, 11.0), (17.0, 11.0)], Stroke::new(1.4_f32, col));
             line(p, o, &[(2.5, 11.0), (10.0, 11.0)], s);
@@ -404,7 +404,7 @@ pub fn paint_tool_glyph(p: &Painter, rect: Rect, op: &str, enabled: bool, pal: &
         }
         "sidebar" => {
             let s = Stroke::new(1.6_f32, col);
-            p.rect_stroke(Rect::from_center_size(c, vec2(16.0, 13.0)), Rounding::same(2.5), s);
+            p.rect_stroke(Rect::from_center_size(c, vec2(16.0, 13.0)), CornerRadius::same(3), s, StrokeKind::Middle);
             p.line_segment([c + vec2(-2.5, -6.5), c + vec2(-2.5, 6.5)], s);
             for y in [-3.0, 0.0, 3.0] {
                 p.line_segment([c + vec2(-6.0, y), c + vec2(-4.5, y)], Stroke::new(1.2_f32, col));
@@ -458,12 +458,12 @@ pub fn paint_cloud(p: &Painter, o: Pos2, pal: &Pal) {
 pub fn paint_monitor(p: &Painter, o: Pos2, w: f32, pal: &Pal) {
     let s = Stroke::new(1.5_f32, pal.art);
     let h = w * 2.0 / 3.0;
-    p.rect_stroke(Rect::from_min_size(o, vec2(w, h)), Rounding::same(3.0), s);
+    p.rect_stroke(Rect::from_min_size(o, vec2(w, h)), CornerRadius::same(3), s, StrokeKind::Middle);
     let cell = (w - 12.0) / 3.0;
     for i in 0..3 {
         for j in 0..2 {
             let r = Rect::from_min_size(o + vec2(6.0 + i as f32 * cell, 7.0 + j as f32 * (h / 2.6)), vec2(cell - 3.0, h / 3.6));
-            p.rect_stroke(r, Rounding::same(1.0), Stroke::new(1.2_f32, pal.red));
+            p.rect_stroke(r, CornerRadius::same(1), Stroke::new(1.2_f32, pal.red), StrokeKind::Middle);
         }
     }
     p.line_segment([o + vec2(w / 2.0, h), o + vec2(w / 2.0, h + 8.0)], s);
@@ -490,14 +490,14 @@ pub fn paint_glyph_on(p: &Painter, rect: Rect, name: &str, col: Color32, bg: Col
             let faint = Stroke::new(1.1_f32, col.gamma_multiply(0.6));
             line(p, o, &[(4.5, 1.0), (15.0, 1.0), (15.0, 8.0)], faint);
             line(p, o, &[(3.0, 2.5), (13.5, 2.5), (13.5, 9.5)], faint);
-            p.rect_stroke(Rect::from_min_size(o + vec2(1.0, 4.0), vec2(11.0, 8.0)), Rounding::same(1.4), s);
+            p.rect_stroke(Rect::from_min_size(o + vec2(1.0, 4.0), vec2(11.0, 8.0)), CornerRadius::same(2), s, StrokeKind::Middle);
             line(p, o, &[(4.0, 14.5), (9.0, 14.5)], s);
             line(p, o, &[(6.5, 12.0), (6.5, 14.5)], s);
         }
         "cpu" => {
             // a processor: a square chip, its core, pins on every side
-            p.rect_stroke(Rect::from_center_size(c, vec2(9.0, 9.0)), Rounding::same(1.5), s);
-            p.rect_filled(Rect::from_center_size(c, vec2(3.4, 3.4)), Rounding::same(0.5), col);
+            p.rect_stroke(Rect::from_center_size(c, vec2(9.0, 9.0)), CornerRadius::same(2), s, StrokeKind::Middle);
+            p.rect_filled(Rect::from_center_size(c, vec2(3.4, 3.4)), CornerRadius::same(1), col);
             let pin = Stroke::new(1.2_f32, col);
             for d in [-2.5f32, 0.0, 2.5] {
                 line(p, c, &[(d, -4.5), (d, -7.0)], pin);
@@ -520,9 +520,9 @@ pub fn paint_glyph_on(p: &Painter, rect: Rect, name: &str, col: Color32, bg: Col
         }
         "memory" => {
             // a memory module: the board, three chips, the pins below
-            p.rect_stroke(Rect::from_min_max(c + vec2(-7.0, -4.0), c + vec2(7.0, 2.5)), Rounding::same(1.0), s);
+            p.rect_stroke(Rect::from_min_max(c + vec2(-7.0, -4.0), c + vec2(7.0, 2.5)), CornerRadius::same(1), s, StrokeKind::Middle);
             for x in [-4.5f32, -1.0, 2.5] {
-                p.rect_filled(Rect::from_min_size(c + vec2(x, -2.2), vec2(2.4, 2.8)), Rounding::ZERO, col);
+                p.rect_filled(Rect::from_min_size(c + vec2(x, -2.2), vec2(2.4, 2.8)), CornerRadius::ZERO, col);
             }
             for x in [-5.0f32, -2.5, 0.0, 2.5, 5.0] {
                 line(p, c, &[(x, 2.5), (x, 4.8)], Stroke::new(1.1_f32, col));
@@ -588,7 +588,7 @@ pub fn paint_glyph_on(p: &Painter, rect: Rect, name: &str, col: Color32, bg: Col
         }
         "move" => {
             // a screen going right: its outline, an arrow out of it
-            p.rect_stroke(Rect::from_min_max(c + vec2(-7.0, -5.5), c + vec2(1.5, 2.5)), Rounding::same(1.5), s);
+            p.rect_stroke(Rect::from_min_max(c + vec2(-7.0, -5.5), c + vec2(1.5, 2.5)), CornerRadius::same(2), s, StrokeKind::Middle);
             line(p, c, &[(-4.5, 5.5), (-1.0, 5.5)], s);
             line(p, c, &[(0.0, -1.5), (7.0, -1.5)], s);
             line(p, c, &[(4.2, -4.3), (7.0, -1.5), (4.2, 1.3)], s);
@@ -610,7 +610,7 @@ pub fn paint_glyph_on(p: &Painter, rect: Rect, name: &str, col: Color32, bg: Col
         }
         "laptop" => {
             // a screen over a keyboard's edge
-            p.rect_stroke(Rect::from_min_max(c + vec2(-5.5, -5.5), c + vec2(5.5, 2.5)), Rounding::same(1.5), s);
+            p.rect_stroke(Rect::from_min_max(c + vec2(-5.5, -5.5), c + vec2(5.5, 2.5)), CornerRadius::same(2), s, StrokeKind::Middle);
             line(p, c, &[(-7.5, 5.0), (7.5, 5.0)], s);
         }
         "globe" => {
@@ -628,14 +628,14 @@ pub fn paint_glyph_on(p: &Painter, rect: Rect, name: &str, col: Color32, bg: Col
         }
         "newvm" => {
             // a screen with a plus
-            p.rect_stroke(Rect::from_min_max(c + vec2(-6.5, -5.5), c + vec2(6.5, 3.5)), Rounding::same(1.5), s);
+            p.rect_stroke(Rect::from_min_max(c + vec2(-6.5, -5.5), c + vec2(6.5, 3.5)), CornerRadius::same(2), s, StrokeKind::Middle);
             line(p, c, &[(-3.0, 6.3), (3.0, 6.3)], s);
             line(p, c, &[(0.0, -3.5), (0.0, 1.5)], Stroke::new(1.4_f32, col));
             line(p, c, &[(-2.5, -1.0), (2.5, -1.0)], Stroke::new(1.4_f32, col));
         }
         "instant" => {
             // a screen with a lightning bolt (a VM made and started at once)
-            p.rect_stroke(Rect::from_min_max(c + vec2(-6.5, -5.5), c + vec2(6.5, 3.5)), Rounding::same(1.5), s);
+            p.rect_stroke(Rect::from_min_max(c + vec2(-6.5, -5.5), c + vec2(6.5, 3.5)), CornerRadius::same(2), s, StrokeKind::Middle);
             line(p, c, &[(-3.0, 6.3), (3.0, 6.3)], s);
             line(p, c, &[(1.3, -4.0), (-1.6, -0.7), (1.6, -0.7), (-1.3, 2.4)], Stroke::new(1.4_f32, col));
         }
@@ -676,7 +676,7 @@ pub fn paint_glyph_on(p: &Painter, rect: Rect, name: &str, col: Color32, bg: Col
         }
         "console" => {
             // a screen with a prompt on it
-            p.rect_stroke(Rect::from_min_max(c + vec2(-7.0, -5.5), c + vec2(7.0, 5.5)), Rounding::same(1.8), s);
+            p.rect_stroke(Rect::from_min_max(c + vec2(-7.0, -5.5), c + vec2(7.0, 5.5)), CornerRadius::same(2), s, StrokeKind::Middle);
             line(p, c, &[(-4.0, -2.2), (-1.6, 0.0), (-4.0, 2.2)], s);
             line(p, c, &[(0.2, 2.4), (3.8, 2.4)], s);
         }
@@ -704,34 +704,34 @@ pub fn paint_glyph_on(p: &Painter, rect: Rect, name: &str, col: Color32, bg: Col
             line(p, c, &[(0.0, -5.0), (0.0, 5.0)], s);
         }
         "advisor" => {
-            p.rect_stroke(Rect::from_min_max(c + vec2(-5.5, -5.5), c + vec2(5.5, 7.0)), Rounding::same(1.5), s);
+            p.rect_stroke(Rect::from_min_max(c + vec2(-5.5, -5.5), c + vec2(5.5, 7.0)), CornerRadius::same(2), s, StrokeKind::Middle);
             line(p, c, &[(-2.0, -7.0), (2.0, -7.0)], s);
             line(p, c, &[(-3.0, -0.5), (-1.5, 1.0), (1.0, -1.8)], s);
             line(p, c, &[(-3.0, 3.8), (-1.5, 5.3), (1.0, 2.5)], s);
         }
         "convert" => {
-            p.rect_stroke(Rect::from_min_max(c + vec2(1.5, -6.0), c + vec2(7.0, 6.0)), Rounding::same(1.5), s);
+            p.rect_stroke(Rect::from_min_max(c + vec2(1.5, -6.0), c + vec2(7.0, 6.0)), CornerRadius::same(2), s, StrokeKind::Middle);
             line(p, c, &[(-7.0, 0.0), (0.0, 0.0)], s);
             line(p, c, &[(-3.0, -3.2), (0.2, 0.0), (-3.0, 3.2)], s);
         }
         "copy" => {
             // a sheet in front of another
-            p.rect_stroke(Rect::from_min_max(c + vec2(-2.5, -2.5), c + vec2(5.5, 5.5)), Rounding::same(1.5), s);
+            p.rect_stroke(Rect::from_min_max(c + vec2(-2.5, -2.5), c + vec2(5.5, 5.5)), CornerRadius::same(2), s, StrokeKind::Middle);
             line(p, c, &[(-5.5, 2.5), (-5.5, -4.0), (-4.0, -5.5), (2.5, -5.5)], s);
         }
         "paste" => {
             // a clipboard: its board, the clip at its top, two lines of writing on it
-            p.rect_stroke(Rect::from_min_max(c + vec2(-5.5, -5.0), c + vec2(5.5, 6.8)), Rounding::same(1.5), s);
-            p.rect_filled(Rect::from_min_max(c + vec2(-2.8, -7.0), c + vec2(2.8, -3.4)), Rounding::same(1.0), col);
+            p.rect_stroke(Rect::from_min_max(c + vec2(-5.5, -5.0), c + vec2(5.5, 6.8)), CornerRadius::same(2), s, StrokeKind::Middle);
+            p.rect_filled(Rect::from_min_max(c + vec2(-2.8, -7.0), c + vec2(2.8, -3.4)), CornerRadius::same(1), col);
             line(p, c, &[(-2.8, 0.2), (2.8, 0.2)], s);
             line(p, c, &[(-2.8, 3.4), (1.2, 3.4)], s);
         }
         "usb" => {
             // a USB plug: its metal end with two holes, its grip, the cable out of it
-            p.rect_stroke(Rect::from_min_max(c + vec2(-3.2, -7.5), c + vec2(3.2, -3.0)), Rounding::same(0.6), s);
-            p.rect_filled(Rect::from_min_size(c + vec2(-1.9, -6.0), vec2(1.3, 1.4)), Rounding::ZERO, col);
-            p.rect_filled(Rect::from_min_size(c + vec2(0.6, -6.0), vec2(1.3, 1.4)), Rounding::ZERO, col);
-            p.rect_stroke(Rect::from_min_max(c + vec2(-5.0, -3.0), c + vec2(5.0, 4.0)), Rounding::same(1.5), s);
+            p.rect_stroke(Rect::from_min_max(c + vec2(-3.2, -7.5), c + vec2(3.2, -3.0)), CornerRadius::same(1), s, StrokeKind::Middle);
+            p.rect_filled(Rect::from_min_size(c + vec2(-1.9, -6.0), vec2(1.3, 1.4)), CornerRadius::ZERO, col);
+            p.rect_filled(Rect::from_min_size(c + vec2(0.6, -6.0), vec2(1.3, 1.4)), CornerRadius::ZERO, col);
+            p.rect_stroke(Rect::from_min_max(c + vec2(-5.0, -3.0), c + vec2(5.0, 4.0)), CornerRadius::same(2), s, StrokeKind::Middle);
             line(p, c, &[(0.0, 4.0), (0.0, 7.5)], s);
         }
         "key" => {
@@ -751,20 +751,20 @@ pub fn paint_glyph_on(p: &Painter, rect: Rect, name: &str, col: Color32, bg: Col
         }
         "archive" => {
             // a box with its lid on and a handle (a backup)
-            p.rect_stroke(Rect::from_min_max(c + vec2(-7.0, -6.0), c + vec2(7.0, -2.5)), Rounding::same(1.0), s);
+            p.rect_stroke(Rect::from_min_max(c + vec2(-7.0, -6.0), c + vec2(7.0, -2.5)), CornerRadius::same(1), s, StrokeKind::Middle);
             line(p, c, &[(-6.0, -2.5), (-6.0, 6.5), (6.0, 6.5), (6.0, -2.5)], s);
             line(p, c, &[(-2.2, 1.0), (2.2, 1.0)], s);
         }
         "lock" => {
             // a padlock (Ctrl+Alt+Del brings up Windows' lock screen)
-            p.rect_stroke(Rect::from_min_max(c + vec2(-5.0, -1.0), c + vec2(5.0, 6.0)), Rounding::same(1.5), s);
+            p.rect_stroke(Rect::from_min_max(c + vec2(-5.0, -1.0), c + vec2(5.0, 6.0)), CornerRadius::same(2), s, StrokeKind::Middle);
             arc(p, c + vec2(0.0, -2.5), 3.0, 180.0, 360.0, s);
             line(p, c, &[(-3.0, -2.5), (-3.0, -1.0)], s);
             line(p, c, &[(3.0, -2.5), (3.0, -1.0)], s);
         }
         "start" => poly(p, c, &[(-3.5, -5.5), (5.5, 0.0), (-3.5, 5.5)], col),
         "resume" => {
-            p.rect_filled(Rect::from_min_size(c + vec2(-5.5, -5.0), vec2(2.2, 10.0)), Rounding::same(1.0), col);
+            p.rect_filled(Rect::from_min_size(c + vec2(-5.5, -5.0), vec2(2.2, 10.0)), CornerRadius::same(1), col);
             poly(p, c, &[(-1.5, -5.5), (5.5, 0.0), (-1.5, 5.5)], col);
         }
         "cad" => {
@@ -772,13 +772,13 @@ pub fn paint_glyph_on(p: &Painter, rect: Rect, name: &str, col: Color32, bg: Col
             let k = vec2(5.8, 5.0);
             let st = Stroke::new(1.3_f32, col);
             for at in [vec2(0.0, -3.4), vec2(-4.2, 3.4), vec2(4.2, 3.4)] {
-                p.rect_stroke(Rect::from_center_size(c + at, k), Rounding::same(1.2), st);
+                p.rect_stroke(Rect::from_center_size(c + at, k), CornerRadius::same(2), st, StrokeKind::Middle);
             }
         }
         "keyboard" => {
             // an outline, two rows of keys and a space bar
             let k = Rect::from_center_size(c, vec2(17.0, 11.0));
-            p.rect_stroke(k, Rounding::same(2.0), Stroke::new(1.3_f32, col));
+            p.rect_stroke(k, CornerRadius::same(2), Stroke::new(1.3_f32, col), StrokeKind::Middle);
             for row in 0..2 {
                 for i in 0..5 {
                     let at = pos2(k.min.x + 3.0 + i as f32 * 2.75, k.min.y + 3.0 + row as f32 * 2.5);
@@ -791,7 +791,7 @@ pub fn paint_glyph_on(p: &Painter, rect: Rect, name: &str, col: Color32, bg: Col
             // a monitor on its stand; to fit, arrows pointing to its corners
             let m = Rect::from_center_size(c - vec2(0.0, 1.5), vec2(17.0, 11.0));
             let s = Stroke::new(1.3_f32, col);
-            p.rect_stroke(m, Rounding::same(1.5), s);
+            p.rect_stroke(m, CornerRadius::same(2), s, StrokeKind::Middle);
             p.line_segment([pos2(m.center().x, m.max.y), pos2(m.center().x, m.max.y + 2.5)], s);
             p.line_segment([pos2(m.center().x - 3.5, m.max.y + 2.5), pos2(m.center().x + 3.5, m.max.y + 2.5)], s);
             if name == "fit" {

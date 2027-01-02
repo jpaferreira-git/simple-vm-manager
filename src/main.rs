@@ -19,6 +19,7 @@ mod ipconf;
 mod license;
 mod reconnect;
 mod isolib;
+mod menus;
 mod model;
 mod movevm;
 mod newnet;

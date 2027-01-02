@@ -361,7 +361,7 @@ const PANEL_EDGE: f32 = 3.0;
 /// A panel of rows, rounded, a hair of a border.
 pub(super) fn panel(ui: &mut Ui, pal: &Pal, add: impl FnOnce(&mut Ui)) {
     let fit = ui.data_mut(|d| d.remove_temp::<Fit>(egui::Id::new(PANEL_FIT)));
-    egui::Frame::none().fill(pal.surface).stroke(Stroke::new(1.0_f32, pal.border.gamma_multiply(0.7))).rounding(Rounding::same(12.0)).inner_margin(egui::Margin::symmetric(0.0, PANEL_EDGE)).show(ui, |ui| {
+    egui::Frame::NONE.fill(pal.surface).corner_radius(CornerRadius::same(12)).inner_margin(egui::Margin::symmetric(0, PANEL_EDGE as i8)).edge(Stroke::new(1.0_f32, pal.border.gamma_multiply(0.7))).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 0.0;
         let top = ui.cursor().min.y;
@@ -488,7 +488,7 @@ pub(super) fn row(ui: &mut Ui, pal: &Pal, lead: Option<Lead>, label: &str, value
     let (r, resp) = ui.allocate_exact_size(vec2(w, 46.0), if active { Sense::click() } else { Sense::hover() });
     let p = ui.painter().clone();
     if active && resp.hovered() {
-        p.rect_filled(r.shrink2(vec2(5.0, 2.0)), Rounding::same(8.0), pal.hover);
+        p.rect_filled(r.shrink2(vec2(5.0, 2.0)), CornerRadius::same(8), pal.hover);
     }
     let cy = r.center().y;
     let mut x = r.min.x + 16.0;
@@ -535,7 +535,7 @@ pub(super) fn row(ui: &mut Ui, pal: &Pal, lead: Option<Lead>, label: &str, value
         Tail::Switch(on) => {
             let sw = Rect::from_min_size(pos2(right - 38.0, cy - 11.0), vec2(38.0, 22.0));
             let track = if *on { pal.accent } else { pal.border_strong };
-            p.rect_filled(sw, Rounding::same(11.0), if active { track } else { track.gamma_multiply(0.5) });
+            p.rect_filled(sw, CornerRadius::same(11), if active { track } else { track.gamma_multiply(0.5) });
             p.circle_filled(pos2(if *on { sw.max.x - 11.0 } else { sw.min.x + 11.0 }, cy), 8.5, Color32::WHITE);
             right -= 48.0;
         }
@@ -560,17 +560,14 @@ pub(super) fn row(ui: &mut Ui, pal: &Pal, lead: Option<Lead>, label: &str, value
 /// Opens (or closes) the popover `id` when `clicked`, and draws it while it's open at the right of
 /// `anchor` (its row), under it, or over it when there's no room under it.
 pub(super) fn popover(ui: &Ui, id: egui::Id, clicked: bool, anchor: &egui::Response, width: f32, add: impl FnOnce(&mut Ui)) {
-    if clicked {
-        ui.memory_mut(|m| m.toggle_popup(id));
-    }
     let mut a = anchor.clone();
     a.rect.min.x = (a.rect.max.x - width - 16.0).max(a.rect.min.x);
-    let screen = ui.ctx().screen_rect();
+    let screen = ui.ctx().content_rect();
     let tall = ui.ctx().memory(|m| m.area_rect(id)).map_or(0.0, |r| r.height());
     let (below, above) = (screen.max.y - a.rect.max.y, a.rect.min.y - screen.min.y);
-    let side = if tall > below && above > below { egui::AboveOrBelow::Above } else { egui::AboveOrBelow::Below };
-    egui::popup::popup_above_or_below_widget(ui, id, &a, side, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
-        egui::Frame::none().inner_margin(egui::Margin::same(6.0)).show(ui, |ui| {
+    let side = if tall > below && above > below { egui::RectAlign::TOP_START } else { egui::RectAlign::BOTTOM_START };
+    crate::menus::popover(id, clicked, &a, side, |ui| {
+        egui::Frame::NONE.inner_margin(egui::Margin::same(6)).show(ui, |ui| {
             ui.set_width(width);
             ui.spacing_mut().item_spacing.y = 8.0;
             add(ui);
@@ -628,9 +625,9 @@ fn primary(ui: &mut Ui, pal: &Pal, text: &str, enabled: bool, full: bool) -> boo
     let w = if full { ui.available_width() } else { g.size().x + 32.0 };
     let (r, resp) = ui.allocate_exact_size(vec2(w, 32.0), if enabled { Sense::click() } else { Sense::hover() });
     let p = ui.painter();
-    p.rect_filled(r, Rounding::same(8.0), if enabled { pal.accent } else { pal.accent.gamma_multiply(0.35) });
+    p.rect_filled(r, CornerRadius::same(8), if enabled { pal.accent } else { pal.accent.gamma_multiply(0.35) });
     if enabled && resp.hovered() {
-        p.rect_filled(r, Rounding::same(8.0), Color32::from_white_alpha(22));
+        p.rect_filled(r, CornerRadius::same(8), Color32::from_white_alpha(22));
     }
     p.galley(r.center() - g.size() / 2.0, g, col);
     enabled && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
@@ -646,12 +643,12 @@ fn size_field(ui: &mut Ui, pal: &Pal, text: &mut String, width: f32) -> egui::Re
     let mut inside = ui.new_child(egui::UiBuilder::new().max_rect(room).layout(egui::Layout::left_to_right(egui::Align::Center)));
     let resp = inside.add(egui::TextEdit::singleline(text).frame(false).font(FontId::proportional(14.0)).desired_width(room.width()).margin(vec2(0.0, 0.0)));
     let border = if resp.has_focus() { pal.accent } else { pal.border_strong };
-    ui.painter().set(bg, egui::Shape::Rect(egui::epaint::RectShape::new(r, Rounding::same(8.0), pal.input, Stroke::new(1.0_f32, border))));
+    ui.painter().set(bg, egui::Shape::Rect(egui::epaint::RectShape::new(r, CornerRadius::same(8), pal.input, Stroke::new(1.0_f32, border), egui::StrokeKind::Middle)));
     resp
 }
 
 pub(super) fn close_popover(ui: &Ui) {
-    ui.memory_mut(|m| m.close_popup());
+    egui::Popup::close_all(ui.ctx());
 }
 
 /// A choice in a popover: a tick when it's the one, its text and a softer second part.
@@ -659,7 +656,7 @@ pub(super) fn choice(ui: &mut Ui, pal: &Pal, text: &str, sub: &str, on: bool, en
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), if enabled { Sense::click() } else { Sense::hover() });
     let p = ui.painter();
     if enabled && resp.hovered() {
-        p.rect_filled(r, Rounding::same(6.0), pal.hover);
+        p.rect_filled(r, CornerRadius::same(6), pal.hover);
     }
     if on {
         paint_glyph(p, Rect::from_center_size(pos2(r.min.x + 13.0, r.center().y), vec2(14.0, 14.0)), "check", pal.accent);
@@ -685,7 +682,7 @@ fn danger(ui: &mut Ui, pal: &Pal, text: &str, enabled: bool, why: &str) -> bool 
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), if enabled { Sense::click() } else { Sense::hover() });
     let resp = if enabled { resp } else { resp.on_hover_text(why) };
     if enabled && resp.hovered() {
-        ui.painter().rect_filled(r, Rounding::same(6.0), pal.red.gamma_multiply(if pal.dark { 0.22 } else { 0.10 }));
+        ui.painter().rect_filled(r, CornerRadius::same(6), pal.red.gamma_multiply(if pal.dark { 0.22 } else { 0.10 }));
     }
     let col = if enabled { pal.red } else { pal.ink_faint };
     paint_glyph(ui.painter(), Rect::from_center_size(pos2(r.min.x + 13.0, r.center().y), vec2(14.0, 14.0)), "trash", col);
@@ -704,7 +701,7 @@ fn chip(ui: &mut Ui, pal: &Pal, text: &str, on: bool) -> bool {
     } else {
         pal.input
     };
-    ui.painter().rect(r, Rounding::same(14.0), fill, if on { Stroke::NONE } else { Stroke::new(1.0_f32, pal.border) });
+    ui.painter().rect(r, CornerRadius::same(14), fill, if on { Stroke::NONE } else { Stroke::new(1.0_f32, pal.border) }, egui::StrokeKind::Middle);
     ui.painter().text(r.center(), Align2::CENTER_CENTER, text, FontId::proportional(13.0), if on { pal.on_accent } else { pal.ink });
     resp.clicked()
 }
@@ -805,7 +802,7 @@ fn template_note(ui: &mut Ui, pal: &Pal, ov: &mut OverviewEdit) {
 fn screen(ui: &mut Ui, pal: &Pal, size: egui::Vec2, v: &VmInfo, shot: &Shot, out: &mut Vec<Intent>) {
     let live = !matches!(shot, Shot::Off(_) | Shot::Template);
     let (r, resp) = ui.allocate_exact_size(size, if live { Sense::click() } else { Sense::hover() });
-    let round = Rounding::same(10.0);
+    let round = CornerRadius::same(10);
     let hot = live && resp.hovered();
     let p = ui.painter().clone();
     // a screen's black; while it's off, the panels' colour
@@ -817,8 +814,8 @@ fn screen(ui: &mut Ui, pal: &Pal, size: egui::Vec2, v: &VmInfo, shot: &Shot, out
             // all of it, as wide or as tall as the room lets
             let s = (r.width() / px.x).min(r.height() / px.y);
             let img = Rect::from_center_size(r.center(), *px * s);
-            let corners = if (img.width() - r.width()).abs() < 1.0 && (img.height() - r.height()).abs() < 1.0 { round } else { Rounding::ZERO };
-            egui::Image::from_texture((*tex, *px)).rounding(corners).paint_at(ui, img);
+            let corners = if (img.width() - r.width()).abs() < 1.0 && (img.height() - r.height()).abs() < 1.0 { round } else { CornerRadius::ZERO };
+            egui::Image::from_texture((*tex, *px)).corner_radius(corners).paint_at(ui, img);
             if *dark && !hot {
                 paint_glyph(&p, Rect::from_center_size(r.center() - vec2(0.0, 12.0), vec2(18.0, 18.0)), "theme-dark", Color32::from_gray(110));
                 let (g, _) = fit(&p, "Its screen is asleep", FontId::proportional(12.5), soft, r.width() - 20.0);
@@ -844,7 +841,7 @@ fn screen(ui: &mut Ui, pal: &Pal, size: egui::Vec2, v: &VmInfo, shot: &Shot, out
             p.galley(pos2(r.center().x - g.size().x / 2.0, r.center().y + 8.0), g, soft);
         }
     }
-    p.rect_stroke(r, round, Stroke::new(1.0_f32, pal.border));
+    p.rect_stroke(r, round, Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Middle);
     if hot {
         p.rect_filled(r, round, Color32::from_black_alpha(120));
         p.text(r.center(), Align2::CENTER_CENTER, "Open its console", FontId::proportional(13.5), Color32::WHITE);
@@ -968,7 +965,7 @@ fn facts(ui: &mut Ui, pal: &Pal, v: &VmInfo, at: &Around, ov: &mut OverviewEdit,
         let b = Rect::from_center_size(pos2(gr.max.x + 17.0, r.center().y), vec2(22.0, 22.0));
         let resp = ui.interact(b, ui.id().with("copy-ip"), Sense::click()).on_hover_text("Copy the address");
         if resp.hovered() {
-            ui.painter().rect_filled(b, Rounding::same(5.0), pal.hover);
+            ui.painter().rect_filled(b, CornerRadius::same(5), pal.hover);
         }
         paint_glyph(ui.painter(), Rect::from_center_size(b.center(), vec2(14.0, 14.0)), "copy", pal.ink_soft);
         if resp.clicked() {
@@ -1042,7 +1039,7 @@ fn tiles(ui: &mut Ui, pal: &Pal, w: f32, v: &VmInfo, at: &Around, perf: Option<&
 /// Where the tiles go while there's nothing to draw: why, in a panel as wide as they are (a
 /// spinner when it's coming).
 pub(super) fn say(ui: &mut Ui, pal: &Pal, text: &str, spin: bool) {
-    egui::Frame::none().fill(pal.surface).stroke(Stroke::new(1.0_f32, pal.border.gamma_multiply(0.7))).rounding(Rounding::same(14.0)).inner_margin(egui::Margin::symmetric(16.0, 16.0)).show(ui, |ui| {
+    egui::Frame::NONE.fill(pal.surface).corner_radius(CornerRadius::same(14)).inner_margin(egui::Margin::symmetric(16, 16)).edge(Stroke::new(1.0_f32, pal.border.gamma_multiply(0.7))).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
             if spin {
@@ -1158,7 +1155,7 @@ pub(super) fn tile(ui: &mut Ui, pal: &Pal, w: f32, t: &Tile) {
     }
     let p = ui.painter();
     let edge = t.tone.map_or(Stroke::new(1.0_f32, pal.border.gamma_multiply(0.7)), |c| Stroke::new(1.5_f32, c.gamma_multiply(0.8)));
-    p.rect(r, Rounding::same(14.0), pal.surface, edge);
+    p.rect(r, CornerRadius::same(14), pal.surface, edge, egui::StrokeKind::Middle);
     p.text(r.min + vec2(16.0, 18.0), Align2::LEFT_CENTER, title.to_uppercase(), FontId::proportional(11.0), t.tone.unwrap_or(pal.ink_faint));
     // a key for two lines: a dot in each colour, its name
     let mut x = r.max.x - 16.0;
@@ -1437,7 +1434,7 @@ fn disks(ui: &mut Ui, pal: &Pal, v: &VmInfo, at: &Around, ov: &mut OverviewEdit,
         }
         // (a screenshot of it open: --show whole-disk-add)
         if ui.data(|d| d.get_temp::<bool>(egui::Id::new(SHOT_WHOLE_ADD))).unwrap_or(false) {
-            ui.memory_mut(|m| m.open_popup(resp.id.with("pop")));
+            egui::Popup::open_id(ui.ctx(), resp.id.with("pop"));
             ov.whole = true;
         }
         if resp.clicked() {
@@ -1514,7 +1511,7 @@ fn whole_disks(ui: &mut Ui, pal: &Pal, v: &VmInfo, at: &Around, out: &mut Vec<In
 fn link_row(ui: &mut Ui, pal: &Pal, text: &str) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
     if resp.hovered() {
-        ui.painter().rect_filled(r, Rounding::same(6.0), pal.hover);
+        ui.painter().rect_filled(r, CornerRadius::same(6), pal.hover);
     }
     paint_glyph(ui.painter(), Rect::from_center_size(pos2(r.min.x + 13.0, r.center().y), vec2(14.0, 14.0)), "rescan", pal.link);
     ui.painter().text(pos2(r.min.x + 28.0, r.center().y), Align2::LEFT_CENTER, text, FontId::proportional(13.5), pal.link);
@@ -1653,7 +1650,7 @@ fn usb_devices(ui: &mut Ui, pal: &Pal, v: &VmInfo, at: &Around, out: &mut Vec<In
         }
         // (a screenshot of it open: --show vm-usb-add)
         if ui.data(|d| d.get_temp::<bool>(egui::Id::new(SHOT_USB_ADD))).unwrap_or(false) {
-            ui.memory_mut(|m| m.open_popup(resp.id.with("pop")));
+            egui::Popup::open_id(ui.ctx(), resp.id.with("pop"));
         }
         popover(ui, resp.id.with("pop"), resp.clicked(), &anchor, 340.0, |ui| {
             let others: Vec<&(UsbInfo, String, Option<String>)> = at.usbs.iter().filter(|u| u.0.vm.as_deref() != Some(v.rref.as_str())).collect();

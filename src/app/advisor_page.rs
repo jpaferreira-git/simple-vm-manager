@@ -202,7 +202,7 @@ fn dismissed_ui(ui: &mut Ui, pal: &Pal, sid: u32, v: &super::helper_page::Helper
 
 /// Where the pool has no Helper VM: what the Advisor needs, and a way to set one up.
 fn no_helper(ui: &mut Ui, pal: &Pal, sid: u32, out: &mut Vec<Intent>) {
-    egui::Frame::none().fill(pal.surface).stroke(Stroke::new(1.0_f32, pal.border.gamma_multiply(0.7))).rounding(Rounding::same(12.0)).inner_margin(egui::Margin::symmetric(16.0, 14.0)).show(ui, |ui| {
+    egui::Frame::NONE.fill(pal.surface).corner_radius(CornerRadius::same(12)).inner_margin(egui::Margin::symmetric(16, 14)).edge(Stroke::new(1.0_f32, pal.border.gamma_multiply(0.7))).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 4.0;
         ui.label(egui::RichText::new("No Helper VM looks after this pool yet").font(FontId::new(14.0, FontFamily::Name("bold".into()))).color(pal.ink));
@@ -308,7 +308,7 @@ fn check_row(ui: &mut Ui, pal: &Pal, sid: u32, c: &Check, v: &super::helper_page
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), if more { Sense::click() } else { Sense::hover() });
     let p = ui.painter();
     if more && resp.hovered() {
-        p.rect_filled(rect.shrink2(vec2(4.0, 1.0)), Rounding::same(8.0), pal.hover);
+        p.rect_filled(rect.shrink2(vec2(4.0, 1.0)), CornerRadius::same(8), pal.hover);
     }
     mark(p, pos2(rect.min.x + 25.0, rect.center().y), c.status, pal, 8.5);
     let x = rect.min.x + 44.0;
@@ -319,7 +319,7 @@ fn check_row(ui: &mut Ui, pal: &Pal, sid: u32, c: &Check, v: &super::helper_page
     if c.by_claude {
         // a finding of Claude's own
         let pill = Rect::from_min_size(pos2(x + tw + 8.0, rect.center().y - 9.0), vec2(52.0, 18.0));
-        p.rect(pill, Rounding::same(9.0), pal.accent.gamma_multiply(0.15), Stroke::new(1.0_f32, pal.accent.gamma_multiply(0.5)));
+        p.rect(pill, CornerRadius::same(9), pal.accent.gamma_multiply(0.15), Stroke::new(1.0_f32, pal.accent.gamma_multiply(0.5)), egui::StrokeKind::Middle);
         p.text(pill.center(), Align2::CENTER_CENTER, "Claude", FontId::proportional(11.0), pal.accent);
     }
     if more {
@@ -376,13 +376,13 @@ fn owner_ui(ui: &mut Ui, pal: &Pal, sid: u32, c: &Check, v: &super::helper_page:
         // what they said, as a quote with a bar at its left
         ui.horizontal(|ui| {
             let (bar, _) = ui.allocate_exact_size(vec2(3.0, 18.0), Sense::hover());
-            ui.painter().rect_filled(bar, Rounding::same(1.5), pal.accent.gamma_multiply(0.6));
+            ui.painter().rect_filled(bar, CornerRadius::same(2), pal.accent.gamma_multiply(0.6));
             ui.add_space(4.0);
             ui.add(egui::Label::new(egui::RichText::new(format!("You told Claude: \u{201c}{}\u{201d}", text)).size(12.5).italics().color(pal.ink_soft)).wrap());
         });
     }
     if let Some(mut text) = typing {
-        egui::Frame::none().fill(pal.surface).stroke(Stroke::new(1.0_f32, pal.border)).rounding(Rounding::same(10.0)).inner_margin(egui::Margin::symmetric(12.0, 10.0)).show(ui, |ui| {
+        egui::Frame::NONE.fill(pal.surface).corner_radius(CornerRadius::same(10)).inner_margin(egui::Margin::symmetric(12, 10)).edge(Stroke::new(1.0_f32, pal.border)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 6.0;
             ui.label(egui::RichText::new("What should Claude know about it?").size(13.0).color(pal.ink));
@@ -457,7 +457,7 @@ fn fix_ui(ui: &mut Ui, pal: &Pal, sid: u32, c: &Check, f: &Fix, v: &super::helpe
         return;
     }
     // asked first: what it does, to what
-    egui::Frame::none().fill(pal.surface).stroke(Stroke::new(1.0_f32, if deletes { pal.red.gamma_multiply(0.6) } else { pal.border })).rounding(Rounding::same(10.0)).inner_margin(egui::Margin::symmetric(12.0, 10.0)).show(ui, |ui| {
+    egui::Frame::NONE.fill(pal.surface).corner_radius(CornerRadius::same(10)).inner_margin(egui::Margin::symmetric(12, 10)).edge(Stroke::new(1.0_f32, if deletes { pal.red.gamma_multiply(0.6) } else { pal.border })).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 4.0;
         ui.add(egui::Label::new(egui::RichText::new(question.unwrap_or_default()).size(13.0).color(pal.ink)).wrap());
